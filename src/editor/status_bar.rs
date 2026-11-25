@@ -162,7 +162,7 @@ impl Editor {
     }
 
     /// Returns (line, col), both 1-based, from the source-mode selection snapshot.
-    fn compute_source_cursor_position(&self, cx: &App) -> (usize, usize) {
+    fn compute_source_cursor_position(&mut self, cx: &App) -> (usize, usize) {
         let snapshot = self.capture_source_selection_snapshot(cx);
         let cursor_offset = snapshot.range.end;
         let text = self.document.raw_source_text(cx);

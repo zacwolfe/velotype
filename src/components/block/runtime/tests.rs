@@ -3127,3 +3127,70 @@ async fn typing_destination_into_empty_link_parens_keeps_caret_inside(cx: &mut T
         assert_eq!(block.selected_range, close..close);
     });
 }
+
+#[test]
+fn test_cursor_opacity_stepped() {
+    use std::time::Duration;
+    // 0.0 to 0.5: Hold (1.0)
+    assert_eq!(Block::cursor_opacity_at(Duration::from_secs_f32(0.0)), 1.0);
+    assert_eq!(Block::cursor_opacity_at(Duration::from_secs_f32(0.4)), 1.0);
+    // 0.5 to 1.0: On (1.0)
+    assert_eq!(Block::cursor_opacity_at(Duration::from_secs_f32(0.6)), 1.0);
+    // 1.0 to 1.5: Off (0.0)
+    assert_eq!(Block::cursor_opacity_at(Duration::from_secs_f32(1.1)), 0.0);
+    // 1.5 to 2.0: On (1.0)
+    assert_eq!(Block::cursor_opacity_at(Duration::from_secs_f32(1.6)), 1.0);
+}
+
+fn assert_ms(actual: std::time::Duration, expected_ms: f32, ctx: &str) {
+    let delta = (actual.as_secs_f32() * 1000.0 - expected_ms).abs();
+    assert!(
+        delta < 5.0,
+        "{ctx}: expected ~{expected_ms}ms, got {:?}",
+        actual
+    );
+}
+
+#[test]
+fn test_cursor_blink_next_transition() {
+    use std::time::Duration;
+    // Assertions within 5ms
+    assert_ms(
+        Block::cursor_blink_next_transition(Duration::from_secs_f32(0.1)),
+        400.0,
+        "0.1s",
+    );
+    assert_ms(
+        Block::cursor_blink_next_transition(Duration::from_secs_f32(0.6)),
+        400.0,
+        "0.6s",
+    );
+    assert_ms(
+        Block::cursor_blink_next_transition(Duration::from_secs_f32(1.1)),
+        400.0,
+        "1.1s",
+    );
+    assert_ms(
+        Block::cursor_blink_next_transition(Duration::from_secs_f32(0.0)),
+        500.0,
+        "0.0s",
+    );
+    assert_ms(
+        Block::cursor_blink_next_transition(Duration::from_secs_f32(1.49)),
+        10.0,
+        "1.49s",
+    );
+
+    // Guard against busy timer loop: delay always > 0 and <= 500ms
+    for elapsed in [0.0, 0.25, 0.5, 0.75, 0.99, 1.0, 3.7] {
+        let d = Block::cursor_blink_next_transition(Duration::from_secs_f32(elapsed));
+        assert!(
+            d > Duration::ZERO,
+            "delay must be > 0 for elapsed {elapsed}"
+        );
+        assert!(
+            d <= Duration::from_millis(500),
+            "delay must be <= 500ms for elapsed {elapsed}"
+        );
+    }
+}

@@ -170,6 +170,9 @@ pub struct Block {
     pub vertical_motion_x: Option<Pixels>,
     /// Running cursor repaint loop, cancelled when dropped.
     pub(super) cursor_blink_task: Option<Task<()>>,
+    /// Last cursor visibility state reported to the renderer by the blink task.
+    pub(super) cursor_blink_visible: bool,
+
     /// Cached projection used to show editable inline delimiters for the
     /// currently touched inline span(s).
     pub(crate) projection: Option<ExpandedInlineProjection>,
@@ -305,6 +308,8 @@ impl Block {
             cursor_blink_epoch: Instant::now(),
             vertical_motion_x: None,
             cursor_blink_task: None,
+            cursor_blink_visible: true,
+
             projection: None,
             projection_cache_key: None,
             cached_display_text: SharedString::default(),
@@ -2175,41 +2180,82 @@ impl Block {
         cx.notify();
     }
 
-    /// Starts a 33 ms cursor repaint loop while blink opacity is animating.
-    /// During the first 0.5 s after an epoch reset, opacity stays at 1.0 and
-    /// the timer skips unnecessary repaints.
+    /// Starts the cursor blink task: sleeps until the next blink transition,
+    /// then repaints only if the cursor visibility actually changed.
     ///
-    /// The blink task is automatically cancelled when the block loses focus
-    /// (the task handle is dropped in [`Block::render`]).
+    /// This replaces an earlier 33 ms repaint loop that repainted the whole
+    /// window about 30 times per second while any block was focused.
+    ///
+    /// The task is cancelled when the block loses focus or the window stops
+    /// being active (the handle is dropped in [`Block::render`]).
     pub(super) fn start_cursor_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_blink_epoch = Instant::now();
+        self.cursor_blink_visible = true;
         self.cursor_blink_task = Some(cx.spawn(
             async |this: WeakEntity<Block>, cx: &mut AsyncApp| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-                if this
-                    .update(cx, |this: &mut Block, cx: &mut Context<Block>| {
-                        if this.cursor_blink_epoch.elapsed().as_secs_f32() >= 0.5 {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
+                let delay = match this.update(cx, |this: &mut Block, _cx| {
+                    Block::cursor_blink_next_transition(this.cursor_blink_epoch.elapsed())
+                }) {
+                    Ok(delay) => delay,
+                    Err(_) => break,
+                };
+                cx.background_executor().timer(delay).await;
+                let updated = this.update(cx, |this: &mut Block, cx: &mut Context<Block>| {
+                    let visible = this.cursor_opacity() > 0.5;
+                    if visible != this.cursor_blink_visible {
+                        this.cursor_blink_visible = visible;
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
                     break;
                 }
             },
         ));
     }
 
-    /// Cosine blink opacity: fully opaque for 0.5 s, then a 1 s period.
+    /// Cursor opacity: fully opaque for the first 0.5 s after an epoch reset,
+    /// then a hard on/off blink with a 0.5 s visible and 0.5 s hidden phase.
+    ///
+    /// Stepping instead of fading matches the native caret and lets the blink
+    /// task repaint only on transitions (about 2 repaints per second) instead
+    /// of every animation frame.
     pub fn cursor_opacity(&self) -> f32 {
-        let elapsed = self.cursor_blink_epoch.elapsed().as_secs_f32();
-        if elapsed < 0.5 {
+        Self::cursor_opacity_at(self.cursor_blink_epoch.elapsed())
+    }
+
+    /// Stepped cursor opacity for an elapsed time since the last blink epoch
+    /// reset. Split out from [`Self::cursor_opacity`] so it is unit-testable.
+    pub fn cursor_opacity_at(elapsed: Duration) -> f32 {
+        /// Solid phase right after any cursor movement or keystroke.
+        const HOLD: f32 = 0.5;
+        /// On and off halves of the blink cycle.
+        const HALF_PERIOD: f32 = 0.5;
+        let elapsed = elapsed.as_secs_f32();
+        if elapsed < HOLD {
             return 1.0;
         }
-        let t = elapsed - 0.5;
-        (f32::cos(t * std::f32::consts::TAU) + 1.0) / 2.0
+        if (elapsed - HOLD) % (HALF_PERIOD * 2.0) < HALF_PERIOD {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Time until the next visible/hidden transition of the cursor blink.
+    ///
+    /// Clamped to at least 8 ms so float rounding cannot spin the background
+    /// timer, and at most 500 ms so an epoch reset is observed promptly.
+    pub(super) fn cursor_blink_next_transition(elapsed: Duration) -> Duration {
+        const HOLD: f32 = 0.5;
+        const HALF_PERIOD: f32 = 0.5;
+        let elapsed = elapsed.as_secs_f32();
+        let remaining = if elapsed < HOLD {
+            HOLD - elapsed
+        } else {
+            HALF_PERIOD - ((elapsed - HOLD) % HALF_PERIOD)
+        };
+        Duration::from_secs_f32(remaining.clamp(0.008, HALF_PERIOD))
     }
 
     /// Returns the active selection endpoint as a display UTF-8 byte offset.

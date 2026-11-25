@@ -1958,9 +1958,13 @@ impl Render for Block {
         // same way script spans already behave.
         self.sync_inline_projection_for_focus(focused && !showing_rendered_image);
 
-        if input_active && self.cursor_blink_task.is_none() {
+        // A background/occluded window never shows the caret, so the blink task
+        // must not repaint it. GPUI refreshes on activation changes, so render
+        // runs again and restarts the task when the window becomes key.
+        let blink_active = input_active && window.is_window_active();
+        if blink_active && self.cursor_blink_task.is_none() {
             self.start_cursor_blink(cx);
-        } else if !input_active && self.cursor_blink_task.is_some() {
+        } else if !blink_active && self.cursor_blink_task.is_some() {
             self.cursor_blink_task = None;
         }
         if !input_active {
@@ -2095,9 +2099,10 @@ impl Render for Block {
                     BlockKind::HtmlBlock | BlockKind::MathBlock | BlockKind::MermaidBlock
                 ))
         {
-            if focused && self.cursor_blink_task.is_none() {
+            let source_blink_active = focused && window.is_window_active();
+            if source_blink_active && self.cursor_blink_task.is_none() {
                 self.start_cursor_blink(cx);
-            } else if !focused && self.cursor_blink_task.is_some() {
+            } else if !source_blink_active && self.cursor_blink_task.is_some() {
                 self.cursor_blink_task = None;
             }
             let source_base = self

@@ -70,6 +70,11 @@ pub(super) enum ImagePastePrompt {
 /// emitted by child blocks. Structural changes are handled centrally so focus,
 /// scrolling, dirty tracking, and serialization stay synchronized.
 pub struct Editor {
+    /// Current document revision; bumped on every dirty mark.
+    pub(crate) document_revision: usize,
+    /// Memoized source selection snapshots keyed by (revision, view_mode, entity, range, reversed).
+    /// Cleared when size reaches 64 entries.
+    pub(crate) selection_snapshot_cache: HashMap<(usize, ViewMode, EntityId, std::ops::Range<usize>, bool), UndoSelectionSnapshot>,
     /// Structural owner of roots and cached visible-order metadata.
     document: DocumentTree,
     /// Cell editors are indexed separately because they are not document-tree nodes.
@@ -187,6 +192,8 @@ pub struct Editor {
     scrollbar_visible_until: Instant,
     /// Task that repaints after the scrollbar visibility deadline.
     scrollbar_fade_task: Option<Task<()>>,
+    /// Number of attempts to re-check caret visibility after layout.
+    scroll_recheck_attempts: u8,
     /// Forces a repaint shortly after a pending scroll-into-view that could
     /// not be satisfied yet (the target block has no measured bounds), so the
     /// scroll lands on the next frame instead of waiting for the cursor blink.
@@ -380,7 +387,7 @@ pub(super) struct SourceTargetMapping {
 }
 
 /// The two editing views the editor can present.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ViewMode {
     /// Rich rendered view where each block is styled by its semantic kind.
     Rendered,
@@ -446,6 +453,8 @@ impl Editor {
             pending_window_edited: false,
             pending_window_title_refresh: false,
             document_dirty: false,
+            document_revision: 0,
+            selection_snapshot_cache: HashMap::new(),
             file_path,
             scroll_handle: ScrollHandle::new(),
             last_scroll_viewport_size: None,
@@ -483,6 +492,7 @@ impl Editor {
             scrollbar_hovered: false,
             scrollbar_visible_until: Instant::now(),
             scrollbar_fade_task: None,
+            scroll_recheck_attempts: 0,
             scroll_recheck_task: None,
             scrollbar_drag: None,
             undo_history: Vec::new(),

@@ -12,7 +12,7 @@ impl Editor {
     }
 
     /// Captures the current selection as source offsets, including its direction.
-    pub(super) fn capture_source_selection_snapshot(&self, cx: &App) -> UndoSelectionSnapshot {
+    pub(super) fn capture_source_selection_snapshot(&mut self, cx: &App) -> UndoSelectionSnapshot {
         if let Some(snapshot) = self.cross_block_source_selection_snapshot(cx) {
             return snapshot;
         }
@@ -34,6 +34,19 @@ impl Editor {
         let Some(target) = self.current_edit_target_from_state(cx) else {
             return self.last_selection_snapshot.clone();
         };
+        let target_read = target.read(cx);
+        let key = (
+            self.document_revision,
+            self.view_mode,
+            target.entity_id(),
+            target_read.selected_range.clone(),
+            target_read.selection_reversed,
+        );
+
+        if let Some(snapshot) = self.selection_snapshot_cache.get(&key) {
+            return snapshot.clone();
+        }
+
         let Some(mapping) = self
             .build_source_target_mappings(cx)
             .into_iter()
@@ -42,24 +55,27 @@ impl Editor {
             return self.last_selection_snapshot.clone();
         };
 
-        let selected_range = target.read(cx).selected_range.clone();
-        let content_range = target
-            .read(cx)
-            .current_range_to_markdown_range(selected_range);
+        let selected_range = target_read.selected_range.clone();
+        let content_range = target_read.current_range_to_markdown_range(selected_range);
         let max_offset = mapping.content_to_source.len().saturating_sub(1);
         let start = mapping.full_source_range.start
             + mapping.content_to_source[content_range.start.min(max_offset)];
         let end = mapping.full_source_range.start
             + mapping.content_to_source[content_range.end.min(max_offset)];
 
-        UndoSelectionSnapshot {
+        let snapshot = UndoSelectionSnapshot {
             range: start..end,
-            reversed: target.read(cx).selection_reversed,
+            reversed: target_read.selection_reversed,
+        };
+        if self.selection_snapshot_cache.len() >= 64 {
+            self.selection_snapshot_cache.clear();
         }
+        self.selection_snapshot_cache.insert(key, snapshot.clone());
+        snapshot
     }
 
     /// Captures document source and selection at the current instant.
-    pub(super) fn capture_history_entry(&self, kind: UndoCaptureKind, cx: &App) -> HistoryEntry {
+    pub(super) fn capture_history_entry(&mut self, kind: UndoCaptureKind, cx: &App) -> HistoryEntry {
         HistoryEntry {
             source_text: self.current_document_source(cx),
             selection: self.capture_source_selection_snapshot(cx),
@@ -308,10 +324,12 @@ impl Editor {
         }
 
         self.apply_selection_snapshot_in_current_mode(&entry.selection, cx);
+        self.scroll_recheck_attempts = 0;
         self.pending_scroll_active_block_into_view = true;
         self.pending_scroll_recheck_after_layout = true;
         self.last_scroll_viewport_size = None;
         self.refresh_stable_document_snapshot(cx);
+        self.document_revision = self.document_revision.wrapping_add(1);
     }
 
     /// Reparses rendered quotes while preserving the source-based selection.
@@ -330,9 +348,11 @@ impl Editor {
         self.rebuild_table_runtimes(cx);
         self.rebuild_image_runtimes(cx);
         self.apply_selection_snapshot_in_current_mode(&selection_snapshot, cx);
+        self.scroll_recheck_attempts = 0;
         self.pending_scroll_active_block_into_view = true;
         self.pending_scroll_recheck_after_layout = true;
         self.last_scroll_viewport_size = None;
+        self.mark_dirty(cx);
     }
 
     /// Restores the preceding document state and pushes the current one onto redo.

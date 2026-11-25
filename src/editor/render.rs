@@ -24,6 +24,7 @@ pub(crate) const ABOUT_GITHUB_URL: &str = "https://github.com/manyougz/velotype"
 /// Rows within this many pixels of the viewport stay mounted, so a fast flick
 /// paints them before they scroll in instead of showing a blank edge.
 const RENDER_OVERDRAW_PX: f32 = 800.0;
+pub(crate) const MAX_SCROLL_RECHECK_ATTEMPTS: u8 = 30;
 
 /// Opens the project URL through GPUI's URL handler.
 pub(crate) fn open_about_github_url(cx: &mut App) {
@@ -487,17 +488,39 @@ impl Editor {
         let has_bounds = self.ensure_focused_caret_visible(window, cx);
         if self.pending_scroll_recheck_after_layout {
             self.pending_scroll_recheck_after_layout = false;
+            self.scroll_recheck_attempts = 0;
             self.schedule_scroll_recheck(cx);
             return;
         }
 
         if !has_bounds {
-            self.schedule_scroll_recheck(cx);
+            if self.consume_scroll_recheck_attempt() {
+                self.schedule_scroll_recheck(cx);
+            } else {
+                self.pending_scroll_active_block_into_view = false;
+                self.scroll_recheck_task = None;
+            }
             return;
         }
 
         self.pending_scroll_active_block_into_view = false;
         self.scroll_recheck_task = None;
+        self.scroll_recheck_attempts = 0;
+    }
+
+    /// Charges one scroll-recheck attempt against the per-request budget.
+    ///
+    /// Returns `true` while budget remains. When the budget is exhausted the
+    /// counter is reset to zero so the next scroll-into-view request starts
+    /// with a fresh budget instead of being permanently refused.
+    pub(crate) fn consume_scroll_recheck_attempt(&mut self) -> bool {
+        if self.scroll_recheck_attempts < MAX_SCROLL_RECHECK_ATTEMPTS {
+            self.scroll_recheck_attempts += 1;
+            true
+        } else {
+            self.scroll_recheck_attempts = 0;
+            false
+        }
     }
 
     /// Requests a repaint one frame out so a still-pending scroll-into-view can
