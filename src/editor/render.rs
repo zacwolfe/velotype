@@ -479,6 +479,31 @@ impl Editor {
             return;
         }
 
+        // The column was rebuilt on the way back into rendered mode, and the
+        // first layout pass clamps the offset against a content size that is
+        // still collapsing. Re-apply the captured reader position until a frame
+        // reports it survived layout.
+        if self.view_mode == super::ViewMode::Rendered {
+            if let Some(target_y) = self.carried_scroll_offset {
+                let survived = self.carried_scroll_applied
+                    && (self.scroll_handle.offset().y - px(target_y)).abs() <= px(1.0);
+                if survived {
+                    self.carried_scroll_offset = None;
+                    self.carried_scroll_applied = false;
+                } else {
+                    self.carried_scroll_applied = true;
+                    self.scroll_handle.set_offset(point(px(0.0), px(target_y)));
+                    // The restored reader position outranks a queued caret scroll.
+                    self.pending_scroll_active_block_into_view = false;
+                    self.pending_scroll_recheck_after_layout = false;
+                    self.scroll_recheck_task = None;
+                    self.scroll_recheck_attempts = 0;
+                    self.schedule_scroll_recheck(cx);
+                }
+                return;
+            }
+        }
+
         if !self.pending_scroll_active_block_into_view {
             return;
         }
@@ -1919,6 +1944,16 @@ impl Render for Editor {
         if width_changed {
             self.row_stride_cache.clear();
             self.row_stride_width = Some(centered_width);
+            self.carried_row_footprints = None;
+        } else {
+            // Source mode renders the whole document as one row, so restoring (and
+            // therefore consuming) the carried footprints there would drop them
+            // before the rebuilt rendered column could take them back.
+            if self.view_mode == super::ViewMode::Rendered {
+                for (id, stride) in self.restore_carried_row_footprints(cx) {
+                    self.row_stride_cache.insert(id, stride);
+                }
+            }
         }
 
         // The scroll container records every mounted child's layout bounds, so

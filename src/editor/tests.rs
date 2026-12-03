@@ -3618,3 +3618,78 @@ async fn toggle_view_mode_preserves_callout_table_cell_position(cx: &mut TestApp
         assert_eq!(editor.pending_focus, Some(restored_cell.entity_id()));
     });
 }
+
+#[gpui::test]
+async fn view_mode_round_trip_keeps_measured_row_footprints(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    let lines: Vec<String> = (0..60).map(|index| format!("diagram line {index}")).collect();
+    let mut markdown = format!("## Above\n\n{}\n\n", lines.join("  \n")); // hard line breaks => ONE tall paragraph block
+    for index in 0..40 { markdown.push_str(&format!("Paragraph below {index}.\n\n")); }
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+
+    // The reader's caret sits below the diagram, which is what makes the round
+    // trip need the carried footprints: the scroll target is deep in the column.
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let target = visible[visible.len() - 1].entity.clone();
+        target.update(cx, |block, _cx| block.selected_range = 1..1);
+        editor.active_entity_id = Some(target.entity_id());
+    });
+
+    // Redraw a few times to get things settled
+    for _ in 0..4 { redraw(cx); }
+
+    // Scroll well past the tall row so it sits above the viewport.
+    for _ in 0..6 {
+        editor.update(cx, |editor, _cx| {
+            let max = editor.scroll_handle.max_offset().y;
+            editor
+                .scroll_handle
+                .set_offset(gpui::point(gpui::px(0.0), -(max * 0.95)));
+        });
+        redraw(cx);
+        redraw(cx);
+    }
+
+    // Snapshot the pre-toggle state
+    let (before_start, tall_stride_before, max_scroll_before) = editor.read_with(cx, |editor, cx| {
+        let run = editor.prev_mounted_run.expect("run after scrolling past the tall row");
+        let tall_id = editor.document.visible_blocks()[1].entity.entity_id();
+        (
+            run.row_start,
+            editor.row_stride_cache.get(&tall_id).copied(),
+            editor.scroll_handle.max_offset().y,
+        )
+    });
+    assert!(tall_stride_before.is_some_and(|stride| stride > 200.0), "the tall row must be cached with its real height, got {tall_stride_before:?}");
+    assert!(before_start >= 2, "the tall row must be above the viewport, run started at {before_start}");
+
+    // Toggle twice and redraw
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    redraw(cx);
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..4 { redraw(cx); }
+
+    // Assert the reader's position and the measurement survived
+    let (tall_stride_after, max_scroll_after, after_start) = editor.read_with(cx, |editor, _cx| {
+        let tall_id = editor.document.visible_blocks()[1].entity.entity_id();
+        (
+            editor.row_stride_cache.get(&tall_id).copied(),
+            editor.scroll_handle.max_offset().y,
+            editor.prev_mounted_run.map(|run| run.row_start),
+        )
+    });
+    assert!(
+        tall_stride_after.is_some_and(|stride| stride > 200.0),
+        "the tall row's measured footprint must survive the round trip, was {tall_stride_before:?} now {tall_stride_after:?}"
+    );
+    assert!(
+        max_scroll_after >= max_scroll_before * 0.95,
+        "the document must not collapse to minimum-height estimates after the round trip; max scroll was {max_scroll_before} now {max_scroll_after}"
+    );
+    assert!(
+        after_start.is_some_and(|start| start + 2 >= before_start),
+        "the reader must stay below the diagram across the round trip; run started at {before_start}, came back at {after_start:?}"
+    );
+}

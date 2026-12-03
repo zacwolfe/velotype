@@ -348,7 +348,12 @@ impl Editor {
         self.rendered_select_all_cycle = None;
         match self.view_mode {
             ViewMode::Rendered => {
+                // Leaving rendered mode: remember where the reader was so the
+                // rebuilt column can be returned to it.
+                self.carried_scroll_offset = Some(self.scroll_handle.offset().y.into());
+                self.carried_scroll_applied = false;
                 let markdown = self.document.markdown_text(cx);
+                self.carry_row_footprints_across_view_toggle(markdown.clone(), cx);
                 let block = Self::new_block(cx, BlockRecord::paragraph(markdown));
                 block.update(cx, |block, _cx| block.set_source_document_mode());
                 self.document.replace_roots(vec![block], cx);
@@ -379,7 +384,62 @@ impl Editor {
         self.dismiss_contextual_overlays(cx);
         self.sync_table_axis_visuals(cx);
         self.refresh_stable_document_snapshot(cx);
+        // The child indices in the previous run belong to the column we just
+        // replaced, so pairing them with the new rows would carry a stride onto
+        // the wrong row.
+        self.prev_mounted_run = None;
         cx.notify();
+    }
+
+    /// Remembers the row footprints measured in rendered mode before the block
+    /// entities are replaced.
+    pub(super) fn carry_row_footprints_across_view_toggle(&mut self, markdown: String, cx: &App) {
+        let rows: Vec<(BlockKind, Option<f32>)> = self
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| {
+                let block = visible.entity.read(cx);
+                (
+                    block.kind(),
+                    self.row_stride_cache.get(&visible.entity.entity_id()).copied(),
+                )
+            })
+            .collect();
+        self.carried_row_footprints = rows
+            .iter()
+            .any(|(_, stride)| stride.is_some())
+            .then(|| CarriedRowFootprints { markdown, rows });
+    }
+
+    /// Re-keys footprints captured before the last round trip onto the rebuilt
+    /// block entities, but only when the document came back byte for byte and
+    /// every visible block kept its kind.
+    pub(super) fn restore_carried_row_footprints(&mut self, cx: &App) -> Vec<(EntityId, f32)> {
+        let Some(carried) = self.carried_row_footprints.take() else {
+            return Vec::new();
+        };
+        if self.document.markdown_text(cx) != carried.markdown {
+            return Vec::new();
+        }
+        let visible_blocks = self.document.visible_blocks();
+        if visible_blocks.len() != carried.rows.len() {
+            return Vec::new();
+        }
+        let same_kinds = visible_blocks
+            .iter()
+            .zip(&carried.rows)
+            .all(|(visible, (kind, _))| visible.entity.read(cx).kind() == *kind);
+        if !same_kinds {
+            return Vec::new();
+        }
+        visible_blocks
+            .iter()
+            .zip(&carried.rows)
+            .filter_map(|(visible, (_, stride))| {
+                stride.map(|stride| (visible.entity.entity_id(), stride))
+            })
+            .collect()
     }
 
     /// Marks the document dirty and schedules window-title and edited-state

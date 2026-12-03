@@ -129,6 +129,20 @@ pub struct Editor {
     row_stride_width: Option<f32>,
     /// Where last frame's run sat among the scroll container's children.
     prev_mounted_run: Option<MountedRun>,
+    /// Row footprints captured before a view-mode round trip rebuilt the blocks.
+    /// Row strides are keyed by block entity, so rebuilding the column on the way
+    /// back would miss every entry and leave tall rows (diagrams) at the
+    /// minimum-height estimate, which shrinks the document and rewindows the
+    /// reader.
+    carried_row_footprints: Option<CarriedRowFootprints>,
+    /// Reader scroll offset captured before a rendered -> source -> rendered
+    /// toggle rebuilt the column. Layout clamps the offset against the
+    /// transiently short content size it measures first, so the captured value
+    /// has to be re-applied until a frame survives with it intact.
+    carried_scroll_offset: Option<f32>,
+    /// Whether `carried_scroll_offset` has already been re-applied; the next
+    /// rendered frame checks whether layout kept it.
+    carried_scroll_applied: bool,
     /// Whether this window already has the unsaved-changes close callback.
     close_guard_installed: bool,
     /// Whether the guarded-close confirmation is visible.
@@ -218,6 +232,16 @@ pub struct Editor {
     link_reference_definitions: Arc<LinkReferenceDefinitions>,
     /// Shared definition and occurrence lookup for footnote navigation.
     footnote_registry: Arc<FootnoteRegistry>,
+}
+
+/// Row footprints captured before a view-mode round trip rebuilt the blocks.
+#[derive(Clone)]
+pub(crate) struct CarriedRowFootprints {
+    /// Source text that was measured to determine the row footprints.
+    markdown: String,
+    /// Row footprints measured for each visible block, with a stride for each
+    /// block's kind if it was measured.
+    rows: Vec<(BlockKind, Option<f32>)>,
 }
 
 /// Runtime binding between a table block and one cell editor.
@@ -387,7 +411,7 @@ pub(super) struct SourceTargetMapping {
 }
 
 /// The two editing views the editor can present.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ViewMode {
     /// Rich rendered view where each block is styled by its semantic kind.
     Rendered,
@@ -462,6 +486,9 @@ impl Editor {
             row_stride_cache: HashMap::new(),
             row_stride_width: None,
             prev_mounted_run: None,
+            carried_row_footprints: None,
+            carried_scroll_offset: None,
+            carried_scroll_applied: false,
             close_guard_installed: false,
             show_unsaved_changes_dialog: false,
             update_save_prompt_active: false,
