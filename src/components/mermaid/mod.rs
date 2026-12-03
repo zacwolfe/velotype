@@ -68,7 +68,7 @@ pub(crate) struct MermaidSvgSize {
 
 /// Theme colors substituted for the renderer's hardcoded light palette.
 ///
-/// `mermaid-rs-renderer` emits a fixed set of seven hex colors as literal
+/// `mermaid-rs-renderer` emits a fixed set of ten hex colors as literal
 /// SVG attributes. This maps each of those exact colors onto the active
 /// theme so the diagram matches the surrounding editor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -80,6 +80,9 @@ pub(crate) struct MermaidPalette {
     primary_line: String,
     secondary_line: String,
     subtle_line: String,
+    note_fill: String,
+    note_border: String,
+    activation_fill: String,
 }
 
 impl MermaidPalette {
@@ -93,12 +96,15 @@ impl MermaidPalette {
             primary_line: svg_color(c.separator_color),
             secondary_line: svg_color(c.table_border),
             subtle_line: svg_color(c.table_border),
+            note_fill: svg_color(c.callout_note_bg),
+            note_border: svg_color(c.callout_note_border),
+            activation_fill: svg_color(c.table_border),
         }
     }
 
     /// The renderer's fixed hex colors mapped to their themed replacement,
     /// keyed by uppercase 6-digit hex with no leading `#`.
-    fn mapping(&self) -> [(&'static str, &str); 7] {
+    fn mapping(&self) -> [(&'static str, &str); 10] {
         [
             ("FFFFFF", self.background.as_str()),
             ("0F172A", self.text.as_str()),
@@ -107,6 +113,9 @@ impl MermaidPalette {
             ("64748B", self.primary_line.as_str()),
             ("94A3B8", self.secondary_line.as_str()),
             ("CBD5E1", self.subtle_line.as_str()),
+            ("FFF7ED", self.note_fill.as_str()),
+            ("FDBA74", self.note_border.as_str()),
+            ("E2E8F0", self.activation_fill.as_str()),
         ]
     }
 
@@ -824,6 +833,9 @@ mod tests {
             primary_line: "#000003".to_string(),
             secondary_line: "#000004".to_string(),
             subtle_line: "#000005".to_string(),
+            note_fill: "#000006".to_string(),
+            note_border: "#000007".to_string(),
+            activation_fill: "#000008".to_string(),
         }
     }
 
@@ -1098,7 +1110,7 @@ mod tests {
     #[test]
     fn recolor_maps_every_palette_entry() {
         let palette = test_palette();
-        let svg = "#FFFFFF #0F172A #F8FAFC #F1F5F9 #64748B #94A3B8 #CBD5E1";
+        let svg = "#FFFFFF #0F172A #F8FAFC #F1F5F9 #64748B #94A3B8 #CBD5E1 #FFF7ED #FDBA74 #E2E8F0";
         let recolored = recolor_mermaid_svg(svg, &palette);
         let expected = [
             &palette.background,
@@ -1108,6 +1120,9 @@ mod tests {
             &palette.primary_line,
             &palette.secondary_line,
             &palette.subtle_line,
+            &palette.note_fill,
+            &palette.note_border,
+            &palette.activation_fill,
         ]
         .iter()
         .map(|value| value.as_str())
@@ -1155,5 +1170,22 @@ mod tests {
         let eight_digit = r##"<rect fill="#0F172A80"/>"##;
         assert_eq!(recolor_mermaid_svg(three_digit, &palette), three_digit);
         assert_eq!(recolor_mermaid_svg(eight_digit, &palette), eight_digit);
+    }
+
+    #[test]
+    fn recolor_maps_sequence_note_and_activation_colors() {
+        let palette = test_palette();
+        let svg = r##"<path d="M 0 0 L 10 0 L 10 10 Z" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.1"/><circle cx="1" cy="1" r="5" fill="#E2E8F0"/>"##;
+        let recolored = recolor_mermaid_svg(svg, &palette);
+        assert_eq!(
+            recolored,
+            format!(
+                r##"<path d="M 0 0 L 10 0 L 10 10 Z" fill="{}" stroke="{}" stroke-width="1.1"/><circle cx="1" cy="1" r="5" fill="{}"/>"##,
+                palette.note_fill, palette.note_border, palette.activation_fill
+            )
+        );
+        assert!(!recolored.contains("#FFF7ED"));
+        assert!(!recolored.contains("#FDBA74"));
+        assert!(!recolored.contains("#E2E8F0"));
     }
 }
