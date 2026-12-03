@@ -300,11 +300,26 @@ pub struct Editor {
     link_reference_definitions: Arc<LinkReferenceDefinitions>,
     /// Shared definition and occurrence lookup for footnote navigation.
     footnote_registry: Arc<FootnoteRegistry>,
+    /// Whether the next frame must mount every row so all footprints re-measure.
+    pending_full_measure: bool,
+    /// Footprints measured in rendered mode before the block entities were
+    /// replaced; re-keyed onto the rebuilt rows after a round trip.
+    carried_row_footprints: Option<CarriedRowFootprints>,
     /// Keeps the editor re-rendering when [`crate::config::EditorSettings`]
     /// changes (e.g. table/reveal preferences applied from the preferences
     /// window), so already-open documents reflect the new values immediately
     /// instead of waiting for a reopen or restart.
     editor_settings_observer: Option<Subscription>,
+}
+
+/// Row footprints captured before a view-mode round trip rebuilt the blocks.
+#[derive(Clone)]
+pub(crate) struct CarriedRowFootprints {
+    /// Source text that was measured to determine the row footprints.
+    markdown: String,
+    /// Row footprints measured for each visible block, with a stride for each
+    /// block's kind if it was measured.
+    rows: Vec<(BlockKind, Option<f32>)>,
 }
 
 /// Runtime binding between a table block and one cell editor.
@@ -623,6 +638,8 @@ impl Editor {
             pending_drop_replace_after_save: false,
             drop_replace_restore_focus: None,
             info_dialog: None,
+            pending_full_measure: false,
+            carried_row_footprints: None,
             expanded_image: None,
             expanded_diagram: None,
             workspace: WorkspaceState::from_settings(cx),

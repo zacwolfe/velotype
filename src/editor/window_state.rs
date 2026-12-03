@@ -356,6 +356,9 @@ impl Editor {
         match self.view_mode {
             ViewMode::Rendered => {
                 let markdown = self.document.markdown_text(cx);
+                // Leaving rendered mode: remember the measured footprints so the
+                // rebuilt column can restore them when it comes back.
+                self.carry_row_footprints_across_view_toggle(markdown.clone(), cx);
                 let block = Self::new_block(cx, BlockRecord::paragraph(markdown));
                 block.update(cx, |block, _cx| block.set_source_document_mode());
                 self.document.replace_roots(vec![block], cx);
@@ -398,6 +401,12 @@ impl Editor {
         self.dismiss_contextual_overlays(cx);
         self.sync_table_axis_visuals(cx);
         self.refresh_stable_document_snapshot(cx);
+        // The child indices in the previous run belong to the column we just
+        // replaced, so pairing them with the new rows would carry a stride onto
+        // the wrong row.
+        self.prev_mounted_run = None;
+        // Request a full row measurement after view mode toggle
+        self.set_pending_full_measure(true);
         cx.notify();
     }
 
@@ -624,5 +633,68 @@ impl Editor {
         if had_open_menu || had_open_submenu || had_hover_state || had_pending_close {
             cx.notify();
         }
+    }
+
+    /// Remembers the row footprints measured in rendered mode before the block
+    /// entities are replaced.
+    pub(super) fn carry_row_footprints_across_view_toggle(&mut self, markdown: String, cx: &App) {
+        let rows: Vec<(BlockKind, Option<f32>)> = self
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| {
+                let block = visible.entity.read(cx);
+                (
+                    block.kind(),
+                    self.row_stride_cache
+                        .get(&visible.entity.entity_id())
+                        .copied(),
+                )
+            })
+            .collect();
+        self.carried_row_footprints = rows
+            .iter()
+            .any(|(_, stride)| stride.is_some())
+            .then_some(CarriedRowFootprints { markdown, rows });
+    }
+
+    /// Re-keys footprints captured before the last round trip onto the rebuilt
+    /// block entities, but only when the document came back byte for byte and
+    /// every visible block kept its kind.
+    pub(super) fn restore_carried_row_footprints(&mut self, cx: &App) -> Vec<(EntityId, f32)> {
+        let Some(carried) = self.carried_row_footprints.take() else {
+            return Vec::new();
+        };
+        if self.document.markdown_text(cx) != carried.markdown {
+            return Vec::new();
+        }
+        let visible_blocks = self.document.visible_blocks();
+        if visible_blocks.len() != carried.rows.len() {
+            return Vec::new();
+        }
+        let same_kinds = visible_blocks
+            .iter()
+            .zip(&carried.rows)
+            .all(|(visible, (kind, _))| visible.entity.read(cx).kind() == *kind);
+        if !same_kinds {
+            return Vec::new();
+        }
+        visible_blocks
+            .iter()
+            .zip(&carried.rows)
+            .filter_map(|(visible, (_, stride))| {
+                stride.map(|stride| (visible.entity.entity_id(), stride))
+            })
+            .collect()
+    }
+
+    /// Sets whether the next frame must mount every row so all footprints re-measure.
+    pub(super) fn set_pending_full_measure(&mut self, pending: bool) {
+        self.pending_full_measure = pending;
+    }
+
+    /// Returns true if the next frame must mount every row so all footprints re-measure.
+    pub(super) fn pending_full_measure(&self) -> bool {
+        self.pending_full_measure
     }
 }

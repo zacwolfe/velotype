@@ -2206,6 +2206,21 @@ impl Render for Editor {
         if width_changed {
             self.row_stride_cache.clear();
             self.row_stride_width = Some(centered_width);
+            // The footprints were measured at the old column width.
+            self.carried_row_footprints = None;
+        } else if self.pending_full_measure() {
+            // A view-mode toggle rebuilt the rows, so every cached stride is
+            // keyed to a dead entity and has to go. The carried footprints stay
+            // put: the trailing rendered frame re-keys them onto the new blocks.
+            self.row_stride_cache.clear();
+            self.row_stride_width = Some(centered_width);
+        } else if self.view_mode == super::ViewMode::Rendered {
+            // Source mode renders the whole document as one row, so restoring
+            // (and therefore consuming) the carried footprints there would drop
+            // them before the rebuilt rendered column could take them back.
+            for (id, stride) in self.restore_carried_row_footprints(cx) {
+                self.row_stride_cache.insert(id, stride);
+            }
         }
 
         // The scroll container records every mounted child's layout bounds, so
@@ -2251,9 +2266,19 @@ impl Render for Editor {
             &strides,
             current_scroll_y,
             viewport_height,
-            RENDER_OVERDRAW_PX,
+            if self.pending_full_measure() {
+                // A view-mode toggle invalidated every cached footprint; mount
+                // a deep window so those rows re-measure before culling resumes.
+                viewport_height * 2.0
+            } else {
+                RENDER_OVERDRAW_PX
+            },
             focus_row,
         );
+
+        // One-shot: this frame mounted the deep window, and the stride harvest
+        // at the top of the next frame refreshes the cache from real bounds.
+        self.set_pending_full_measure(false);
 
         let island = render_window.focus_island;
         let island_before_run = island.is_some_and(|island| island.row < render_window.run_start);
