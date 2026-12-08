@@ -10465,6 +10465,28 @@ async fn select_down_extends_across_rendered_table(cx: &mut TestAppContext) {
             )
         });
 
+    // Resolve the table's cell ids from the runtime so the new cell-granular
+    // contract can be asserted exactly: header cells h0/h1, then first body
+    // row cells r0c0/r0c1. entity_id() takes no arguments.
+    let (h0_id, _h1_id, r0c0_id, _r0c1_id) = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(table_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                let runtime = block
+                    .table_runtime
+                    .clone()
+                    .expect("table runtime");
+                (
+                    runtime.header[0].entity_id(),
+                    runtime.header[1].entity_id(),
+                    runtime.rows[0][0].entity_id(),
+                    runtime.rows[0][1].entity_id(),
+                )
+            })
+    });
+
     // Step 2: focus the first paragraph and park the caret at offset 0.
     editor.update(cx, |editor, cx| {
         editor.focus_block(block0_id);
@@ -10502,8 +10524,9 @@ async fn select_down_extends_across_rendered_table(cx: &mut TestAppContext) {
          selected_range={para_range:?}, cross_block_selection_active={para_active}"
     );
 
-    // Step 4: after the first Shift+Down the head must have landed on the TABLE
-    // CONTAINER, not on a cell. This block measures the state after press #1.
+    // Step 4: after the first Shift+Down the head must have landed on the
+    // first HEADER CELL, not on the table container. This block measures the
+    // state after press #1.
     let cross = editor
         .read_with(cx, |editor, _| editor.cross_block_selection)
         .expect("step 4: the cross-block selection must exist after the first Shift+Down");
@@ -10516,9 +10539,10 @@ async fn select_down_extends_across_rendered_table(cx: &mut TestAppContext) {
         "step 4: the anchor offset must stay 0; layout=\n{layout}"
     );
     assert_eq!(
-        cross.focus.entity_id, table_id,
-        "step 4: the first Shift+Down must land the head on the TABLE CONTAINER, not a cell; \
-         measured focus={:?}@{}, table container={table_id:?}, layout=\n{layout}",
+        (cross.focus.entity_id, cross.focus.offset),
+        (h0_id, 0),
+        "step 4: the first Shift+Down must land the head on the first header cell, not the table container; \
+         measured focus={:?}@{}, first header cell={h0_id:?}@0, layout=\n{layout}",
         cross.focus.entity_id, cross.focus.offset
     );
     let table_block =
@@ -10540,15 +10564,40 @@ async fn select_down_extends_across_rendered_table(cx: &mut TestAppContext) {
          cross_block_selection_active={table_active}, visible_len={table_visible_len}"
     );
 
-    // Step 5: second Shift+Down. THE KEY DISCRIMINATOR: the head must advance
+    // Step 4b: second Shift+Down. The head must advance exactly one row inside
+    // the table, from the first header cell onto the first body row's first
+    // cell. This block measures the state after press #2.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 4b: the cross-block selection must survive the second Shift+Down");
+    println!(
+        "step 4b measured focus after second Shift+Down: {:?}@{}",
+        cross.focus.entity_id, cross.focus.offset
+    );
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 0),
+        "step 4b: the anchor must stay on the first paragraph; layout=\n{layout}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (r0c0_id, 0),
+        "step 4b: the second Shift+Down must advance exactly one row inside the table, onto the first body row's first cell; \
+         measured focus={:?}@{}, first body row first cell={r0c0_id:?}@0, layout=\n{layout}",
+        cross.focus.entity_id, cross.focus.offset
+    );
+
+    // Step 5: third Shift+Down. THE KEY DISCRIMINATOR: the head must advance
     // past the table onto the third visible block ("after") at offset 0.
     cx.simulate_keystrokes("shift-down");
     redraw(cx);
     let cross = editor
         .read_with(cx, |editor, _| editor.cross_block_selection)
-        .expect("step 5: the cross-block selection must survive the second Shift+Down");
+        .expect("step 5: the cross-block selection must survive the third Shift+Down");
     println!(
-        "step 5 cross selection after second Shift+Down: anchor={:?}@{}, focus={:?}@{}",
+        "step 5 cross selection after third Shift+Down: anchor={:?}@{}, focus={:?}@{}",
         cross.anchor.entity_id, cross.anchor.offset, cross.focus.entity_id, cross.focus.offset
     );
     assert_eq!(
@@ -10567,14 +10616,14 @@ async fn select_down_extends_across_rendered_table(cx: &mut TestAppContext) {
     assert_eq!(
         (cross.focus.entity_id, cross.focus.offset),
         (block2_id, 0),
-        "step 5: the second Shift+Down must advance past the table onto the third visible block; \
+        "step 5: the third Shift+Down must advance past the table onto the third visible block; \
          measured focus={:?}@{} (display_text={focused_display:?}), \
          expected third block={block2_id:?}@0, layout=\n{layout}",
         cross.focus.entity_id,
         cross.focus.offset
     );
 
-    // Step 5b: third Shift+Down at the document end. There is no fourth visible
+    // Step 5b: fourth Shift+Down at the document end. There is no fifth visible
     // block to hop into, so the press clamps the focus endpoint onto the last
     // visible block's final row instead of being a no-op.
     let block2_len = editor.read_with(cx, |editor, _| {
@@ -10596,17 +10645,22 @@ async fn select_down_extends_across_rendered_table(cx: &mut TestAppContext) {
     assert_eq!(
         (cross.focus.entity_id, cross.focus.offset),
         (block2_id, block2_len),
-        "step 5b: the third Shift+Down at the document end must clamp the focus endpoint onto the last visible block's final row end; measured focus={:?}@{} (visible_len={block2_len}), expected={block2_id:?}@{block2_len}, layout=\n{layout}",
+        "step 5b: the fourth Shift+Down at the document end must clamp the focus endpoint onto the last visible block's final row end; measured focus={:?}@{} (visible_len={block2_len}), expected={block2_id:?}@{block2_len}, layout=\n{layout}",
         cross.focus.entity_id,
         cross.focus.offset
     );
 
-    // Step 6: Shift+Up must pull the head back onto the TABLE CONTAINER.
+    // Step 6: Shift+Up must pull the head back onto the TABLE CONTAINER
+    // (container-granular pull-back of an existing cross-block selection).
     cx.simulate_keystrokes("shift-up");
     redraw(cx);
     let cross = editor
         .read_with(cx, |editor, _| editor.cross_block_selection)
         .expect("step 6: the cross-block selection must still exist after Shift+Up");
+    println!(
+        "step 6 measured focus after shift-up: {:?}@{}",
+        cross.focus.entity_id, cross.focus.offset
+    );
     assert_eq!(
         cross.focus.entity_id, table_id,
         "step 6: Shift+Up must return the focus endpoint to the table container; \
@@ -10668,6 +10722,28 @@ async fn select_down_across_rendered_table_highlights_cells(cx: &mut TestAppCont
                 layout,
             )
         });
+
+    // Resolve the table's cell ids from the runtime so the new cell-granular
+    // contract can be asserted exactly: header cells h0/h1, then first body
+    // row cells r0c0/r0c1. entity_id() takes no arguments.
+    let (h0_id, _h1_id, r0c0_id, _r0c1_id) = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(table_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                let runtime = block
+                    .table_runtime
+                    .clone()
+                    .expect("table runtime");
+                (
+                    runtime.header[0].entity_id(),
+                    runtime.header[1].entity_id(),
+                    runtime.rows[0][0].entity_id(),
+                    runtime.rows[0][1].entity_id(),
+                )
+            })
+    });
 
     // Focus the first paragraph and park the caret at offset 0.
     editor.update(cx, |editor, cx| {
@@ -10745,8 +10821,9 @@ async fn select_down_across_rendered_table_highlights_cells(cx: &mut TestAppCont
         "phase 1: baseline cell highlights must all be None; measured=[{measured}], layout=\n{layout}"
     );
 
-    // Phase 2: first Shift+Down. The head must land on the table container at
-    // offset 0, and every cell highlight must flip to Selected.
+    // Phase 2: press #1 of Shift+Down. The head must land on the FIRST HEADER
+    // CELL at offset 0, and only the first header row is covered: exactly h0
+    // highlights Selected while h1, r0c0, and r0c1 stay None.
     cx.simulate_keystrokes("shift-down");
     redraw(cx);
     let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
@@ -10761,37 +10838,74 @@ async fn select_down_across_rendered_table_highlights_cells(cx: &mut TestAppCont
     let cross = cross.expect("phase 2: cross-block selection must exist (asserted above)");
     assert_eq!(
         (cross.focus.entity_id, cross.focus.offset),
-        (table_id, 0),
-        "phase 2: focus must be the table container at offset 0; measured=({:?}, {}), cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
+        (h0_id, 0),
+        "phase 2: focus must be the first header cell at offset 0; measured=({:?}, {}), expected=({h0_id:?}, 0), cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
         cross.focus.entity_id,
         cross.focus.offset
     );
-    assert!(
-        highlights
-            .iter()
-            .all(|highlight| *highlight == TableAxisHighlight::Selected),
-        "phase 2: every cell highlight must be Selected while the table is covered; measured=[{measured}], cross={cross_desc}, layout=\n{layout}"
+    assert_eq!(
+        highlights,
+        vec![
+            TableAxisHighlight::Selected,
+            TableAxisHighlight::None,
+            TableAxisHighlight::None,
+            TableAxisHighlight::None,
+        ],
+        "phase 2: only the first header row is covered, so exactly h0 is Selected while h1, r0c0, and r0c1 stay None; measured=[{measured}], expected=[h0=Selected, h1=None, r0c0=None, r0c1=None], cross={cross_desc}, layout=\n{layout}"
     );
 
-    // Phase 3: second Shift+Down. The head must advance past the table onto the
-    // third visible block ("after") at offset 0, and the table must STAY
-    // Selected because the selection still covers it.
+    // Phase 2b: press #2 of Shift+Down. The head must advance exactly one row
+    // inside the table onto the first body row's first cell; the covered cell
+    // set is now h0, h1, and r0c0 (row-major span), with r0c1 still None.
     cx.simulate_keystrokes("shift-down");
     redraw(cx);
     let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
     let cross_desc = describe_cross(cross);
     let (highlights, addresses) = collect_highlights(cx);
     let measured = describe(&highlights, &addresses);
-    println!("phase 3 highlights after second shift-down: [{measured}]");
+    println!("phase 2b highlights after second shift-down: [{measured}]");
     assert!(
         cross.is_some(),
-        "phase 3: cross-block selection must survive the second shift-down; cross={cross_desc}, highlights=[{measured}], layout=\n{layout}"
+        "phase 2b: cross-block selection must survive the second shift-down; cross={cross_desc}, highlights=[{measured}], layout=\n{layout}"
+    );
+    let cross = cross.expect("phase 2b: cross-block selection must exist (asserted above)");
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (r0c0_id, 0),
+        "phase 2b: focus must be the first body row's first cell at offset 0; measured=({:?}, {}), expected=({r0c0_id:?}, 0), cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    assert_eq!(
+        highlights,
+        vec![
+            TableAxisHighlight::Selected,
+            TableAxisHighlight::Selected,
+            TableAxisHighlight::Selected,
+            TableAxisHighlight::None,
+        ],
+        "phase 2b: the covered cell set must be exactly h0, h1, and r0c0 Selected with r0c1 None; measured=[{measured}], expected=[h0=Selected, h1=Selected, r0c0=Selected, r0c1=None], cross={cross_desc}, layout=\n{layout}"
+    );
+
+    // Phase 3: press #3 of Shift+Down. The head must advance past the table
+    // onto the third visible block ("after") at offset 0, and the whole table
+    // (h0, h1, r0c0, r0c1) must STAY Selected because the selection covers it.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    let cross_desc = describe_cross(cross);
+    let (highlights, addresses) = collect_highlights(cx);
+    let measured = describe(&highlights, &addresses);
+    println!("phase 3 highlights after third shift-down: [{measured}]");
+    assert!(
+        cross.is_some(),
+        "phase 3: cross-block selection must survive the third shift-down; cross={cross_desc}, highlights=[{measured}], layout=\n{layout}"
     );
     let cross = cross.expect("phase 3: cross-block selection must exist (asserted above)");
     assert_eq!(
         (cross.focus.entity_id, cross.focus.offset),
         (block2_id, 0),
-        "phase 3: focus must be the third visible block at offset 0; measured=({:?}, {}), expected=({block2_id:?}, 0), cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
+        "phase 3: the third shift-down must leave focus on the third visible block at offset 0; measured=({:?}, {}), expected=({block2_id:?}, 0), cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
         cross.focus.entity_id,
         cross.focus.offset
     );
@@ -10802,8 +10916,9 @@ async fn select_down_across_rendered_table_highlights_cells(cx: &mut TestAppCont
         "phase 3: cell highlights must stay Selected while the head is past the covered table; measured=[{measured}], cross={cross_desc}, layout=\n{layout}"
     );
 
-    // Phase 4: Shift+Up. The head must return to the table container, and the
-    // cells must stay Selected because the table is still covered.
+    // Phase 4: Shift+Up (press #4 overall). The head must return to the table
+    // container (container-granular pull-back), and the cells must stay
+    // Selected because the table is still covered (h0, h1, r0c0, r0c1).
     cx.simulate_keystrokes("shift-up");
     redraw(cx);
     let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
@@ -10830,7 +10945,7 @@ async fn select_down_across_rendered_table_highlights_cells(cx: &mut TestAppCont
     );
 
     // Phase 5: final Shift+Up. The selection must dissolve and every cell
-    // highlight must return to None.
+    // highlight (h0, h1, r0c0, r0c1) must return to None.
     cx.simulate_keystrokes("shift-up");
     redraw(cx);
     let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
