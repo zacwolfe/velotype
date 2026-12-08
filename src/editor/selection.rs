@@ -3000,4 +3000,387 @@ mod tests {
         });
         cx.quit();
     }
+
+    /// Resolves a cell of the table at `visible[1]` through its runtime.
+    fn table_cell_at(
+        table: &gpui::Entity<super::Block>,
+        row: usize,
+        column: usize,
+        cx: &mut Context<Editor>,
+    ) -> gpui::Entity<super::Block> {
+        table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime must exist")
+            .cell(super::TableCellPosition { row, column })
+            .expect("table cell must exist")
+    }
+
+    #[test]
+    fn cell_horizontal_selection_steps_cell_by_cell_right() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, TABLE_DOC.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            let cell_1_0 = table_cell_at(&table, 1, 0, cx);
+            let cell_1_1 = table_cell_at(&table, 1, 1, cx);
+            let gamma = visible[2].entity.clone();
+            let anchor = CrossBlockSelectionEndpoint {
+                entity_id: cell_1_0.entity_id(),
+                offset: 0,
+            };
+
+            // Seed a collapsed selection at the starting caret so the first
+            // dispatch anchors on cell(1, 0) at offset 0.
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor,
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: cell_1_0.entity_id(),
+                    offset: 0,
+                },
+            });
+
+            // Press 1: in-cell step within cell(1, 0) to offset 1.
+            editor.extend_cross_block_selection_horizontally(cell_1_0.entity_id(), 1, 0, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_0.entity_id(),
+                        offset: 1,
+                    },
+                })
+            );
+            assert_eq!(cell_1_0.read(cx).selected_range, 1..1);
+
+            // Press 2: hop into cell(1, 1) at offset 0. The row-major
+            // neighbour decode must map ordinal 2+1 onto row 1, column 1
+            // instead of wrapping into row 0.
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, 1, 0, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_1.entity_id(),
+                        offset: 0,
+                    },
+                })
+            );
+            assert_eq!(cell_1_1.read(cx).selected_range, 0..0);
+
+            // Press 3: in-cell step within cell(1, 1) to offset 1.
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, 1, 0, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_1.entity_id(),
+                        offset: 1,
+                    },
+                })
+            );
+            assert_eq!(cell_1_1.read(cx).selected_range, 1..1);
+
+            // Press 4: hop out of the table into the trailing paragraph.
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, 1, 0, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: gamma.entity_id(),
+                        offset: 0,
+                    },
+                })
+            );
+            assert_eq!(gamma.read(cx).selected_range, 0..0);
+
+            // The editor-wide anchor never moves during the walk.
+            assert_eq!(editor.cross_block_selection.unwrap().anchor, anchor);
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn cell_horizontal_selection_steps_cell_by_cell_left() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, TABLE_DOC.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            let cell_1_1 = table_cell_at(&table, 1, 1, cx);
+            let cell_1_0 = table_cell_at(&table, 1, 0, cx);
+            let cell_0_1 = table_cell_at(&table, 0, 1, cx);
+            let cell_0_0 = table_cell_at(&table, 0, 0, cx);
+            let alpha = visible[0].entity.clone();
+            let anchor = CrossBlockSelectionEndpoint {
+                entity_id: cell_1_1.entity_id(),
+                offset: 1,
+            };
+
+            // Seed a collapsed selection at the starting caret cell(1, 1)@1.
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor,
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: cell_1_1.entity_id(),
+                    offset: 1,
+                },
+            });
+
+            // Press 1: in-cell step within cell(1, 1) to offset 0.
+            editor.extend_cross_block_selection_horizontally(cell_1_1.entity_id(), -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_1.entity_id(),
+                        offset: 0,
+                    },
+                })
+            );
+            assert_eq!(cell_1_1.read(cx).selected_range, 0..0);
+
+            // Press 2: hop into cell(1, 0) landing at its end (offset 1).
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_0.entity_id(),
+                        offset: 1,
+                    },
+                })
+            );
+            assert_eq!(cell_1_0.read(cx).selected_range, 1..1);
+
+            // Press 3: in-cell step within cell(1, 0) to offset 0.
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_0.entity_id(),
+                        offset: 0,
+                    },
+                })
+            );
+            assert_eq!(cell_1_0.read(cx).selected_range, 0..0);
+
+            // Press 4: hop into the header row cell(0, 1) at its end.
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_0_1.entity_id(),
+                        offset: 1,
+                    },
+                })
+            );
+            assert_eq!(cell_0_1.read(cx).selected_range, 1..1);
+
+            // Press 5: in-cell step within cell(0, 1) to offset 0.
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_0_1.entity_id(),
+                        offset: 0,
+                    },
+                })
+            );
+            assert_eq!(cell_0_1.read(cx).selected_range, 0..0);
+
+            // Press 6: hop into cell(0, 0) landing at its end (offset 1).
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_0_0.entity_id(),
+                        offset: 1,
+                    },
+                })
+            );
+            assert_eq!(cell_0_0.read(cx).selected_range, 1..1);
+
+            // Press 7: in-cell step within cell(0, 0) to offset 0.
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_0_0.entity_id(),
+                        offset: 0,
+                    },
+                })
+            );
+            assert_eq!(cell_0_0.read(cx).selected_range, 0..0);
+
+            // Press 8: hop out of the table into the leading paragraph at its
+            // end (next boundary is -1, so the head lands at visible_len).
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, -1, 1, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: alpha.entity_id(),
+                        offset: 5,
+                    },
+                })
+            );
+            assert_eq!(alpha.read(cx).selected_range, 5..5);
+
+            // The editor-wide anchor never moves during the walk.
+            assert_eq!(editor.cross_block_selection.unwrap().anchor, anchor);
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn cell_horizontal_hop_enters_adjacent_table_cell_by_cell() {
+        let doc = "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n| c | d |\n| --- | --- |\n| 3 | 4 |";
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, doc.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            // Two adjacent tables separated by a blank line stay two visible
+            // table blocks; the blank line does not materialise a paragraph.
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 2);
+            assert_eq!(visible[0].entity.read(cx).kind(), super::BlockKind::Table);
+            assert_eq!(visible[1].entity.read(cx).kind(), super::BlockKind::Table);
+
+            let table_1 = visible[0].entity.clone();
+            let table_2 = visible[1].entity.clone();
+            let last_cell_table_1 = table_cell_at(&table_1, 1, 1, cx);
+            let first_cell_table_2 = table_cell_at(&table_2, 0, 0, cx);
+            let anchor = CrossBlockSelectionEndpoint {
+                entity_id: last_cell_table_1.entity_id(),
+                offset: 1,
+            };
+
+            // Seed a collapsed selection at the end of the last body cell of
+            // the first table so the next right press is a hop out.
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor,
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: last_cell_table_1.entity_id(),
+                    offset: 1,
+                },
+            });
+
+            // The hop-out picks the first non-cell visible block after table 1,
+            // which is table 2, and enters through its first header cell.
+            editor.extend_cross_block_selection_horizontally(
+                last_cell_table_1.entity_id(),
+                1,
+                1,
+                None,
+                cx,
+            );
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: first_cell_table_2.entity_id(),
+                        offset: 0,
+                    },
+                })
+            );
+            assert_eq!(first_cell_table_2.read(cx).selected_range, 0..0);
+            assert_eq!(editor.cross_block_selection.unwrap().anchor, anchor);
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn cell_partial_selection_emits_whole_table_markdown() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, TABLE_DOC.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            let cell_1_0 = table_cell_at(&table, 1, 0, cx);
+            let cell_1_1 = table_cell_at(&table, 1, 1, cx);
+            let anchor = CrossBlockSelectionEndpoint {
+                entity_id: cell_1_0.entity_id(),
+                offset: 0,
+            };
+
+            // Seed a collapsed selection at cell(1, 0)@0, then take the same
+            // first three right presses as the right walk so the selection
+            // covers part of the body row: anchor cell(1, 0)@0, focus
+            // cell(1, 1)@1.
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor,
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: cell_1_0.entity_id(),
+                    offset: 0,
+                },
+            });
+            editor.extend_cross_block_selection_horizontally(cell_1_0.entity_id(), 1, 0, None, cx);
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, 1, 0, None, cx);
+            let emitting = editor.cross_block_selection.unwrap().focus.entity_id;
+            editor.extend_cross_block_selection_horizontally(emitting, 1, 0, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_1.entity_id(),
+                        offset: 1,
+                    },
+                })
+            );
+
+            // A partial selection inside table cells serialises the whole
+            // table markdown verbatim.
+            let markdown = editor.cross_block_selected_markdown(cx);
+            assert_eq!(
+                markdown,
+                Some("| a | b |\n| --- | --- |\n| 1 | 2 |".to_string())
+            );
+            let markdown = markdown.expect("asserted above");
+            assert!(!markdown.contains("alpha"), "unexpected: {markdown:?}");
+            assert!(!markdown.contains("gamma"), "unexpected: {markdown:?}");
+        });
+        cx.quit();
+    }
 }
