@@ -802,14 +802,20 @@ impl Editor {
             let preview = self
                 .table_axis_preview
                 .filter(|selection| selection.table_block_id == block_id);
-            // A cross-block selection landing on this table container paints no
-            // text of its own, so every cell must read as selected even though
-            // no axis selection exists for this table.
-            let covered_by_selection = table_block.read(cx).cross_block_selection_active;
+            // A cross-block selection landing on this table paints no text of
+            // its own, so each cell must read as selected only when the
+            // selection's cell span covers it. Deriving membership from the
+            // same span the per-cell projection uses keeps the axis highlight
+            // and the cell's own projected range in agreement.
+            let covered_span = self.cross_block_table_cell_span(table_block, cx);
+            let columns = runtime.header.len().max(1);
 
             // `row` is the visual row index: `0` is the header and body rows
             // follow at `1..`, matching how row selections are addressed.
             let mut apply_highlight = |cell: &Entity<Block>, row: usize, column: usize| {
+                let linear = row.saturating_mul(columns) + column;
+                let covered_by_selection =
+                    covered_span.is_some_and(|span| linear >= span.start && linear <= span.end);
                 let highlight = if covered_by_selection {
                     TableAxisHighlight::Selected
                 } else if selected.is_some_and(|selection| match selection.kind {

@@ -34,6 +34,21 @@ struct NormalizedCrossBlockSelection {
     spans_multiple_positions: bool,
 }
 
+/// The table cells covered by an editor-wide selection, expressed as inclusive
+/// linear ordinals over the table's cells: header cells are ordinals
+/// `0..columns`, body rows follow in row-major order, and a cell in visual row
+/// `row` and column `column` has ordinal `row * columns + column` with row 0
+/// being the header. The ordinals match `cross_block_endpoint_order_key`'s
+/// cell ranks (one ordinal above the rank), so span membership and endpoint
+/// ordering never disagree.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TableCellLinearSpan {
+    /// Linear ordinal of the first covered cell.
+    pub(super) start: usize,
+    /// Linear ordinal of the last covered cell (inclusive).
+    pub(super) end: usize,
+}
+
 impl Editor {
     /// Clears per-block selection highlights and reports whether any changed.
     fn clear_cross_block_selection_visuals(&mut self, cx: &mut Context<Self>) -> bool {
@@ -52,6 +67,9 @@ impl Editor {
         // A rendered table container paints no text, so clearing the
         // cross-block selection must also reset every table cell highlight.
         self.sync_table_axis_visuals(cx);
+        // Cells own their projected range too, so clearing the selection must
+        // reset every cell's range and handoff flag.
+        self.sync_table_cell_selection_visuals(cx);
         changed
     }
 
@@ -1517,6 +1535,164 @@ impl Editor {
         // selection must re-derive every table cell highlight from the
         // container's `cross_block_selection_active` flag.
         self.sync_table_axis_visuals(cx);
+        // Cells are not visible blocks, so the loop above never reaches them;
+        // each covered cell owns a projected range of its own instead.
+        self.sync_table_cell_selection_visuals(cx);
+    }
+
+    /// Maps the editor-wide selection onto the cells of `table` it covers.
+    /// Returns `None` when there is no cross-block selection, when it does not
+    /// touch the table, or when the table has no cells. The span follows
+    /// endpoint key order rather than anchor/focus direction: an endpoint that
+    /// sorts before the table covers from its first cell, one that sorts after
+    /// covers through its last cell, and an endpoint that lands on the
+    /// container itself covers the whole table from that edge.
+    pub(super) fn cross_block_table_cell_span(
+        &self,
+        table: &Entity<Block>,
+        cx: &App,
+    ) -> Option<TableCellLinearSpan> {
+        let normalized = self.normalized_cross_block_selection(cx)?;
+        if !normalized.spans_multiple_positions {
+            return None;
+        }
+        let table_index = self
+            .document
+            .visible_index_for_entity_id(table.entity_id())?;
+        if normalized.start_index > table_index || normalized.end_index < table_index {
+            return None;
+        }
+        let runtime = table.read(cx).table_runtime.as_ref()?;
+        let columns = runtime.header.len().max(1);
+        let total = columns.saturating_mul(runtime.rows.len() + 1);
+        if total == 0 {
+            return None;
+        }
+        // An endpoint that resolves into this table ranks inside it; one that
+        // resolves elsewhere (or lands on the container itself) extends the
+        // span to the matching table edge.
+        let start = if normalized.start_index < table_index {
+            0
+        } else {
+            let key = self
+                .cross_block_endpoint_order_key(normalized.start.entity_id, cx)
+                .filter(|key| key.0 == table_index)?;
+            // A container endpoint ranks 0 and covers the whole table from
+            // its first cell; a cell endpoint ranks 1.., one ordinal above
+            // its linear index.
+            if key.1 == 0 {
+                0
+            } else {
+                (key.1 - 1).min(total - 1)
+            }
+        };
+        let end = if normalized.end_index > table_index {
+            total - 1
+        } else {
+            let key = self
+                .cross_block_endpoint_order_key(normalized.end.entity_id, cx)
+                .filter(|key| key.0 == table_index)?;
+            // A container endpoint ranks 0 and covers the whole table through
+            // its last cell; a cell endpoint ranks 1.., one ordinal above its
+            // linear index.
+            if key.1 == 0 {
+                total - 1
+            } else {
+                (key.1 - 1).min(total - 1)
+            }
+        };
+        if start > end {
+            return None;
+        }
+        Some(TableCellLinearSpan { start, end })
+    }
+
+    /// Projects the editor-wide selection onto each table cell. Cells are not
+    /// visible blocks, so the container's own projection cannot paint them;
+    /// instead every covered cell owns a projected range of its own, with the
+    /// endpoint cells painting partially and interior cells fully. The span
+    /// comes from [`Self::cross_block_table_cell_span`], the same source of
+    /// truth serialization uses, so paint never disagrees with copied text.
+    /// Cells outside the span paint nothing. `editor_selection_settled` is
+    /// left untouched: cells never settle a caret.
+    fn sync_table_cell_selection_visuals(&mut self, cx: &mut Context<Self>) {
+        let normalized = self.normalized_cross_block_selection(cx);
+        let tables = self
+            .document
+            .visible_blocks()
+            .to_vec()
+            .into_iter()
+            .map(|visible| visible.entity)
+            .filter(|entity| {
+                let block = entity.read(cx);
+                block.kind() == BlockKind::Table && block.table_runtime.is_some()
+            })
+            .collect::<Vec<_>>();
+
+        for table in &tables {
+            let Some(runtime) = table.read(cx).table_runtime.clone() else {
+                continue;
+            };
+            let table_index = self.document.visible_index_for_entity_id(table.entity_id());
+            let span = self.cross_block_table_cell_span(table, cx);
+            // Endpoint offsets that fall inside this table make the first and
+            // last covered cells paint partially. An endpoint that resolves
+            // elsewhere, or that lands on the container itself, leaves the
+            // matching edge fully covered.
+            let start_offset = normalized.as_ref().and_then(|normalized| {
+                let table_index = table_index?;
+                let key =
+                    self.cross_block_endpoint_order_key(normalized.start.entity_id, cx)?;
+                let covers_start = key.0 == table_index
+                    && key.1 >= 1
+                    && span.is_some_and(|span| key.1 - 1 == span.start);
+                covers_start.then_some(normalized.start.offset)
+            });
+            let end_offset = normalized.as_ref().and_then(|normalized| {
+                let table_index = table_index?;
+                let key = self.cross_block_endpoint_order_key(normalized.end.entity_id, cx)?;
+                let covers_end = key.0 == table_index
+                    && key.1 >= 1
+                    && span.is_some_and(|span| key.1 - 1 == span.end);
+                covers_end.then_some(normalized.end.offset)
+            });
+
+            let mut cells = Vec::new();
+            cells.extend(runtime.header.iter().cloned());
+            for row in runtime.rows.iter() {
+                cells.extend(row.iter().cloned());
+            }
+
+            for (ordinal, cell) in cells.iter().enumerate() {
+                let next_range = span.and_then(|span| {
+                    if ordinal < span.start || ordinal > span.end {
+                        return None;
+                    }
+                    let len = cell.read(cx).visible_len();
+                    // Empty projections stay `None` so a collapsed head
+                    // highlights nothing, matching the container behavior.
+                    let range = if ordinal == span.start && start_offset.is_some() {
+                        start_offset.unwrap().min(len)..len
+                    } else if ordinal == span.end && end_offset.is_some() {
+                        0..end_offset.unwrap().min(len)
+                    } else {
+                        0..len
+                    };
+                    (!range.is_empty()).then_some(range)
+                });
+                let next_active =
+                    span.is_some_and(|span| ordinal >= span.start && ordinal <= span.end);
+                cell.update(cx, |block, cx| {
+                    if block.editor_selection_range != next_range
+                        || block.cross_block_selection_active != next_active
+                    {
+                        block.editor_selection_range = next_range;
+                        block.set_cross_block_selection_active(next_active);
+                        cx.notify();
+                    }
+                });
+            }
+        }
     }
 
     /// Indexes editable source mappings by block entity ID.
