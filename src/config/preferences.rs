@@ -3917,6 +3917,12 @@ impl PreferencesWindow {
             ShortcutCommand::WordDeleteForward => {
                 strings.preferences_shortcut_word_delete_forward.clone()
             }
+            ShortcutCommand::DeleteToLineStart => {
+                strings.preferences_shortcut_delete_to_line_start.clone()
+            }
+            ShortcutCommand::DeleteToLineEnd => {
+                strings.preferences_shortcut_delete_to_line_end.clone()
+            }
             ShortcutCommand::FocusPrev => strings.preferences_shortcut_focus_prev.clone(),
             ShortcutCommand::FocusNext => strings.preferences_shortcut_focus_next.clone(),
             ShortcutCommand::MoveLeft => strings.preferences_shortcut_move_left.clone(),
@@ -3933,6 +3939,14 @@ impl PreferencesWindow {
             ShortcutCommand::JumpToBottom => strings.preferences_shortcut_jump_to_bottom.clone(),
             ShortcutCommand::SelectLeft => strings.preferences_shortcut_select_left.clone(),
             ShortcutCommand::SelectRight => strings.preferences_shortcut_select_right.clone(),
+            ShortcutCommand::SelectUp => strings.preferences_shortcut_select_up.clone(),
+            ShortcutCommand::SelectDown => strings.preferences_shortcut_select_down.clone(),
+            ShortcutCommand::SelectPageUp => {
+                strings.preferences_shortcut_select_page_up.clone()
+            }
+            ShortcutCommand::SelectPageDown => {
+                strings.preferences_shortcut_select_page_down.clone()
+            }
             ShortcutCommand::WordSelectLeft => {
                 strings.preferences_shortcut_word_select_left.clone()
             }
@@ -3941,6 +3955,18 @@ impl PreferencesWindow {
             }
             ShortcutCommand::SelectHome => strings.preferences_shortcut_select_home.clone(),
             ShortcutCommand::SelectEnd => strings.preferences_shortcut_select_end.clone(),
+            ShortcutCommand::SelectBlockUp => {
+                strings.preferences_shortcut_select_block_up.clone()
+            }
+            ShortcutCommand::SelectBlockDown => {
+                strings.preferences_shortcut_select_block_down.clone()
+            }
+            ShortcutCommand::SelectDocumentStart => {
+                strings.preferences_shortcut_select_document_start.clone()
+            }
+            ShortcutCommand::SelectDocumentEnd => {
+                strings.preferences_shortcut_select_document_end.clone()
+            }
             ShortcutCommand::SelectAll => strings.preferences_shortcut_select_all.clone(),
             ShortcutCommand::Copy => strings.preferences_shortcut_copy.clone(),
             ShortcutCommand::Cut => strings.preferences_shortcut_cut.clone(),

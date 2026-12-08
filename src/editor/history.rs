@@ -283,30 +283,54 @@ impl Editor {
                     self.active_entity_id = self.pending_focus;
                     return;
                 };
-                let local_source = if caret_offset <= mapping.full_source_range.start {
+                let local_start = if snapshot.range.start <= mapping.full_source_range.start {
+                    0
+                } else if snapshot.range.start >= mapping.full_source_range.end {
+                    mapping.full_source_range.len()
+                } else {
+                    snapshot.range.start - mapping.full_source_range.start
+                };
+                let local_end = if caret_offset <= mapping.full_source_range.start {
                     0
                 } else if caret_offset >= mapping.full_source_range.end {
                     mapping.full_source_range.len()
                 } else {
                     caret_offset - mapping.full_source_range.start
                 };
-                let content_offset = mapping.source_to_content
-                    [local_source.min(mapping.source_to_content.len().saturating_sub(1))]
-                    as usize;
-                let current_offset = mapping
+                let max_content = mapping.source_to_content.len().saturating_sub(1);
+                let content_start =
+                    mapping.source_to_content[local_start.min(max_content)] as usize;
+                let content_end = mapping.source_to_content[local_end.min(max_content)] as usize;
+                let current_range = mapping
                     .entity
                     .read(cx)
-                    .markdown_offset_to_current_offset(content_offset);
-                mapping.entity.update(cx, move |block, cx| {
-                    block.assign_collapsed_selection_offset(
-                        current_offset,
-                        crate::components::CollapsedCaretAffinity::Default,
-                        None,
-                    );
-                    block.marked_range = None;
-                    block.cursor_blink_epoch = Instant::now();
-                    cx.notify();
-                });
+                    .markdown_range_to_current_range(content_start..content_end);
+                if current_range.start < current_range.end {
+                    mapping.entity.update(cx, move |block, cx| {
+                        block.selected_range = current_range.clone();
+                        block.selection_reversed = snapshot.reversed;
+                        block.marked_range = None;
+                        block.vertical_motion_x = None;
+                        block.cursor_blink_epoch = Instant::now();
+                        cx.notify();
+                    });
+                } else {
+                    let current_offset = mapping
+                        .entity
+                        .read(cx)
+                        .markdown_offset_to_current_offset(content_end);
+                    mapping.entity.update(cx, move |block, cx| {
+                        block.assign_collapsed_selection_offset(
+                            current_offset,
+                            crate::components::CollapsedCaretAffinity::Default,
+                            None,
+                        );
+                        block.selection_reversed = snapshot.reversed;
+                        block.marked_range = None;
+                        block.cursor_blink_epoch = Instant::now();
+                        cx.notify();
+                    });
+                }
                 self.pending_focus = Some(mapping.entity.entity_id());
                 self.active_entity_id = Some(mapping.entity.entity_id());
             }

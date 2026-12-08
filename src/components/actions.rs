@@ -19,6 +19,8 @@ actions!(
         Delete,
         WordDeleteBack,
         WordDeleteForward,
+        DeleteToLineStart,
+        DeleteToLineEnd,
         FocusPrev,
         FocusNext,
         MoveLeft,
@@ -39,6 +41,14 @@ actions!(
         WordSelectRight,
         SelectHome,
         SelectEnd,
+        SelectUp,
+        SelectDown,
+        SelectPageUp,
+        SelectPageDown,
+        SelectBlockUp,
+        SelectBlockDown,
+        SelectDocumentStart,
+        SelectDocumentEnd,
         SelectAll,
         Copy,
         Cut,
@@ -141,6 +151,10 @@ pub(crate) enum ShortcutCommand {
     WordDeleteBack,
     /// Delete the following word.
     WordDeleteForward,
+    /// Delete from the caret to the start of the line.
+    DeleteToLineStart,
+    /// Delete from the caret to the end of the line.
+    DeleteToLineEnd,
     /// Focus the previous block.
     FocusPrev,
     /// Focus the next block.
@@ -181,6 +195,22 @@ pub(crate) enum ShortcutCommand {
     SelectHome,
     /// Extend the selection to the end of the line.
     SelectEnd,
+    /// Extend the selection one visual line upward.
+    SelectUp,
+    /// Extend the selection one visual line downward.
+    SelectDown,
+    /// Extend the selection one page upward.
+    SelectPageUp,
+    /// Extend the selection one page downward.
+    SelectPageDown,
+    /// Extend the selection to the preceding block.
+    SelectBlockUp,
+    /// Extend the selection to the following block.
+    SelectBlockDown,
+    /// Extend the selection to the start of the document.
+    SelectDocumentStart,
+    /// Extend the selection to the end of the document.
+    SelectDocumentEnd,
     /// Cycle through the editor's select-all scopes.
     SelectAll,
     /// Copy the current selection.
@@ -237,6 +267,69 @@ pub(crate) enum ShortcutCommand {
     ReplaceAll,
 }
 
+/// Host platform used to resolve default shortcut keystrokes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutPlatform {
+    /// macOS modifier conventions (cmd/alt).
+    Macos,
+    /// Windows/Linux modifier conventions (ctrl).
+    Windows,
+}
+
+/// Returns the shortcut platform of the host this binary runs on.
+pub(crate) fn current_shortcut_platform() -> ShortcutPlatform {
+    if cfg!(target_os = "macos") {
+        ShortcutPlatform::Macos
+    } else {
+        ShortcutPlatform::Windows
+    }
+}
+
+/// Returns the per-platform default keystrokes for commands whose bindings
+/// diverge between hosts. Commands absent from this table keep their
+/// `default_keys` entry in `SHORTCUT_DEFINITIONS` on every platform.
+fn platform_default_keys(
+    command: ShortcutCommand,
+    platform: ShortcutPlatform,
+) -> Option<&'static [&'static str]> {
+    let (macos_keys, windows_keys): (&'static [&'static str], &'static [&'static str]) =
+        match command {
+            ShortcutCommand::WordMoveLeft => (&["alt-left"], &["ctrl-left"]),
+            ShortcutCommand::WordMoveRight => (&["alt-right"], &["ctrl-right"]),
+            ShortcutCommand::WordSelectLeft => (&["alt-shift-left"], &["ctrl-shift-left"]),
+            ShortcutCommand::WordSelectRight => (&["alt-shift-right"], &["ctrl-shift-right"]),
+            ShortcutCommand::WordDeleteBack => (&["alt-backspace"], &["ctrl-backspace"]),
+            ShortcutCommand::WordDeleteForward => (&["alt-delete"], &["ctrl-delete"]),
+            // Delete-to-line-edge commands ship macOS defaults only for now.
+            ShortcutCommand::DeleteToLineStart => (&["cmd-delete"], &[]),
+            ShortcutCommand::DeleteToLineEnd => (&["ctrl-k"], &[]),
+            // Apple/extended keyboards (and fn-left/fn-right on compact
+            // keyboards) emit home/end, so the physical keys must stay bound
+            // on macOS alongside the macOS-conventional defaults.
+            ShortcutCommand::Home => (&["cmd-left", "ctrl-a", "home"], &["home"]),
+            ShortcutCommand::End => (&["cmd-right", "ctrl-e", "end"], &["end"]),
+            ShortcutCommand::SelectHome => (&["cmd-shift-left", "shift-home"], &["shift-home"]),
+            ShortcutCommand::SelectEnd => (&["cmd-shift-right", "shift-end"], &["shift-end"]),
+            ShortcutCommand::BlockUp => (&["alt-up"], &["ctrl-up"]),
+            ShortcutCommand::BlockDown => (&["alt-down"], &["ctrl-down"]),
+            // Block-scoped selection extends BlockUp/BlockDown with shift.
+            ShortcutCommand::SelectBlockUp => (&["alt-shift-up"], &["ctrl-shift-up"]),
+            ShortcutCommand::SelectBlockDown => (&["alt-shift-down"], &["ctrl-shift-down"]),
+            ShortcutCommand::JumpToTop => (&["cmd-up"], &["ctrl-home"]),
+            ShortcutCommand::JumpToBottom => (&["cmd-down"], &["ctrl-end"]),
+            // Document-scoped selection extends JumpToTop/JumpToBottom with shift.
+            ShortcutCommand::SelectDocumentStart => (&["cmd-shift-up"], &["ctrl-shift-home"]),
+            ShortcutCommand::SelectDocumentEnd => (&["cmd-shift-down"], &["ctrl-shift-end"]),
+            ShortcutCommand::SelectAll => (&["cmd-a"], &["ctrl-a"]),
+            ShortcutCommand::Delete => (&["delete", "ctrl-d"], &["delete"]),
+            _ => return None,
+        };
+    Some(match platform {
+        ShortcutPlatform::Macos => macos_keys,
+        ShortcutPlatform::Windows => windows_keys,
+    })
+}
+
 /// Shortcut metadata used for defaults, preference labels, and binding context.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ShortcutDefinition {
@@ -278,6 +371,21 @@ const CLOSE_WINDOW_DEFAULT_KEYS: &[&str] = &["cmd-w"];
 /// Non-macOS current-window close binding.
 const CLOSE_WINDOW_DEFAULT_KEYS: &[&str] = &["ctrl-q"];
 
+// Delete-to-line commands currently ship macOS defaults only; other platforms
+// intentionally start with an empty binding list.
+#[cfg(target_os = "macos")]
+/// macOS delete-to-line-start binding.
+const DELETE_TO_LINE_START_DEFAULT_KEYS: &[&str] = &["cmd-delete"];
+#[cfg(not(target_os = "macos"))]
+/// Empty delete-to-line-start binding on platforms without a default.
+const DELETE_TO_LINE_START_DEFAULT_KEYS: &[&str] = &[];
+#[cfg(target_os = "macos")]
+/// macOS delete-to-line-end binding.
+const DELETE_TO_LINE_END_DEFAULT_KEYS: &[&str] = &["ctrl-k"];
+#[cfg(not(target_os = "macos"))]
+/// Empty delete-to-line-end binding on platforms without a default.
+const DELETE_TO_LINE_END_DEFAULT_KEYS: &[&str] = &[];
+
 /// Canonical command catalog and default key assignments.
 const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
     ShortcutDefinition {
@@ -313,6 +421,20 @@ const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         id: "word_delete_forward",
         category: ShortcutCategory::Edit,
         default_keys: &["ctrl-delete", "alt-delete"],
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::DeleteToLineStart,
+        id: "delete_to_line_start",
+        category: ShortcutCategory::Edit,
+        default_keys: DELETE_TO_LINE_START_DEFAULT_KEYS,
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::DeleteToLineEnd,
+        id: "delete_to_line_end",
+        category: ShortcutCategory::Edit,
+        default_keys: DELETE_TO_LINE_END_DEFAULT_KEYS,
         context: BLOCK_CONTEXT,
     },
     ShortcutDefinition {
@@ -402,6 +524,22 @@ const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         default_keys: &["pagedown"],
         context: None,
     },
+    // Page-extending selection shares the viewport-wide bindings above: the
+    // selection may span blocks, so it stays active in both view modes.
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectPageUp,
+        id: "select_page_up",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["shift-pageup"],
+        context: None,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectPageDown,
+        id: "select_page_down",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["shift-pagedown"],
+        context: None,
+    },
     ShortcutDefinition {
         command: ShortcutCommand::JumpToTop,
         id: "jump_to_top",
@@ -456,6 +594,48 @@ const SHORTCUT_DEFINITIONS: &[ShortcutDefinition] = &[
         id: "select_end",
         category: ShortcutCategory::Navigation,
         default_keys: &["shift-end"],
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectUp,
+        id: "select_up",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["shift-up"],
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectDown,
+        id: "select_down",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["shift-down"],
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectBlockUp,
+        id: "select_block_up",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["ctrl-shift-up", "alt-shift-up"],
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectBlockDown,
+        id: "select_block_down",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["ctrl-shift-down", "alt-shift-down"],
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectDocumentStart,
+        id: "select_document_start",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["ctrl-shift-home", "cmd-shift-up"],
+        context: BLOCK_CONTEXT,
+    },
+    ShortcutDefinition {
+        command: ShortcutCommand::SelectDocumentEnd,
+        id: "select_document_end",
+        category: ShortcutCategory::Navigation,
+        default_keys: &["ctrl-shift-end", "cmd-shift-down"],
         context: BLOCK_CONTEXT,
     },
     ShortcutDefinition {
@@ -712,13 +892,44 @@ pub(crate) fn normalize_shortcut_keys(keys: &[String]) -> Option<Vec<String>> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-/// Copies a command's default keystrokes into owned strings.
-fn default_keys(definition: ShortcutDefinition) -> Vec<String> {
-    definition
-        .default_keys
+/// Copies a command's default keystrokes into owned strings for one platform.
+fn default_keys_for(definition: ShortcutDefinition, platform: ShortcutPlatform) -> Vec<String> {
+    platform_default_keys(definition.command, platform)
+        .unwrap_or(definition.default_keys)
         .iter()
         .map(|key| key.to_string())
         .collect()
+}
+
+/// Copies a command's default keystrokes into owned strings for the host
+/// platform.
+fn default_keys(definition: ShortcutDefinition) -> Vec<String> {
+    default_keys_for(definition, current_shortcut_platform())
+}
+
+/// Returns the primary default keystroke for a command on the host platform.
+///
+/// Test-only: its callers are test assertions, so the binary build elides it.
+#[cfg(test)]
+pub(crate) fn default_primary_shortcut_key(command: ShortcutCommand) -> Option<String> {
+    default_primary_shortcut_key_for(command, current_shortcut_platform())
+}
+
+/// Returns the primary default keystroke for a command on one platform.
+///
+/// Test-only: its callers are test assertions, so the binary build elides it.
+#[cfg(test)]
+pub(crate) fn default_primary_shortcut_key_for(
+    command: ShortcutCommand,
+    platform: ShortcutPlatform,
+) -> Option<String> {
+    let definition = SHORTCUT_DEFINITIONS
+        .iter()
+        .find(|definition| definition.command == command)?;
+    platform_default_keys(command, platform)
+        .or(Some(definition.default_keys))?
+        .first()
+        .map(|key| key.to_string())
 }
 
 /// Legacy preference keys that should feed a modern shortcut definition.
@@ -866,6 +1077,12 @@ fn key_binding_for(
         ShortcutCommand::Delete => KeyBinding::new(key, Delete, context),
         ShortcutCommand::WordDeleteBack => KeyBinding::new(key, WordDeleteBack, context),
         ShortcutCommand::WordDeleteForward => KeyBinding::new(key, WordDeleteForward, context),
+        ShortcutCommand::DeleteToLineStart => {
+            KeyBinding::new(key, DeleteToLineStart, context)
+        }
+        ShortcutCommand::DeleteToLineEnd => {
+            KeyBinding::new(key, DeleteToLineEnd, context)
+        }
         ShortcutCommand::FocusPrev => KeyBinding::new(key, FocusPrev, context),
         ShortcutCommand::FocusNext => KeyBinding::new(key, FocusNext, context),
         ShortcutCommand::MoveLeft => KeyBinding::new(key, MoveLeft, context),
@@ -886,6 +1103,18 @@ fn key_binding_for(
         ShortcutCommand::WordSelectRight => KeyBinding::new(key, WordSelectRight, context),
         ShortcutCommand::SelectHome => KeyBinding::new(key, SelectHome, context),
         ShortcutCommand::SelectEnd => KeyBinding::new(key, SelectEnd, context),
+        ShortcutCommand::SelectUp => KeyBinding::new(key, SelectUp, context),
+        ShortcutCommand::SelectDown => KeyBinding::new(key, SelectDown, context),
+        ShortcutCommand::SelectPageUp => KeyBinding::new(key, SelectPageUp, context),
+        ShortcutCommand::SelectPageDown => KeyBinding::new(key, SelectPageDown, context),
+        ShortcutCommand::SelectBlockUp => KeyBinding::new(key, SelectBlockUp, context),
+        ShortcutCommand::SelectBlockDown => KeyBinding::new(key, SelectBlockDown, context),
+        ShortcutCommand::SelectDocumentStart => {
+            KeyBinding::new(key, SelectDocumentStart, context)
+        }
+        ShortcutCommand::SelectDocumentEnd => {
+            KeyBinding::new(key, SelectDocumentEnd, context)
+        }
         ShortcutCommand::SelectAll => KeyBinding::new(key, SelectAll, context),
         ShortcutCommand::Copy => KeyBinding::new(key, Copy, context),
         ShortcutCommand::Cut => KeyBinding::new(key, Cut, context),
@@ -961,8 +1190,10 @@ pub(crate) fn init_with_keybindings(cx: &mut App, config: &BTreeMap<String, Vec<
 #[cfg(test)]
 mod tests {
     use super::{
-        ShortcutCategory, ShortcutCommand, normalize_shortcut_config, resolved_shortcut_keys,
-        shortcut_conflict_for, shortcut_definitions,
+        ShortcutCategory, ShortcutCommand, ShortcutPlatform, current_shortcut_platform,
+        default_keys_for, default_primary_shortcut_key_for, normalize_shortcut_config,
+        platform_default_keys, resolved_shortcut_keys, shortcut_conflict_for,
+        shortcut_definitions,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1044,13 +1275,25 @@ mod tests {
     #[test]
     fn select_all_has_default_shortcuts() {
         assert_eq!(
-            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SelectAll),
-            vec!["cmd-a".to_string(), "ctrl-a".to_string()]
+            platform_default_keys(ShortcutCommand::SelectAll, ShortcutPlatform::Macos),
+            Some(&["cmd-a"][..])
         );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::SelectAll, ShortcutPlatform::Windows),
+            Some(&["ctrl-a"][..])
+        );
+        let host_keys: Vec<String> = platform_default_keys(
+            ShortcutCommand::SelectAll,
+            current_shortcut_platform(),
+        )
+        .expect("select-all defaults exist")
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
         assert!(
             shortcut_conflict_for(
                 ShortcutCommand::SelectAll,
-                &["cmd-a".to_string(), "ctrl-a".to_string()],
+                &host_keys,
                 &BTreeMap::new()
             )
             .is_none()
@@ -1139,23 +1382,58 @@ mod tests {
     #[test]
     fn word_and_block_shortcuts_have_ctrl_and_alt_defaults() {
         assert_eq!(
-            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::WordMoveLeft),
-            vec!["ctrl-left".to_string(), "alt-left".to_string()]
+            platform_default_keys(ShortcutCommand::WordMoveLeft, ShortcutPlatform::Macos),
+            Some(&["alt-left"][..])
         );
         assert_eq!(
-            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::WordDeleteBack),
-            vec!["ctrl-backspace".to_string(), "alt-backspace".to_string()]
+            platform_default_keys(ShortcutCommand::WordMoveLeft, ShortcutPlatform::Windows),
+            Some(&["ctrl-left"][..])
         );
         assert_eq!(
-            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::BlockUp),
-            vec!["ctrl-up".to_string(), "alt-up".to_string()]
+            platform_default_keys(ShortcutCommand::WordDeleteBack, ShortcutPlatform::Macos),
+            Some(&["alt-backspace"][..])
         );
         assert_eq!(
-            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::WordSelectRight),
-            vec![
-                "ctrl-shift-right".to_string(),
-                "alt-shift-right".to_string()
-            ]
+            platform_default_keys(
+                ShortcutCommand::WordDeleteBack,
+                ShortcutPlatform::Windows
+            ),
+            Some(&["ctrl-backspace"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::BlockUp, ShortcutPlatform::Macos),
+            Some(&["alt-up"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::BlockUp, ShortcutPlatform::Windows),
+            Some(&["ctrl-up"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::WordSelectRight,
+                ShortcutPlatform::Macos
+            ),
+            Some(&["alt-shift-right"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::WordSelectRight,
+                ShortcutPlatform::Windows
+            ),
+            Some(&["ctrl-shift-right"][..])
+        );
+        // default_keys_for maps the platform table into owned strings.
+        let definition = *shortcut_definitions()
+            .iter()
+            .find(|candidate| candidate.command == ShortcutCommand::BlockUp)
+            .expect("known shortcut command");
+        assert_eq!(
+            default_keys_for(definition, ShortcutPlatform::Macos),
+            vec!["alt-up".to_string()]
+        );
+        assert_eq!(
+            default_keys_for(definition, ShortcutPlatform::Windows),
+            vec!["ctrl-up".to_string()]
         );
     }
 
@@ -1170,13 +1448,302 @@ mod tests {
             vec!["pagedown".to_string()]
         );
         assert_eq!(
-            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::JumpToTop),
-            vec!["ctrl-home".to_string(), "cmd-up".to_string()]
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SelectPageUp),
+            vec!["shift-pageup".to_string()]
         );
         assert_eq!(
-            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::JumpToBottom),
-            vec!["ctrl-end".to_string(), "cmd-down".to_string()]
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SelectPageDown),
+            vec!["shift-pagedown".to_string()]
         );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::JumpToTop, ShortcutPlatform::Macos),
+            Some(&["cmd-up"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::JumpToTop, ShortcutPlatform::Windows),
+            Some(&["ctrl-home"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::JumpToBottom, ShortcutPlatform::Macos),
+            Some(&["cmd-down"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::JumpToBottom, ShortcutPlatform::Windows),
+            Some(&["ctrl-end"][..])
+        );
+        // The host-resolved defaults match the platform table exactly.
+        let definition = *shortcut_definitions()
+            .iter()
+            .find(|candidate| candidate.command == ShortcutCommand::JumpToTop)
+            .expect("known shortcut command");
+        let platform = current_shortcut_platform();
+        assert_eq!(
+            default_keys_for(definition, platform),
+            platform_default_keys(ShortcutCommand::JumpToTop, platform)
+                .expect("jump-to-top defaults")
+                .iter()
+                .map(|key| key.to_string())
+                .collect::<Vec<String>>()
+        );
+    }
+
+    #[test]
+    fn select_block_defaults_differ_by_platform() {
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::SelectBlockUp, ShortcutPlatform::Macos),
+            Some(&["alt-shift-up"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::SelectBlockUp,
+                ShortcutPlatform::Windows
+            ),
+            Some(&["ctrl-shift-up"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::SelectBlockDown,
+                ShortcutPlatform::Macos
+            ),
+            Some(&["alt-shift-down"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::SelectBlockDown,
+                ShortcutPlatform::Windows
+            ),
+            Some(&["ctrl-shift-down"][..])
+        );
+    }
+
+    #[test]
+    fn select_document_defaults_differ_by_platform() {
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::SelectDocumentStart,
+                ShortcutPlatform::Macos
+            ),
+            Some(&["cmd-shift-up"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::SelectDocumentStart,
+                ShortcutPlatform::Windows
+            ),
+            Some(&["ctrl-shift-home"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::SelectDocumentEnd,
+                ShortcutPlatform::Macos
+            ),
+            Some(&["cmd-shift-down"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::SelectDocumentEnd,
+                ShortcutPlatform::Windows
+            ),
+            Some(&["ctrl-shift-end"][..])
+        );
+    }
+
+    #[test]
+    fn delete_to_line_defaults_are_macos_only() {
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::DeleteToLineStart,
+                ShortcutPlatform::Macos
+            ),
+            Some(&["cmd-delete"][..])
+        );
+        assert_eq!(
+            platform_default_keys(
+                ShortcutCommand::DeleteToLineEnd,
+                ShortcutPlatform::Macos
+            ),
+            Some(&["ctrl-k"][..])
+        );
+        let windows_start = platform_default_keys(
+            ShortcutCommand::DeleteToLineStart,
+            ShortcutPlatform::Windows,
+        )
+        .expect("delete-to-line-start keeps a Windows entry");
+        assert!(windows_start.is_empty());
+        let windows_end = platform_default_keys(
+            ShortcutCommand::DeleteToLineEnd,
+            ShortcutPlatform::Windows,
+        )
+        .expect("delete-to-line-end keeps a Windows entry");
+        assert!(windows_end.is_empty());
+    }
+
+    #[test]
+    fn new_commands_have_preferences_labels() {
+        let strings = crate::i18n::I18nStrings::en_us();
+        assert_eq!(strings.preferences_shortcut_select_block_up, "Select Block Up");
+        assert_eq!(
+            strings.preferences_shortcut_select_block_down,
+            "Select Block Down"
+        );
+        assert_eq!(
+            strings.preferences_shortcut_select_document_start,
+            "Select to Document Start"
+        );
+        assert_eq!(
+            strings.preferences_shortcut_select_document_end,
+            "Select to Document End"
+        );
+        assert_eq!(
+            strings.preferences_shortcut_delete_to_line_start,
+            "Delete to Line Start"
+        );
+        assert_eq!(
+            strings.preferences_shortcut_delete_to_line_end,
+            "Delete to Line End"
+        );
+    }
+
+    #[test]
+    fn resolved_defaults_match_current_platform() {
+        let expected = match current_shortcut_platform() {
+            ShortcutPlatform::Macos => vec!["cmd-a".to_string()],
+            ShortcutPlatform::Windows => vec!["ctrl-a".to_string()],
+        };
+        assert_eq!(
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SelectAll),
+            expected
+        );
+        assert_eq!(
+            default_primary_shortcut_key_for(ShortcutCommand::SelectAll, ShortcutPlatform::Macos),
+            Some("cmd-a".to_string())
+        );
+        assert_eq!(
+            default_primary_shortcut_key_for(
+                ShortcutCommand::SelectAll,
+                ShortcutPlatform::Windows
+            ),
+            Some("ctrl-a".to_string())
+        );
+    }
+
+    #[test]
+    fn divergent_commands_define_distinct_keys_per_platform() {
+        const DIVERGENT_COMMANDS: &[ShortcutCommand] = &[
+            ShortcutCommand::WordMoveLeft,
+            ShortcutCommand::WordMoveRight,
+            ShortcutCommand::WordSelectLeft,
+            ShortcutCommand::WordSelectRight,
+            ShortcutCommand::WordDeleteBack,
+            ShortcutCommand::WordDeleteForward,
+            ShortcutCommand::Home,
+            ShortcutCommand::End,
+            ShortcutCommand::SelectHome,
+            ShortcutCommand::SelectEnd,
+            ShortcutCommand::BlockUp,
+            ShortcutCommand::BlockDown,
+            ShortcutCommand::JumpToTop,
+            ShortcutCommand::JumpToBottom,
+            ShortcutCommand::SelectAll,
+            ShortcutCommand::Delete,
+        ];
+        for command in DIVERGENT_COMMANDS {
+            let macos = platform_default_keys(*command, ShortcutPlatform::Macos);
+            let windows = platform_default_keys(*command, ShortcutPlatform::Windows);
+            assert!(
+                macos.is_some(),
+                "{command:?} lacks macOS defaults"
+            );
+            assert!(
+                windows.is_some(),
+                "{command:?} lacks Windows defaults"
+            );
+            assert_ne!(
+                macos,
+                windows,
+                "{command:?} keys are identical across platforms"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_defaults_keep_physical_home_end_keys_bound() {
+        // Regression guard for "pressing the home or end keys now have no
+        // effect": macOS defaults must keep the physical keys bound alongside
+        // the cmd-conventional primaries, which stay first so preference labels
+        // and default_primary_shortcut_key_for keep showing cmd-left etc.
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::Home, ShortcutPlatform::Macos),
+            Some(&["cmd-left", "ctrl-a", "home"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::End, ShortcutPlatform::Macos),
+            Some(&["cmd-right", "ctrl-e", "end"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::SelectHome, ShortcutPlatform::Macos),
+            Some(&["cmd-shift-left", "shift-home"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::SelectEnd, ShortcutPlatform::Macos),
+            Some(&["cmd-shift-right", "shift-end"][..])
+        );
+        assert_eq!(
+            default_primary_shortcut_key_for(ShortcutCommand::Home, ShortcutPlatform::Macos),
+            Some("cmd-left".to_string())
+        );
+        assert_eq!(
+            default_primary_shortcut_key_for(ShortcutCommand::End, ShortcutPlatform::Macos),
+            Some("cmd-right".to_string())
+        );
+        assert_eq!(
+            default_primary_shortcut_key_for(
+                ShortcutCommand::SelectHome,
+                ShortcutPlatform::Macos
+            ),
+            Some("cmd-shift-left".to_string())
+        );
+        assert_eq!(
+            default_primary_shortcut_key_for(
+                ShortcutCommand::SelectEnd,
+                ShortcutPlatform::Macos
+            ),
+            Some("cmd-shift-right".to_string())
+        );
+        // Windows defaults are unchanged: the physical keys are primary there.
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::Home, ShortcutPlatform::Windows),
+            Some(&["home"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::End, ShortcutPlatform::Windows),
+            Some(&["end"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::SelectHome, ShortcutPlatform::Windows),
+            Some(&["shift-home"][..])
+        );
+        assert_eq!(
+            platform_default_keys(ShortcutCommand::SelectEnd, ShortcutPlatform::Windows),
+            Some(&["shift-end"][..])
+        );
+        // Keymap level: with no user overrides, the resolved defaults (the set
+        // install_keybindings binds) keep the physical keys on the host
+        // platform; on macOS the cmd-conventional primaries stay alongside.
+        let resolved_home = resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::Home);
+        assert!(
+            resolved_home.contains(&"home".to_string()),
+            "resolved Home defaults lost the physical home key: {resolved_home:?}"
+        );
+        let resolved_end = resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::End);
+        assert!(
+            resolved_end.contains(&"end".to_string()),
+            "resolved End defaults lost the physical end key: {resolved_end:?}"
+        );
+        if current_shortcut_platform() == ShortcutPlatform::Macos {
+            assert!(resolved_home.contains(&"cmd-left".to_string()));
+            assert!(resolved_end.contains(&"cmd-right".to_string()));
+        }
     }
 
     #[test]

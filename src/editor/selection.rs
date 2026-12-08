@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Instant;
 
 use gpui::*;
 
@@ -9,9 +10,10 @@ use super::{
     CrossBlockDrag, CrossBlockSelection, CrossBlockSelectionEndpoint, Editor, SourceTargetMapping,
     UndoSelectionSnapshot, ViewMode,
 };
+use super::events::PageLanding;
 use crate::components::{
-    Block, BlockKind, Copy, Cut, Delete, DeleteBack, UndoCaptureKind,
-    serialize_table_markdown_lines,
+    Block, BlockKind, CaretWrapAffinity, Copy, Cut, Delete, DeleteBack, TableCellPosition,
+    UndoCaptureKind, serialize_table_markdown_lines,
 };
 
 /// Cross-block selection with endpoints ordered by visible block position.
@@ -27,6 +29,9 @@ struct NormalizedCrossBlockSelection {
     end_index: usize,
     /// Whether focus precedes anchor in document order.
     reversed: bool,
+    /// Whether start and end sit at different positions (a different block, or
+    /// a different table cell), not merely at different offsets in one block.
+    spans_multiple_positions: bool,
 }
 
 impl Editor {
@@ -35,12 +40,18 @@ impl Editor {
         let mut changed = false;
         for visible in self.document.visible_blocks().to_vec() {
             visible.entity.update(cx, |block, cx| {
+                // The editor no longer owns any highlight, so no block may keep
+                // claiming cross-block selection ownership.
+                block.set_cross_block_selection_active(false);
                 if block.editor_selection_range.take().is_some() {
                     changed = true;
                     cx.notify();
                 }
             });
         }
+        // A rendered table container paints no text, so clearing the
+        // cross-block selection must also reset every table cell highlight.
+        self.sync_table_axis_visuals(cx);
         changed
     }
 
@@ -53,6 +64,850 @@ impl Editor {
         if changed {
             cx.notify();
         }
+    }
+
+    /// Extends the editor-wide selection vertically from a block that reached
+    /// its in-block selection boundary, hopping focus into the adjacent visible
+    /// block so the highlight spans both. Collapses back to a plain block-local
+    /// selection when the hop lands on the anchor's own block.
+    pub(super) fn extend_cross_block_selection_vertically(
+        &mut self,
+        block_entity_id: EntityId,
+        direction: i32,
+        preferred_x: f32,
+        anchor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        // The head of an existing selection owns the origin of the next hop, not
+        // the block that emitted the event. A rendered table container paints no
+        // text and has no focus handle, so it never re-emits; re-deriving the
+        // start from the emitter would recompute the same doomed hop and freeze
+        // the head on the container. Fall back to the emitter silently when the
+        // head no longer resolves.
+        let head_id = self.cross_block_selection.map(|selection| selection.focus.entity_id);
+        let Some(index) = head_id
+            .and_then(|id| self.document.visible_index_for_entity_id(id))
+            .or_else(|| self.document.visible_index_for_entity_id(block_entity_id))
+        else {
+            return;
+        };
+        let Some(emitting) = self.document.block_entity_by_id(block_entity_id) else {
+            return;
+        };
+        if emitting.read(cx).is_table_cell() {
+            return;
+        }
+
+        // Step the head one visual row inside its own block before any hop: a
+        // multi-line paragraph or code block must advance one painted row per
+        // press, and only its first/last row hands off to the neighbour. The
+        // head block resolves from the selection (falling back to the emitter),
+        // so the press always advances the endpoint the highlight paints. A
+        // table head, or a target equal to the current head offset, declines
+        // the step instead of stalling: the handoff below runs unchanged.
+        let head_block = head_id
+            .and_then(|id| self.document.block_entity_by_id(id))
+            .unwrap_or_else(|| emitting.clone());
+        if !head_block.read(cx).is_table_cell() {
+            let preferred = px(preferred_x);
+            // The head offset is the head block's own focus end: after a hop it
+            // equals the selection endpoint, and with no selection yet the event
+            // anchor may be the range start rather than the caret. Comparing
+            // against the caret declines a no-progress step so the handoff runs.
+            let head_offset = head_block
+                .read(cx)
+                .cursor_offset()
+                .min(head_block.read(cx).visible_len());
+            let stepped = head_block.update(cx, |head_block, cx| {
+                let Some((target, affinity)) = head_block.vertical_target(direction, preferred)
+                else {
+                    return None;
+                };
+                let target = target.min(head_block.visible_len());
+                if target == head_offset {
+                    return None;
+                }
+                head_block.move_to_with_preferred_x(target, Some(preferred), cx);
+                head_block.caret_wrap_affinity = affinity;
+                Some(target)
+            });
+            if let Some(target) = stepped {
+                if let Some(selection) = &mut self.cross_block_selection {
+                    selection.focus.offset = target;
+                }
+                self.sync_cross_block_selection_visuals(cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        // Resolve the candidate block before mutating any state: stepping past
+        // the first or last visible block must be a no-op (or a clamp) rather
+        // than a half-established selection. Table-cell blocks are skipped so
+        // the highlight never lands inside a cell from vertical motion.
+        let visible = self.document.visible_blocks();
+        let mut candidate_index = index as i32 + direction;
+        let mut candidate = None;
+        while candidate_index >= 0 && (candidate_index as usize) < visible.len() {
+            let candidate_block = visible[candidate_index as usize].entity.clone();
+            if !candidate_block.read(cx).is_table_cell() {
+                candidate = Some(candidate_block);
+                break;
+            }
+            candidate_index += direction;
+        }
+        let Some(candidate) = candidate else {
+            // Nothing left to hop into, so clamp the head onto the edge row of
+            // the block the motion came from instead of dropping the press.
+            // A table head declines to participate, and a clamp that lands on
+            // the head's current offset is an inert no-op: repeated presses at
+            // the document edge must not mutate state, notify, or repaint.
+            if head_block.read(cx).is_table_cell() {
+                return;
+            }
+            let preferred = px(preferred_x);
+            let visible_len = head_block.read(cx).visible_len();
+            let clamp_target = if direction < 0 { 0 } else { visible_len };
+            let head_offset = head_block.read(cx).cursor_offset().min(visible_len);
+            if clamp_target == head_offset {
+                return;
+            }
+            match self.cross_block_selection {
+                // No editor-wide selection yet: hand the span back as a plain
+                // block-local selection anchored at the event's anchor offset.
+                None => {
+                    let anchor_offset = anchor.min(visible_len);
+                    self.clear_cross_block_selection_visuals(cx);
+                    head_block.update(cx, |block, cx| {
+                        block.selected_range = anchor_offset.min(clamp_target)
+                            ..anchor_offset.max(clamp_target);
+                        block.selection_reversed = anchor_offset > clamp_target;
+                        block.marked_range = None;
+                        block.set_cross_block_selection_active(false);
+                        block.cursor_blink_epoch = Instant::now();
+                        cx.notify();
+                    });
+                }
+                // An editor-wide selection exists: move only the focus endpoint
+                // and its caret, leaving the anchor entity and offset untouched.
+                Some(_) => {
+                    head_block.update(cx, |block, cx| {
+                        block.move_to_with_preferred_x(clamp_target, Some(preferred), cx);
+                    });
+                    if let Some(selection) = &mut self.cross_block_selection {
+                        selection.focus.offset = clamp_target;
+                    }
+                    self.sync_cross_block_selection_visuals(cx);
+                    cx.notify();
+                }
+            }
+            return;
+        };
+
+        // A rendered table container paints no text and owns no focus handle, so
+        // a fresh upward entry lands in a real cell: the last body row's first
+        // cell. Pulling an existing selection's head back up stops on the
+        // container, matching the down direction's container granularity.
+        let candidate = if self.cross_block_selection.is_none()
+            && direction < 0
+            && candidate.read(cx).kind() == BlockKind::Table
+        {
+            self.table_vertical_entry_cell(&candidate, false, cx)
+                .unwrap_or(candidate)
+        } else {
+            candidate
+        };
+
+        // Reuse the existing anchor once a selection exists; otherwise establish
+        // it from the event, clearing stale per-block highlights and collapsing
+        // the emitting block's local selection so the two never double up.
+        let anchor_endpoint = match self.cross_block_selection {
+            Some(existing) => existing.anchor,
+            None => {
+                let anchor_offset = anchor.min(emitting.read(cx).visible_len());
+                self.clear_cross_block_selection_visuals(cx);
+                emitting.update(cx, |block, cx| {
+                    block.selected_range = anchor_offset..anchor_offset;
+                    block.selection_reversed = false;
+                    block.marked_range = None;
+                    block.vertical_motion_x = None;
+                    block.cursor_blink_epoch = Instant::now();
+                    cx.notify();
+                });
+                CrossBlockSelectionEndpoint {
+                    entity_id: block_entity_id,
+                    offset: anchor_offset,
+                }
+            }
+        };
+
+        // Move focus into the candidate block with the caret on the edge the
+        // motion came from, carrying the preferred x across block heights. A
+        // rendered table container owns no focus handle (its native grid
+        // registers no track_focus), so steering window focus onto it would
+        // strand the next vertical keystroke on a block that cannot re-emit;
+        // leave focus on the emitting block and let the selection head ride the
+        // container instead.
+        if candidate.read(cx).kind() != BlockKind::Table {
+            self.focus_block(candidate.entity_id());
+        }
+        let preferred = px(preferred_x);
+        let focus_offset = candidate.update(cx, |candidate, cx| {
+            let offset = candidate
+                .entry_offset_for_vertical_focus(direction < 0, Some(preferred))
+                .min(candidate.visible_len());
+            candidate.move_to_with_preferred_x(offset, Some(preferred), cx);
+            offset
+        });
+
+        // When the hop lands back on the anchor's block the selection is
+        // single-block again: hand it back as a plain block-local selection
+        // instead of keeping the editor-wide one alive.
+        if candidate.entity_id() == anchor_endpoint.entity_id {
+            self.clear_cross_block_selection(cx);
+            candidate.update(cx, |block, cx| {
+                let start = anchor_endpoint.offset.min(focus_offset);
+                let end = anchor_endpoint.offset.max(focus_offset);
+                block.selected_range = start..end;
+                block.selection_reversed = anchor_endpoint.offset > focus_offset;
+                block.marked_range = None;
+                block.set_cross_block_selection_active(false);
+                block.cursor_blink_epoch = Instant::now();
+                cx.notify();
+            });
+            return;
+        }
+
+        let selection = CrossBlockSelection {
+            anchor: anchor_endpoint,
+            focus: CrossBlockSelectionEndpoint {
+                entity_id: candidate.entity_id(),
+                offset: focus_offset,
+            },
+        };
+        if self.cross_block_selection_is_empty(selection, cx) {
+            self.cross_block_selection = None;
+        } else {
+            self.cross_block_selection = Some(selection);
+        }
+        self.sync_cross_block_selection_visuals(cx);
+        cx.notify();
+    }
+
+    /// Resolves the cell a vertical motion from outside a table lands in: the
+    /// first header cell entering from above, or the last body row's first cell
+    /// entering from below (the header when there are no body rows). Mirrors
+    /// `focus_table_entry_cell` in `events.rs` while also handing back the cell
+    /// so a selection head can target it.
+    fn table_vertical_entry_cell(
+        &self,
+        table_block: &Entity<Block>,
+        from_top: bool,
+        cx: &App,
+    ) -> Option<Entity<Block>> {
+        let runtime = table_block.read(cx).table_runtime.clone()?;
+        if from_top {
+            runtime.header.first().cloned()
+        } else {
+            runtime
+                .rows
+                .last()
+                .and_then(|row| row.first())
+                .cloned()
+                .or_else(|| runtime.header.first().cloned())
+        }
+    }
+
+    /// Extends the editor-wide selection vertically from a caret inside a
+    /// rendered table cell: row to row inside the table, and at the table's top
+    /// or bottom edge the selection head hops into the adjacent visible block
+    /// instead of the span collapsing.
+    pub(super) fn extend_cell_selection_vertically(
+        &mut self,
+        table_block: &Entity<super::Block>,
+        position: TableCellPosition,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let Some(runtime) = table_block.read(cx).table_runtime.clone() else {
+            return;
+        };
+        let columns = runtime.header.len();
+        if columns == 0 {
+            return;
+        }
+        let max_row = runtime.rows.len();
+        let Some(origin) = runtime.cell(position) else {
+            return;
+        };
+        let origin_id = origin.entity_id();
+        let head_offset = origin.read(cx).cursor_offset().min(origin.read(cx).visible_len());
+
+        // Reuse the live anchor when a cross-block selection already exists;
+        // otherwise start a fresh span at the origin caret.
+        let anchor = self
+            .cross_block_selection
+            .map(|selection| selection.anchor)
+            .unwrap_or(CrossBlockSelectionEndpoint {
+                entity_id: origin_id,
+                offset: head_offset,
+            });
+
+        // Inside the table: step row to row and keep the span growing.
+        let next_row = position.row as i64 + delta as i64;
+        if next_row >= 0 && next_row <= max_row as i64 {
+            let target = TableCellPosition {
+                row: next_row as usize,
+                column: position.column.min(columns - 1),
+            };
+            if let Some(dest) = runtime.cell(target) {
+                let offset = head_offset.min(dest.read(cx).visible_len());
+                self.focus_block(dest.entity_id());
+                dest.update(cx, move |block, cx| {
+                    block.move_to(offset, cx);
+                    block.cursor_blink_epoch = Instant::now();
+                    cx.notify();
+                });
+                let selection = CrossBlockSelection {
+                    anchor,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: dest.entity_id(),
+                        offset,
+                    },
+                };
+                if self.cross_block_selection_is_empty(selection, cx) {
+                    self.cross_block_selection = None;
+                } else {
+                    self.cross_block_selection = Some(selection);
+                }
+                self.sync_cross_block_selection_visuals(cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        // Leaving the table at its top or bottom edge: walk past the table's
+        // own cell blocks to the first adjacent visible block that is not a
+        // cell, so the hop never lands inside a neighboring table.
+        let visible = self.document.visible_blocks();
+        let Some(index) = visible
+            .iter()
+            .position(|visible| visible.entity.entity_id() == table_block.entity_id())
+        else {
+            return;
+        };
+        let mut step = index as i64 + delta as i64;
+        let mut candidate = None;
+        while step >= 0 && (step as usize) < visible.len() {
+            let candidate_block = visible[step as usize].entity.clone();
+            if !candidate_block.read(cx).is_table_cell() {
+                candidate = Some(candidate_block);
+                break;
+            }
+            step += delta as i64;
+        }
+        let Some(candidate) = candidate else {
+            return;
+        };
+
+        // A grid table candidate paints no text and owns no focus handle, so
+        // land the head in its entry cell instead of on the container.
+        let head = if candidate.read(cx).kind() == BlockKind::Table {
+            let Some(cell) = self.table_vertical_entry_cell(&candidate, delta > 0, cx) else {
+                return;
+            };
+            let offset = head_offset.min(cell.read(cx).visible_len());
+            self.focus_block(cell.entity_id());
+            cell.update(cx, move |block, cx| {
+                block.move_to(offset, cx);
+                block.cursor_blink_epoch = Instant::now();
+                cx.notify();
+            });
+            (cell.entity_id(), offset)
+        } else {
+            self.focus_block(candidate.entity_id());
+            let offset = candidate.read(cx).entry_offset_for_vertical_focus(delta < 0, None);
+            candidate.update(cx, move |block, cx| {
+                block.move_to_with_preferred_x(offset, None, cx);
+            });
+            (candidate.entity_id(), offset)
+        };
+
+        let selection = CrossBlockSelection {
+            anchor,
+            focus: CrossBlockSelectionEndpoint {
+                entity_id: head.0,
+                offset: head.1,
+            },
+        };
+        if self.cross_block_selection_is_empty(selection, cx) {
+            self.cross_block_selection = None;
+        } else {
+            self.cross_block_selection = Some(selection);
+        }
+        self.sync_cross_block_selection_visuals(cx);
+        cx.notify();
+    }
+
+    /// Extends the selection to a page-step landing: the anchor endpoint stays
+    /// put while the head walks to the landing offset with the caret and its
+    /// column anchor intact, exactly like a vertical hop but a whole page at a
+    /// time. Collapses back to a plain block-local selection when the landing
+    /// sits on the anchor's own block.
+    pub(super) fn extend_selection_to_page_landing(
+        &mut self,
+        landing: &PageLanding,
+        cx: &mut Context<Self>,
+    ) {
+        // Reuse the existing anchor once a selection exists; otherwise
+        // establish it at the end of the current span opposite the head,
+        // collapsing the head block to a caret so the two never double up. A
+        // plain caret has an empty range, so its own offset becomes the anchor
+        // either way.
+        let anchor_endpoint = match self.cross_block_selection {
+            Some(existing) => existing.anchor,
+            None => {
+                let Some(head) = self.focusable_entity_by_id(landing.head_id) else {
+                    return;
+                };
+                let range = head.read(cx).selected_range.clone();
+                let head_offset = head.read(cx).cursor_offset();
+                let anchor_offset = if head_offset >= range.end {
+                    range.start
+                } else {
+                    range.end
+                };
+                self.clear_cross_block_selection_visuals(cx);
+                head.update(cx, |block, cx| {
+                    block.selected_range = anchor_offset..anchor_offset;
+                    block.selection_reversed = false;
+                    block.marked_range = None;
+                    block.vertical_motion_x = None;
+                    block.cursor_blink_epoch = Instant::now();
+                    cx.notify();
+                });
+                CrossBlockSelectionEndpoint {
+                    entity_id: landing.head_id,
+                    offset: anchor_offset,
+                }
+            }
+        };
+
+        // Move the head to the landing with the caret first, the same ordering
+        // the plain page step uses: focusing queues a scroll-into-view pass
+        // and the caller's explicit offset cancels it so the page step wins.
+        self.focus_block(landing.target_id);
+        let Some(target) = self.focusable_entity_by_id(landing.target_id) else {
+            return;
+        };
+        let preferred_x = landing.preferred_x;
+        let landing_offset = target.update(cx, |block, cx| {
+            block.move_to_with_preferred_x(landing.target_offset, preferred_x, cx);
+            // Keep the anchor alive for the next page step even when the
+            // landing row was too short and the offset clamped to its end.
+            block.vertical_motion_x = preferred_x;
+            block.cursor_offset()
+        });
+
+        // When the landing sits back on the anchor's block the selection is
+        // single-block again: hand it back as a plain block-local selection
+        // instead of keeping the editor-wide one alive.
+        if landing.target_id == anchor_endpoint.entity_id {
+            self.clear_cross_block_selection(cx);
+            target.update(cx, |block, cx| {
+                let start = anchor_endpoint.offset.min(landing_offset);
+                let end = anchor_endpoint.offset.max(landing_offset);
+                block.selected_range = start..end;
+                block.selection_reversed = anchor_endpoint.offset > landing_offset;
+                block.marked_range = None;
+                block.set_cross_block_selection_active(false);
+                block.cursor_blink_epoch = Instant::now();
+                cx.notify();
+            });
+            return;
+        }
+
+        let selection = CrossBlockSelection {
+            anchor: anchor_endpoint,
+            focus: CrossBlockSelectionEndpoint {
+                entity_id: landing.target_id,
+                offset: landing_offset,
+            },
+        };
+        if self.cross_block_selection_is_empty(selection, cx) {
+            self.cross_block_selection = None;
+        } else {
+            self.cross_block_selection = Some(selection);
+        }
+        self.sync_cross_block_selection_visuals(cx);
+        cx.notify();
+    }
+
+    /// Moves the head of an editor-wide selection horizontally, either to the
+    /// requested visual row edge or one grapheme in the direction of travel,
+    /// hopping focus into the adjacent visible block when the head already
+    /// sits at the emitting block's edge in that direction. The anchor never
+    /// moves. Collapses back to a plain block-local selection when the hop
+    /// lands on the anchor's own block.
+    pub(super) fn extend_cross_block_selection_horizontally(
+        &mut self,
+        block_entity_id: EntityId,
+        direction: i32,
+        anchor: usize,
+        row_target: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.document.visible_index_for_entity_id(block_entity_id) else {
+            return;
+        };
+        let Some(emitting) = self.document.block_entity_by_id(block_entity_id) else {
+            return;
+        };
+        if emitting.read(cx).is_table_cell() {
+            return;
+        }
+
+        // Reuse the existing anchor once a selection exists; otherwise
+        // establish it from the event, clearing stale per-block highlights and
+        // collapsing the emitting block's local selection so the two never
+        // double up (same handoff as the vertical path).
+        let anchor_endpoint = match self.cross_block_selection {
+            Some(existing) => existing.anchor,
+            None => {
+                let anchor_offset = anchor.min(emitting.read(cx).visible_len());
+                self.clear_cross_block_selection_visuals(cx);
+                emitting.update(cx, |block, cx| {
+                    block.selected_range = anchor_offset..anchor_offset;
+                    block.selection_reversed = false;
+                    block.marked_range = None;
+                    block.vertical_motion_x = None;
+                    block.cursor_blink_epoch = Instant::now();
+                    cx.notify();
+                });
+                CrossBlockSelectionEndpoint {
+                    entity_id: block_entity_id,
+                    offset: anchor_offset,
+                }
+            }
+        };
+
+        // The head is the focus endpoint while the selection lives on this
+        // block; otherwise the event anchor is the best available head offset.
+        let head_offset = match self.cross_block_selection {
+            Some(existing) if existing.focus.entity_id == block_entity_id => {
+                existing.focus.offset.min(emitting.read(cx).visible_len())
+            }
+            _ => anchor_endpoint.offset,
+        };
+        let visible_len = emitting.read(cx).visible_len();
+        let target = {
+            let block = emitting.read(cx);
+            match row_target {
+                Some(target) => target.min(block.visible_len()),
+                None if direction > 0 => block
+                    .projected_move_right_target(head_offset)
+                    .map_or_else(|| block.next_boundary(head_offset), |(target, _)| target),
+                None => block
+                    .projected_move_left_target(head_offset)
+                    .map_or_else(|| block.previous_boundary(head_offset), |(target, _)| target),
+            }
+        };
+
+        if target != head_offset {
+            // In-block head movement: move the caret within this block only;
+            // the editor-wide highlight follows from the focus endpoint below.
+            emitting.update(cx, |block, cx| {
+                block.move_to(target, cx);
+                block.caret_wrap_affinity = block.caret_wrap_affinity_for_offset(target);
+                block.cursor_blink_epoch = Instant::now();
+                cx.notify();
+            });
+            if let Some(selection) = self.cross_block_selection.as_mut() {
+                selection.focus = CrossBlockSelectionEndpoint {
+                    entity_id: block_entity_id,
+                    offset: target,
+                };
+            }
+            if self
+                .cross_block_selection
+                .is_some_and(|selection| self.cross_block_selection_is_empty(selection, cx))
+            {
+                self.cross_block_selection = None;
+                self.clear_cross_block_selection_visuals(cx);
+            } else {
+                self.sync_cross_block_selection_visuals(cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        // The head already sits on the requested offset. Only a block edge in
+        // the direction of travel may hop; a row edge reached mid-block is a
+        // no-op so a repeated Shift+Home/End stays on the same row.
+        let at_edge = if direction > 0 {
+            head_offset >= visible_len
+        } else {
+            head_offset == 0
+        };
+        if !at_edge {
+            return;
+        }
+
+        // Hop into the adjacent visible block, skipping table cells so the
+        // caret never lands inside one.
+        let visible = self.document.visible_blocks();
+        let mut candidate_index = index as i32 + direction;
+        let mut candidate = None;
+        while candidate_index >= 0 && (candidate_index as usize) < visible.len() {
+            let candidate_block = visible[candidate_index as usize].entity.clone();
+            if !candidate_block.read(cx).is_table_cell() {
+                candidate = Some(candidate_block);
+                break;
+            }
+            candidate_index += direction;
+        }
+        let Some(candidate) = candidate else {
+            return;
+        };
+
+        // Land on the edge the motion came from: entering from the left lands
+        // at offset 0 (Downstream keeps the caret on the first row), entering
+        // from the right lands at the block's visible end.
+        self.focus_block(candidate.entity_id());
+        let focus_offset = if direction > 0 { 0 } else {
+            candidate.read(cx).visible_len()
+        };
+        candidate.update(cx, |block, cx| {
+            block.move_to(focus_offset, cx);
+            block.caret_wrap_affinity = if direction > 0 {
+                CaretWrapAffinity::Downstream
+            } else {
+                CaretWrapAffinity::Upstream
+            };
+            block.cursor_blink_epoch = Instant::now();
+            cx.notify();
+        });
+
+        // When the hop lands back on the anchor's block the selection is
+        // single-block again: hand it back as a plain block-local selection
+        // instead of keeping the editor-wide one alive.
+        if candidate.entity_id() == anchor_endpoint.entity_id {
+            self.clear_cross_block_selection(cx);
+            candidate.update(cx, |block, cx| {
+                let start = anchor_endpoint.offset.min(focus_offset);
+                let end = anchor_endpoint.offset.max(focus_offset);
+                block.selected_range = start..end;
+                block.selection_reversed = anchor_endpoint.offset > focus_offset;
+                block.marked_range = None;
+                block.set_cross_block_selection_active(false);
+                block.cursor_blink_epoch = Instant::now();
+                cx.notify();
+            });
+            return;
+        }
+
+        let selection = CrossBlockSelection {
+            anchor: anchor_endpoint,
+            focus: CrossBlockSelectionEndpoint {
+                entity_id: candidate.entity_id(),
+                offset: focus_offset,
+            },
+        };
+        if self.cross_block_selection_is_empty(selection, cx) {
+            self.cross_block_selection = None;
+        } else {
+            self.cross_block_selection = Some(selection);
+        }
+        self.sync_cross_block_selection_visuals(cx);
+        cx.notify();
+    }
+
+    /// Extends the editor-wide selection to a document boundary: the start
+    /// (`to_start == true`) or the end of the visible document. Reuses an
+    /// existing cross-block anchor when one is present; otherwise establishes
+    /// the anchor at the caret in the active block.
+    pub(super) fn extend_cross_block_selection_to_document_boundary(
+        &mut self,
+        to_start: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Clone the boundary handles out of the visible list first so the
+        // list borrow ends before any &mut self call below.
+        let visible = self.document.visible_blocks();
+        let boundary = if to_start {
+            visible.first().map(|visible| visible.entity.clone())
+        } else {
+            visible.last().map(|visible| visible.entity.clone())
+        };
+        let Some(boundary) = boundary else {
+            return;
+        };
+        let fallback = visible.first().map(|visible| visible.entity.clone());
+
+        // Reuse the existing anchor once a selection exists; otherwise
+        // establish it from the caret, clearing stale per-block highlights and
+        // collapsing the anchor block's local selection so the two never
+        // double up. An empty caret range makes start and end equal, so the
+        // caret offset becomes the anchor either way.
+        let anchor_endpoint = match self.cross_block_selection {
+            Some(existing) => existing.anchor,
+            None => {
+                let anchor_id = self
+                    .active_entity_id
+                    .or_else(|| fallback.as_ref().map(|entity| entity.entity_id()));
+                let Some(anchor_id) = anchor_id else {
+                    return;
+                };
+                let Some(anchor_block) = self.document.block_entity_by_id(anchor_id) else {
+                    return;
+                };
+                let anchor_offset = {
+                    let range = anchor_block.read(cx).selected_range.clone();
+                    if to_start {
+                        range.end
+                    } else {
+                        range.start
+                    }
+                };
+                self.clear_cross_block_selection_visuals(cx);
+                anchor_block.update(cx, |block, cx| {
+                    block.selected_range = anchor_offset..anchor_offset;
+                    block.selection_reversed = false;
+                    block.marked_range = None;
+                    block.vertical_motion_x = None;
+                    block.cursor_blink_epoch = Instant::now();
+                    cx.notify();
+                });
+                CrossBlockSelectionEndpoint {
+                    entity_id: anchor_id,
+                    offset: anchor_offset,
+                }
+            }
+        };
+
+        // Focus lands on the boundary block with the caret on the boundary
+        // offset: offset 0 at the document start, the visible end at the
+        // document end.
+        let focus_offset = if to_start {
+            0
+        } else {
+            boundary.read(cx).visible_len()
+        };
+        self.focus_block(boundary.entity_id());
+        Self::reset_block_cursor(&boundary, focus_offset, cx);
+
+        let selection = CrossBlockSelection {
+            anchor: anchor_endpoint,
+            focus: CrossBlockSelectionEndpoint {
+                entity_id: boundary.entity_id(),
+                offset: focus_offset,
+            },
+        };
+        if self.cross_block_selection_is_empty(selection, cx) {
+            self.cross_block_selection = None;
+        } else {
+            self.cross_block_selection = Some(selection);
+        }
+        self.sync_cross_block_selection_visuals(cx);
+        cx.notify();
+    }
+
+    /// Extends the editor-wide selection to the block adjacent to the
+    /// caret's block: the previous one (`to_start == true`) or the next one.
+    /// The anchor stays at the caret in the active block; focus lands on the
+    /// far edge of the neighbour, so the whole neighbouring paragraph
+    /// highlights once the span is normalized. At the document edges the
+    /// request finds no neighbour and is a no-op.
+    pub(super) fn extend_cross_block_selection_to_neighbor_block(
+        &mut self,
+        to_start: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(anchor_id) = self.active_entity_id else {
+            return;
+        };
+        let Some(anchor_block) = self.document.block_entity_by_id(anchor_id) else {
+            return;
+        };
+        // Clone the neighbor handles out of the visible list first so the
+        // list borrow ends before any &mut self call below.
+        let visible_ids: Vec<_> = self
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.entity_id())
+            .collect();
+        let Some(origin_index) = visible_ids.iter().position(|id| *id == anchor_id) else {
+            return;
+        };
+        let neighbor_index = if to_start {
+            origin_index.checked_sub(1)
+        } else {
+            origin_index.checked_add(1)
+        };
+        let Some(neighbor_index) = neighbor_index.filter(|index| *index < visible_ids.len())
+        else {
+            return;
+        };
+        let Some(neighbor) = self.document.block_entity_by_id(visible_ids[neighbor_index]) else {
+            return;
+        };
+
+        // The anchor is where the caret sits in the active block. Reuse an
+        // existing selection's anchor so repeated presses keep the original
+        // origin; otherwise collapse the caret to the boundary offset.
+        let anchor_endpoint = match self.cross_block_selection {
+            Some(existing) => existing.anchor,
+            None => {
+                let anchor_offset = {
+                    let range = anchor_block.read(cx).selected_range.clone();
+                    if to_start {
+                        range.start
+                    } else {
+                        range.end
+                    }
+                };
+                self.clear_cross_block_selection_visuals(cx);
+                anchor_block.update(cx, |block, cx| {
+                    block.selected_range = anchor_offset..anchor_offset;
+                    block.selection_reversed = false;
+                    block.marked_range = None;
+                    block.vertical_motion_x = None;
+                    block.cursor_blink_epoch = Instant::now();
+                    cx.notify();
+                });
+                CrossBlockSelectionEndpoint {
+                    entity_id: anchor_id,
+                    offset: anchor_offset,
+                }
+            }
+        };
+
+        let focus_offset = if to_start {
+            0
+        } else {
+            neighbor.read(cx).visible_len()
+        };
+        self.focus_block(neighbor.entity_id());
+        Self::reset_block_cursor(&neighbor, focus_offset, cx);
+
+        let selection = CrossBlockSelection {
+            anchor: anchor_endpoint,
+            focus: CrossBlockSelectionEndpoint {
+                entity_id: neighbor.entity_id(),
+                offset: focus_offset,
+            },
+        };
+        if self.cross_block_selection_is_empty(selection, cx) {
+            self.cross_block_selection = None;
+        } else {
+            self.cross_block_selection = Some(selection);
+        }
+        self.sync_cross_block_selection_visuals(cx);
+        cx.notify();
     }
 
     /// Starts a rendered drag selection from the block under a pointer position.
@@ -115,7 +970,7 @@ impl Editor {
             anchor: drag.anchor,
             focus,
         };
-        if self.cross_block_selection_is_empty(selection) {
+        if self.cross_block_selection_is_empty(selection, cx) {
             self.cross_block_selection = None;
         } else {
             self.cross_block_selection = Some(selection);
@@ -431,21 +1286,107 @@ impl Editor {
         })
     }
 
+    /// Status-bar caret position for a caret resting inside a rendered table
+    /// cell.
+    ///
+    /// A cell-anchored endpoint has no document offset of its own, so the
+    /// raw-source caret reports the table's own line no matter which row holds
+    /// the focus. This maps the focused cell onto its visual row inside the
+    /// table and returns the document line and column the user sees. Returns
+    /// `None` for any focus that is not a native table cell.
+    pub(super) fn rendered_status_caret_position(&self, cx: &App) -> Option<(usize, usize)> {
+        let focus = self.cross_block_selection.map(|selection| selection.focus)?;
+        let binding = self.table_cell_binding(focus.entity_id)?;
+        let table = binding.table_block.clone();
+        let rows = self.selection_rows(cx);
+        let index = self.selection_row_index_of(&rows, focus.entity_id)?;
+        let span = self.selection_row_outer_span(&rows, focus.entity_id)?;
+        // The span starts at the focused row; walk back to the table's first row
+        // so the offset is measured from the header, not from the focused cell.
+        let mut start = index;
+        while start > 0 && rows[start - 1].outer_index == rows[index].outer_index {
+            start -= 1;
+        }
+        debug_assert!(start < span.end);
+        let columns = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .map(|runtime| runtime.header.len().max(1))
+            .unwrap_or(1);
+        let row_in_table = index.saturating_sub(start);
+        let body_row = row_in_table / columns;
+        // GFM source order is header row, delimiter row, then one line per body
+        // row, so body rows sit one line lower than their body index.
+        let line_in_table = if body_row == 0 { 0 } else { body_row + 1 };
+        let column_in_table = row_in_table % columns;
+        let mappings = self.source_mapping_by_entity_id(cx);
+        let anchor = rows
+            .get(start)
+            .and_then(|row| mappings.get(&row.entity.entity_id()))
+            .map(|mapping| mapping.full_source_range.start)?;
+        let text = self.current_document_source(cx);
+        let clamped = anchor.min(text.len());
+        let lines_before = text[..clamped].matches('\n').count();
+        Some((
+            lines_before + 1 + line_in_table,
+            column_in_table + focus.offset + 1,
+        ))
+    }
+
+    /// Ordering key for an endpoint: a native table cell is resolved through its
+    /// binding first, so it ranks inside its container table (header row cells
+    /// rank 1.., body rows follow) and never collides with an unrelated block
+    /// index or reads as an empty span. Any other entity uses its own visible
+    /// index and ranks 0.
+    fn cross_block_endpoint_order_key(&self, entity: EntityId, cx: &App) -> Option<(usize, usize)> {
+        if let Some(binding) = self.table_cell_binding(entity) {
+            let index = self
+                .document
+                .visible_index_for_entity_id(binding.table_block.entity_id())?;
+            let table = binding.table_block.read(cx);
+            let runtime = table.table_runtime.as_ref()?;
+            let columns = runtime.header.len().max(1);
+            return Some((
+                index,
+                1 + binding.position.row.saturating_mul(columns) + binding.position.column,
+            ));
+        }
+        if let Some(index) = self.document.visible_index_for_entity_id(entity) {
+            return Some((index, 0));
+        }
+        None
+    }
+
+    /// Visible index of the owned visible block for an endpoint: the block's own
+    /// index when the entity is a rendered block, or the owning table's index when
+    /// it is a native table cell. Returns `None` when the entity resolves to
+    /// neither.
+    fn cross_block_endpoint_visible_index(
+        &self,
+        entity: EntityId,
+        _offset: usize,
+        cx: &App,
+    ) -> Option<usize> {
+        self.cross_block_endpoint_order_key(entity, cx).map(|key| key.0)
+    }
+
     /// Treats missing blocks and coincident endpoints as empty selections.
-    fn cross_block_selection_is_empty(&self, selection: CrossBlockSelection) -> bool {
-        let Some(anchor_index) = self
-            .document
-            .visible_index_for_entity_id(selection.anchor.entity_id)
+    fn cross_block_selection_is_empty(
+        &self,
+        selection: CrossBlockSelection,
+        cx: &App,
+    ) -> bool {
+        let Some(anchor_key) =
+            self.cross_block_endpoint_order_key(selection.anchor.entity_id, cx)
         else {
             return true;
         };
-        let Some(focus_index) = self
-            .document
-            .visible_index_for_entity_id(selection.focus.entity_id)
+        let Some(focus_key) = self.cross_block_endpoint_order_key(selection.focus.entity_id, cx)
         else {
             return true;
         };
-        anchor_index == focus_index && selection.anchor.offset == selection.focus.offset
+        anchor_key == focus_key && selection.anchor.offset == selection.focus.offset
     }
 
     /// Clamps endpoints and orders them by visible position, retaining direction.
@@ -453,18 +1394,24 @@ impl Editor {
         let selection = self.cross_block_selection?;
         let anchor = self.clamp_cross_block_endpoint(selection.anchor, cx)?;
         let focus = self.clamp_cross_block_endpoint(selection.focus, cx)?;
-        let anchor_index = self
-            .document
-            .visible_index_for_entity_id(anchor.entity_id)?;
-        let focus_index = self.document.visible_index_for_entity_id(focus.entity_id)?;
-        let reversed = focus_index < anchor_index
-            || (focus_index == anchor_index && focus.offset < anchor.offset);
+        let anchor_index =
+            self.cross_block_endpoint_visible_index(anchor.entity_id, anchor.offset, cx)?;
+        let focus_index =
+            self.cross_block_endpoint_visible_index(focus.entity_id, focus.offset, cx)?;
+        let Some(anchor_key) = self.cross_block_endpoint_order_key(anchor.entity_id, cx) else {
+            return None;
+        };
+        let Some(focus_key) = self.cross_block_endpoint_order_key(focus.entity_id, cx) else {
+            return None;
+        };
+        let reversed = focus_key < anchor_key
+            || (focus_key == anchor_key && focus.offset < anchor.offset);
         let (start, end, start_index, end_index) = if reversed {
             (focus, anchor, focus_index, anchor_index)
         } else {
             (anchor, focus, anchor_index, focus_index)
         };
-        if start_index == end_index && start.offset == end.offset {
+        if anchor_key == focus_key && start.offset == end.offset {
             return None;
         }
         Some(NormalizedCrossBlockSelection {
@@ -473,6 +1420,7 @@ impl Editor {
             start_index,
             end_index,
             reversed,
+            spans_multiple_positions: anchor_key != focus_key,
         })
     }
 
@@ -482,7 +1430,12 @@ impl Editor {
         endpoint: CrossBlockSelectionEndpoint,
         cx: &App,
     ) -> Option<CrossBlockSelectionEndpoint> {
-        let entity = self.document.block_entity_by_id(endpoint.entity_id)?;
+        let entity = match self.document.block_entity_by_id(endpoint.entity_id) {
+            Some(entity) => entity,
+            None => self
+                .table_cell_binding(endpoint.entity_id)
+                .map(|binding| binding.cell.clone())?,
+        };
         let len = entity.read(cx).visible_len();
         Some(CrossBlockSelectionEndpoint {
             entity_id: endpoint.entity_id,
@@ -493,10 +1446,22 @@ impl Editor {
     /// Projects the editor-wide selection into each visible block's highlight range.
     fn sync_cross_block_selection_visuals(&mut self, cx: &mut Context<Self>) {
         let normalized = self.normalized_cross_block_selection(cx);
+        // Ownership of a vertical handoff is a property of the editor-wide
+        // selection, not of a block's own highlight: a block's projected range
+        // can legitimately be empty (e.g. a caret landing at offset 0) while
+        // the selection still spans it. Every block whose visible index falls
+        // inside the span owns the handoff, regardless of drag state.
+        let span = normalized
+            .as_ref()
+            .map(|selection| (selection.start_index, selection.end_index));
         // Delimiters are revealed only once the drag is over. While it is in
         // flight the expansion would lengthen text under the moving pointer and
-        // make the selection jump.
-        let settled = self.cross_block_drag.is_none();
+        // make the selection jump. Delimiter reveal on a settled selection is
+        // also opt-in via `reveal_source_on_focus`, so no selection change (mouse
+        // drag release, Shift+Arrow extension) can flip a block from rendered to
+        // raw source while that preference is off.
+        let settled = self.cross_block_drag.is_none()
+            && crate::config::EditorSettings::reveal_source_on_focus(cx);
         let visible_blocks = self.document.visible_blocks().to_vec();
         for (index, visible) in visible_blocks.into_iter().enumerate() {
             let next_range = normalized.and_then(|selection| {
@@ -514,6 +1479,9 @@ impl Editor {
                 } else {
                     0..len
                 };
+                // An empty projection stays None because a collapsed head
+                // highlights nothing; continuity across a zero-text block is
+                // carried by `cross_block_selection_active`, derived from the span alone.
                 (!range.is_empty()).then_some(range)
             });
 
@@ -529,15 +1497,26 @@ impl Editor {
                     }
                     (range, _) => range,
                 };
+                let next_active = span.map_or(false, |(start_index, end_index)| {
+                    index >= start_index && index <= end_index
+                });
                 if block.editor_selection_range != next_range
                     || block.editor_selection_settled != next_settled
+                    || block.cross_block_selection_active != next_active
                 {
                     block.editor_selection_range = next_range;
                     block.editor_selection_settled = next_settled;
+                    // A block owns a vertical handoff while the editor-wide
+                    // selection spans it, even if its own range is empty.
+                    block.set_cross_block_selection_active(next_active);
                     cx.notify();
                 }
             });
         }
+        // A rendered table container paints no text, so the cross-block
+        // selection must re-derive every table cell highlight from the
+        // container's `cross_block_selection_active` flag.
+        self.sync_table_axis_visuals(cx);
     }
 
     /// Indexes editable source mappings by block entity ID.
@@ -788,13 +1767,13 @@ impl Editor {
             };
             let full_block = range.start == 0
                 && range.end == len
-                && (selection.start_index != selection.end_index || len > 0);
+                && (selection.spans_multiple_positions || len > 0);
             // Cut deletes any atomic block covered by a multi-block selection
             // (see cross_block_source_range_for_normalized), so the clipboard
             // must serialize those blocks too, including boundary ones, not
             // just interior. Otherwise cut would drop a table from the clipboard
             // that it nonetheless removed from the document.
-            let include_atomic = len == 0 && selection.start_index != selection.end_index;
+            let include_atomic = len == 0 && selection.spans_multiple_positions;
             if range.is_empty() && !include_atomic {
                 continue;
             }
@@ -833,6 +1812,23 @@ impl Editor {
         Some(result)
     }
 
+    /// Last-resort guard against source-mapping drift: clamps a byte range
+    /// into a string, pulling each end back inward to a char boundary. This
+    /// exists so a stale mapping can never panic the app; it is NOT a
+    /// substitute for correct mappings.
+    fn clamp_range_into_str(source: &str, range: Range<usize>) -> Range<usize> {
+        let len = source.len();
+        let mut start = range.start.min(len);
+        let mut end = range.end.min(len);
+        while start < end && !source.is_char_boundary(start) {
+            start += 1;
+        }
+        while end > start && !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        start..end
+    }
+
     /// Serializes a full block or the selected portion of its Markdown source.
     fn markdown_chunk_for_block(
         &self,
@@ -845,7 +1841,8 @@ impl Editor {
     ) -> String {
         if let Some(mapping) = mappings.get(&entity.entity_id()) {
             if full_block {
-                return source[mapping.full_source_range.clone()].to_string();
+                let safe = Self::clamp_range_into_str(source, mapping.full_source_range.clone());
+                return source[safe].to_string();
             }
 
             let start = self
@@ -868,7 +1865,8 @@ impl Editor {
                     cx,
                 )
                 .unwrap_or(mapping.full_source_range.end);
-            return source[start.min(end)..start.max(end)].to_string();
+            let safe = Self::clamp_range_into_str(source, start.min(end)..start.max(end));
+            return source[safe].to_string();
         }
 
         let block = entity.read(cx);
@@ -1202,13 +2200,16 @@ mod tests {
 
     // The settled-flag half of this passes; the delimiter reveal needs the
     // inline projection to accept `editor_selection_range` as its expansion
-    // range, which is not wired yet.
+    // range, which is not wired yet. The reveal preference is enabled below
+    // because delimiter reveal is opt-in via `reveal_source_on_focus`, and the
+    // reveal still awaits expansion from `editor_selection_range`.
     #[ignore = "pending: projection must expand from editor_selection_range"]
     #[gpui::test]
     async fn settled_cross_block_selection_reveals_markdown_but_drag_does_not(
         cx: &mut TestAppContext,
     ) {
         init_editor_test_app(cx);
+        cx.update(|cx| crate::config::EditorSettings::init(cx, true, false, true, false, false));
         let (editor, cx) = cx.add_window_view(|_window, cx| {
             Editor::from_markdown(cx, "alpha **bold** end\n\nsecond block".to_string(), None)
         });
@@ -1265,6 +2266,67 @@ mod tests {
                 visible[0].entity.read(cx).display_text().contains("**"),
                 "the marked-up block should show raw markdown; showed {:?}",
                 visible[0].entity.read(cx).display_text()
+            );
+        });
+    }
+
+    // Regression guard for the reported bug: with `reveal_source_on_focus`
+    // disabled, extending a selection over a rich block must not flip it to raw
+    // markdown. A settled editor-wide selection keeps the highlight painted but
+    // every block stays rendered; enabling the preference lets it settle.
+    #[gpui::test]
+    async fn settled_cross_block_selection_stays_rendered_when_reveal_preference_is_off(
+        cx: &mut TestAppContext,
+    ) {
+        init_editor_test_app(cx);
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            Editor::from_markdown(cx, "alpha **bold** end\n\nsecond block".to_string(), None)
+        });
+        redraw(cx);
+
+        // Span both blocks with no drag in flight, so the selection settles.
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            let end_len = visible[1].entity.read(cx).visible_len();
+            set_selection(editor, 0, 0, 1, end_len, cx);
+        });
+        redraw(cx);
+
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            for v in &visible {
+                let block = v.entity.read(cx);
+                assert!(
+                    !block.editor_selection_settled,
+                    "no block may settle while the reveal preference is off"
+                );
+                assert!(
+                    block.editor_selection_range.is_some(),
+                    "the selection highlight must still be painted"
+                );
+                let text = block.display_text().to_string();
+                assert!(
+                    !text.contains("**"),
+                    "marked-up block must stay rendered; showed {text:?}"
+                );
+            }
+        });
+
+        // Positive control: enabling the preference lets the same selection
+        // settle. `init` runs inside the entity update because `cx` here is the
+        // shadowed window context, not the `TestAppContext`; the entity closure's
+        // `cx` derefs to `&mut App`, which `init` needs.
+        editor.update(cx, |editor, cx| {
+            crate::config::EditorSettings::init(cx, true, false, true, false, false);
+            editor.sync_cross_block_selection_visuals(cx);
+        });
+        redraw(cx);
+
+        editor.update(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert!(
+                visible.iter().all(|v| v.entity.read(cx).editor_selection_settled),
+                "every selected block should settle once the reveal preference is on"
             );
         });
     }

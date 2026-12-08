@@ -308,6 +308,10 @@ pub struct I18nStrings {
     pub preferences_shortcut_word_delete_back: String,
     /// Command label for deleting the next word.
     pub preferences_shortcut_word_delete_forward: String,
+    /// Command label for deleting to line start.
+    pub preferences_shortcut_delete_to_line_start: String,
+    /// Command label for deleting to line end.
+    pub preferences_shortcut_delete_to_line_end: String,
     /// Command label for focusing the previous block.
     pub preferences_shortcut_focus_prev: String,
     /// Command label for focusing the next block.
@@ -338,6 +342,14 @@ pub struct I18nStrings {
     pub preferences_shortcut_jump_to_bottom: String,
     /// Command label for extending selection left.
     pub preferences_shortcut_select_left: String,
+    /// Command label for extending selection one line up.
+    pub preferences_shortcut_select_up: String,
+    /// Command label for extending selection one line down.
+    pub preferences_shortcut_select_down: String,
+    /// Command label for extending selection one page up.
+    pub preferences_shortcut_select_page_up: String,
+    /// Command label for extending selection one page down.
+    pub preferences_shortcut_select_page_down: String,
     /// Command label for extending selection right.
     pub preferences_shortcut_select_right: String,
     /// Command label for extending selection to the previous word.
@@ -348,6 +360,14 @@ pub struct I18nStrings {
     pub preferences_shortcut_select_home: String,
     /// Command label for selecting to line end.
     pub preferences_shortcut_select_end: String,
+    /// Command label for extending selection to the preceding block.
+    pub preferences_shortcut_select_block_up: String,
+    /// Command label for extending selection to the following block.
+    pub preferences_shortcut_select_block_down: String,
+    /// Command label for selecting to the document start.
+    pub preferences_shortcut_select_document_start: String,
+    /// Command label for selecting to the document end.
+    pub preferences_shortcut_select_document_end: String,
     /// Command label for selecting all content.
     pub preferences_shortcut_select_all: String,
     /// Command label for copying the selection.
@@ -789,6 +809,10 @@ struct I18nStringsDe {
     preferences_shortcut_word_delete_back: Option<String>,
     /// Optional next-word deletion command label.
     preferences_shortcut_word_delete_forward: Option<String>,
+    /// Optional delete-to-line-start command label.
+    preferences_shortcut_delete_to_line_start: Option<String>,
+    /// Optional delete-to-line-end command label.
+    preferences_shortcut_delete_to_line_end: Option<String>,
     /// Optional previous-block focus command label.
     preferences_shortcut_focus_prev: Option<String>,
     /// Optional next-block focus command label.
@@ -819,6 +843,14 @@ struct I18nStringsDe {
     preferences_shortcut_jump_to_bottom: Option<String>,
     /// Optional leftward selection command label.
     preferences_shortcut_select_left: Option<String>,
+    /// Optional upward selection command label.
+    preferences_shortcut_select_up: Option<String>,
+    /// Optional downward selection command label.
+    preferences_shortcut_select_down: Option<String>,
+    /// Optional page-up selection command label.
+    preferences_shortcut_select_page_up: Option<String>,
+    /// Optional page-down selection command label.
+    preferences_shortcut_select_page_down: Option<String>,
     /// Optional rightward selection command label.
     preferences_shortcut_select_right: Option<String>,
     /// Optional previous-word selection command label.
@@ -829,6 +861,14 @@ struct I18nStringsDe {
     preferences_shortcut_select_home: Option<String>,
     /// Optional select-to-line-end command label.
     preferences_shortcut_select_end: Option<String>,
+    /// Optional block-selection-up command label.
+    preferences_shortcut_select_block_up: Option<String>,
+    /// Optional block-selection-down command label.
+    preferences_shortcut_select_block_down: Option<String>,
+    /// Optional select-to-document-start command label.
+    preferences_shortcut_select_document_start: Option<String>,
+    /// Optional select-to-document-end command label.
+    preferences_shortcut_select_document_end: Option<String>,
     /// Optional select-all command label.
     preferences_shortcut_select_all: Option<String>,
     /// Optional copy command label.
@@ -1148,6 +1188,8 @@ const I18N_STRING_KEYS: &[&str] = &[
     "preferences_shortcut_delete",
     "preferences_shortcut_word_delete_back",
     "preferences_shortcut_word_delete_forward",
+    "preferences_shortcut_delete_to_line_start",
+    "preferences_shortcut_delete_to_line_end",
     "preferences_shortcut_focus_prev",
     "preferences_shortcut_focus_next",
     "preferences_shortcut_move_left",
@@ -1164,10 +1206,18 @@ const I18N_STRING_KEYS: &[&str] = &[
     "preferences_shortcut_jump_to_bottom",
     "preferences_shortcut_select_left",
     "preferences_shortcut_select_right",
+    "preferences_shortcut_select_up",
+    "preferences_shortcut_select_down",
+    "preferences_shortcut_select_page_up",
+    "preferences_shortcut_select_page_down",
     "preferences_shortcut_word_select_left",
     "preferences_shortcut_word_select_right",
     "preferences_shortcut_select_home",
     "preferences_shortcut_select_end",
+    "preferences_shortcut_select_block_up",
+    "preferences_shortcut_select_block_down",
+    "preferences_shortcut_select_document_start",
+    "preferences_shortcut_select_document_end",
     "preferences_shortcut_select_all",
     "preferences_shortcut_copy",
     "preferences_shortcut_cut",
@@ -1648,6 +1698,12 @@ impl I18nStringsDe {
             preferences_shortcut_word_delete_forward: self
                 .preferences_shortcut_word_delete_forward
                 .unwrap_or(defaults.preferences_shortcut_word_delete_forward),
+            preferences_shortcut_delete_to_line_start: self
+                .preferences_shortcut_delete_to_line_start
+                .unwrap_or(defaults.preferences_shortcut_delete_to_line_start),
+            preferences_shortcut_delete_to_line_end: self
+                .preferences_shortcut_delete_to_line_end
+                .unwrap_or(defaults.preferences_shortcut_delete_to_line_end),
             preferences_shortcut_focus_prev: self
                 .preferences_shortcut_focus_prev
                 .unwrap_or(defaults.preferences_shortcut_focus_prev),
@@ -1696,6 +1752,18 @@ impl I18nStringsDe {
             preferences_shortcut_select_right: self
                 .preferences_shortcut_select_right
                 .unwrap_or(defaults.preferences_shortcut_select_right),
+            preferences_shortcut_select_up: self
+                .preferences_shortcut_select_up
+                .unwrap_or(defaults.preferences_shortcut_select_up),
+            preferences_shortcut_select_down: self
+                .preferences_shortcut_select_down
+                .unwrap_or(defaults.preferences_shortcut_select_down),
+            preferences_shortcut_select_page_up: self
+                .preferences_shortcut_select_page_up
+                .unwrap_or(defaults.preferences_shortcut_select_page_up),
+            preferences_shortcut_select_page_down: self
+                .preferences_shortcut_select_page_down
+                .unwrap_or(defaults.preferences_shortcut_select_page_down),
             preferences_shortcut_word_select_left: self
                 .preferences_shortcut_word_select_left
                 .unwrap_or(defaults.preferences_shortcut_word_select_left),
@@ -1708,6 +1776,18 @@ impl I18nStringsDe {
             preferences_shortcut_select_end: self
                 .preferences_shortcut_select_end
                 .unwrap_or(defaults.preferences_shortcut_select_end),
+            preferences_shortcut_select_block_up: self
+                .preferences_shortcut_select_block_up
+                .unwrap_or(defaults.preferences_shortcut_select_block_up),
+            preferences_shortcut_select_block_down: self
+                .preferences_shortcut_select_block_down
+                .unwrap_or(defaults.preferences_shortcut_select_block_down),
+            preferences_shortcut_select_document_start: self
+                .preferences_shortcut_select_document_start
+                .unwrap_or(defaults.preferences_shortcut_select_document_start),
+            preferences_shortcut_select_document_end: self
+                .preferences_shortcut_select_document_end
+                .unwrap_or(defaults.preferences_shortcut_select_document_end),
             preferences_shortcut_select_all: self
                 .preferences_shortcut_select_all
                 .unwrap_or(defaults.preferences_shortcut_select_all),
@@ -2127,6 +2207,8 @@ impl I18nStrings {
             preferences_shortcut_delete: "向后删除".into(),
             preferences_shortcut_word_delete_back: "向前删除单词".into(),
             preferences_shortcut_word_delete_forward: "向后删除单词".into(),
+            preferences_shortcut_delete_to_line_start: "删除到行首".into(),
+            preferences_shortcut_delete_to_line_end: "删除到行尾".into(),
             preferences_shortcut_focus_prev: "上移".into(),
             preferences_shortcut_focus_next: "下移".into(),
             preferences_shortcut_move_left: "光标左移".into(),
@@ -2143,10 +2225,18 @@ impl I18nStrings {
             preferences_shortcut_jump_to_bottom: "跳至末尾".into(),
             preferences_shortcut_select_left: "向左选择".into(),
             preferences_shortcut_select_right: "向右选择".into(),
+            preferences_shortcut_select_up: "向上扩展选择".into(),
+            preferences_shortcut_select_down: "向下扩展选择".into(),
+            preferences_shortcut_select_page_up: "向上扩展选择一页".into(),
+            preferences_shortcut_select_page_down: "向下扩展选择一页".into(),
             preferences_shortcut_word_select_left: "向左选择单词".into(),
             preferences_shortcut_word_select_right: "向右选择单词".into(),
             preferences_shortcut_select_home: "选择到行首".into(),
             preferences_shortcut_select_end: "选择到行尾".into(),
+            preferences_shortcut_select_block_up: "向上扩展选择到段落".into(),
+            preferences_shortcut_select_block_down: "向下扩展选择到段落".into(),
+            preferences_shortcut_select_document_start: "选择到文档开头".into(),
+            preferences_shortcut_select_document_end: "选择到文档末尾".into(),
             preferences_shortcut_select_all: "全选".into(),
             preferences_shortcut_copy: "复制".into(),
             preferences_shortcut_cut: "剪切".into(),
@@ -2450,6 +2540,8 @@ impl I18nStrings {
             preferences_shortcut_delete: "Delete Forward".into(),
             preferences_shortcut_word_delete_back: "Word Delete Backward".into(),
             preferences_shortcut_word_delete_forward: "Word Delete Forward".into(),
+            preferences_shortcut_delete_to_line_start: "Delete to Line Start".into(),
+            preferences_shortcut_delete_to_line_end: "Delete to Line End".into(),
             preferences_shortcut_focus_prev: "Move Up".into(),
             preferences_shortcut_focus_next: "Move Down".into(),
             preferences_shortcut_move_left: "Move Left".into(),
@@ -2466,10 +2558,18 @@ impl I18nStrings {
             preferences_shortcut_jump_to_bottom: "Jump to Bottom".into(),
             preferences_shortcut_select_left: "Select Left".into(),
             preferences_shortcut_select_right: "Select Right".into(),
+            preferences_shortcut_select_up: "Select Line Up".into(),
+            preferences_shortcut_select_down: "Select Line Down".into(),
+            preferences_shortcut_select_page_up: "Select Page Up".into(),
+            preferences_shortcut_select_page_down: "Select Page Down".into(),
             preferences_shortcut_word_select_left: "Word Select Left".into(),
             preferences_shortcut_word_select_right: "Word Select Right".into(),
             preferences_shortcut_select_home: "Select to Line Start".into(),
             preferences_shortcut_select_end: "Select to Line End".into(),
+            preferences_shortcut_select_block_up: "Select Block Up".into(),
+            preferences_shortcut_select_block_down: "Select Block Down".into(),
+            preferences_shortcut_select_document_start: "Select to Document Start".into(),
+            preferences_shortcut_select_document_end: "Select to Document End".into(),
             preferences_shortcut_select_all: "Select All".into(),
             preferences_shortcut_copy: "Copy".into(),
             preferences_shortcut_cut: "Cut".into(),

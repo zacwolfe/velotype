@@ -169,6 +169,7 @@ impl Editor {
         first_prefix: String,
         continuation_prefix: String,
         quote_depth: usize,
+        line_indent: &str,
         absolute_start: usize,
         mappings: &mut Vec<SourceTargetMapping>,
     ) -> usize {
@@ -184,6 +185,7 @@ impl Editor {
                 content_to_source,
                 source_to_content,
                 quote_depth,
+                line_indent,
             );
         mappings.push(SourceTargetMapping {
             entity: block.clone(),
@@ -230,6 +232,7 @@ impl Editor {
                 content_to_source,
                 source_to_content,
                 quote_depth,
+                "",
             );
         mappings.push(SourceTargetMapping {
             entity: block.clone(),
@@ -268,6 +271,7 @@ impl Editor {
                 content_to_source,
                 source_to_content,
                 quote_depth,
+                "",
             );
         mappings.push(SourceTargetMapping {
             entity: block.clone(),
@@ -307,6 +311,7 @@ impl Editor {
                 content_to_source,
                 source_to_content,
                 quote_depth,
+                "",
             );
         mappings.push(SourceTargetMapping {
             entity: block.clone(),
@@ -318,15 +323,30 @@ impl Editor {
     }
 
     /// Wraps existing text and offset maps in one prefix per quote depth.
+    ///
+    /// Every line, empty or not, receives the `"> "` prefix (space included),
+    /// matching the document serializer's quote prefix.
     pub(super) fn wrap_source_mapping_with_quotes(
         mut full_text: String,
         mut content_to_source: Vec<u32>,
         mut source_to_content: Vec<u32>,
         quote_depth: usize,
+        line_indent: &str,
     ) -> (String, Vec<u32>, Vec<u32>) {
-        for _ in 0..quote_depth {
+        // One `"> "` pass per quote depth, plus one final outermost pass that
+        // applies the list indentation so quoted lines inside list items match
+        // the serializer's `{indentation}> {line}` form.
+        let indent_pass = !line_indent.is_empty();
+        let passes = quote_depth + usize::from(indent_pass);
+        for pass in 0..passes {
+            let prefix: &str = if indent_pass && pass == passes - 1 {
+                line_indent
+            } else {
+                "> "
+            };
             let (wrapped_text, inner_to_wrapped, wrapped_to_inner) =
-                Self::build_prefixed_content_mapping(&full_text, "> ", "> ");
+                Self::build_prefixed_content_mapping(&full_text, prefix, prefix);
+
             let max_inner_to_wrapped = inner_to_wrapped.len().saturating_sub(1);
             let max_source_to_content = source_to_content.len().saturating_sub(1);
 
@@ -351,8 +371,8 @@ impl Editor {
     pub(super) fn push_table_mappings(
         &self,
         block: &Entity<Block>,
-        list_depth: usize,
-        quote_depth: usize,
+        _list_depth: usize,
+        _quote_depth: usize,
         absolute_start: usize,
         mappings: &mut Vec<SourceTargetMapping>,
         cx: &App,
@@ -365,9 +385,11 @@ impl Editor {
         };
 
         let lines = crate::components::serialize_table_markdown_lines(&table);
-        let indentation = "  ".repeat(list_depth);
-        let quote_prefix = "> ".repeat(quote_depth);
-        let line_prefix_len = indentation.len() + quote_prefix.len();
+        // The document serializer emits table lines verbatim (no list indentation
+        // and no quote prefix), so each table line must be charged with a zero
+        // line prefix; charging indentation bytes here over-advances every
+        // mapping past a nested table by depth*2 bytes per line.
+        let line_prefix_len = 0usize;
         let mut line_start = absolute_start;
 
         if let Some(header_line) = lines.first() {
@@ -494,6 +516,7 @@ impl Editor {
                         (0..=line.len() as u32).collect(),
                         (0..=line.len() as u32).collect(),
                         quote_depth,
+                        "",
                     )
                     .0
                     .len()
@@ -505,6 +528,7 @@ impl Editor {
                 format!("{}{} ", "  ".repeat(list_depth), "#".repeat(level as usize)),
                 String::new(),
                 quote_depth,
+                "",
                 absolute_start,
                 mappings,
             ),
@@ -516,6 +540,7 @@ impl Editor {
                     indentation.clone(),
                     indentation,
                     quote_depth,
+                    "",
                     absolute_start,
                     mappings,
                 )
@@ -528,6 +553,7 @@ impl Editor {
                     format!("{indentation}- "),
                     format!("{indentation}  "),
                     quote_depth,
+                    "",
                     absolute_start,
                     mappings,
                 )
@@ -540,6 +566,7 @@ impl Editor {
                     format!("{indentation}- [{}] ", if checked { "x" } else { " " }),
                     format!("{indentation}      "),
                     quote_depth,
+                    "",
                     absolute_start,
                     mappings,
                 )
@@ -553,6 +580,7 @@ impl Editor {
                     format!("{indentation}{ordinal}. "),
                     format!("{indentation}   "),
                     quote_depth,
+                    "",
                     absolute_start,
                     mappings,
                 )
@@ -568,6 +596,7 @@ impl Editor {
                         String::new(),
                         String::new(),
                         quote_depth + 1,
+                        "  ".repeat(list_depth).as_str(),
                         absolute_start,
                         mappings,
                     )
@@ -581,6 +610,7 @@ impl Editor {
                         vec![0],
                         vec![0; format!("[!{}]", variant.marker()).len() + 1],
                         quote_depth + 1,
+                        "",
                     )
                     .0;
                     mappings.push(SourceTargetMapping {
@@ -597,6 +627,7 @@ impl Editor {
                         format!("[!{}] ", variant.marker()),
                         String::new(),
                         quote_depth + 1,
+                        "",
                         absolute_start,
                         mappings,
                     )
@@ -641,6 +672,7 @@ impl Editor {
                         .unwrap_or_else(|| "[^]: ".to_string()),
                     "    ".to_string(),
                     quote_depth,
+                    "",
                     absolute_start,
                     mappings,
                 );
@@ -749,11 +781,7 @@ impl Editor {
 
             if wrote_non_empty_root {
                 let separator_count = if previous_was_list_item && current_is_list_item {
-                    if pending_empty_roots == 0 {
-                        0
-                    } else {
-                        pending_empty_roots + 1
-                    }
+                    pending_empty_roots
                 } else {
                     pending_empty_roots + 1
                 };

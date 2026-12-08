@@ -13,8 +13,8 @@ use super::{Editor, MountedRun, UndoSelectionSnapshot, ViewMode};
 use crate::components::{
     BlockKind, CloseWindow, Find, FindNext, FindPrevious, FocusNext, ImageReferenceDefinitions,
     ImageResolvedSource, InlineTextTree, Newline, QuitApplication, Replace, SaveDocument,
-    TableCellInlineImageSegment, TableColumnAlignment, parse_table_cell_inline_images,
-    superscript_ordinal,
+    ShortcutCommand, TableCellInlineImageSegment, TableColumnAlignment,
+    parse_table_cell_inline_images, superscript_ordinal,
 };
 use crate::export::ExportFormat;
 use crate::i18n::{I18nManager, I18nStrings};
@@ -47,6 +47,15 @@ fn temp_export_path(test_name: &str, extension: &str) -> PathBuf {
 fn redraw(cx: &mut gpui::VisualTestContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.run_until_parked();
+}
+
+fn primary_shortcut_keystroke(command: ShortcutCommand) -> String {
+    crate::components::default_primary_shortcut_key(command)
+        .expect("command has a default key")
+}
+
+fn select_all_keystroke() -> String {
+    primary_shortcut_keystroke(ShortcutCommand::SelectAll)
 }
 
 #[gpui::test]
@@ -1373,6 +1382,19 @@ async fn parsed_table_runtime_installs_column_alignment_on_cells(cx: &mut TestAp
             Some(TableColumnAlignment::Right)
         );
     });
+}
+
+#[gpui::test]
+async fn selection_rows_expand_table_cells_into_one_row_per_cell(
+    cx: &mut TestAppContext,
+) {
+    let markdown = "intro\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\ntail".to_string();
+    let editor = cx.new(|cx| Editor::from_markdown(cx, markdown, None));
+
+    let rows = editor.read_with(cx, |editor, cx| editor.selection_rows(cx));
+    assert_eq!(rows.len(), 6);
+    let outer: Vec<usize> = rows.iter().map(|row| row.outer_index).collect();
+    assert_eq!(outer, vec![0, 1, 1, 1, 1, 2]);
 }
 
 #[gpui::test]
@@ -3198,7 +3220,7 @@ async fn ctrl_a_selects_entire_source_document_in_source_mode(cx: &mut TestAppCo
     });
     redraw(cx);
 
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     redraw(cx);
 
     editor.read_with(cx, |editor, cx| {
@@ -3244,7 +3266,7 @@ async fn ctrl_a_in_source_mode_does_not_oscillate_scroll(cx: &mut TestAppContext
     });
     redraw(cx);
 
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     for _ in 0..8 {
         redraw(cx);
     }
@@ -3296,7 +3318,7 @@ async fn ctrl_a_selects_only_focused_block_text_in_rendered_mode(cx: &mut TestAp
     });
     redraw(cx);
 
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     redraw(cx);
 
     editor.read_with(cx, |editor, cx| {
@@ -3327,7 +3349,7 @@ async fn repeated_ctrl_a_selects_all_rendered_blocks(cx: &mut TestAppContext) {
     });
     redraw(cx);
 
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     redraw(cx);
 
     editor.read_with(cx, |editor, cx| {
@@ -3336,7 +3358,7 @@ async fn repeated_ctrl_a_selects_all_rendered_blocks(cx: &mut TestAppContext) {
         assert!(editor.cross_block_selection.is_none());
     });
 
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     redraw(cx);
 
     editor.read_with(cx, |editor, cx| {
@@ -3362,7 +3384,7 @@ async fn repeated_ctrl_a_selects_all_rendered_blocks(cx: &mut TestAppContext) {
     });
 
     let selected_after_second = editor.read_with(cx, |editor, _cx| editor.cross_block_selection);
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     redraw(cx);
 
     editor.read_with(cx, |editor, cx| {
@@ -3396,7 +3418,7 @@ async fn rendered_ctrl_a_cycle_expires_before_second_press(cx: &mut TestAppConte
     });
     redraw(cx);
 
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     redraw(cx);
 
     editor.update(cx, |editor, cx| {
@@ -3412,7 +3434,7 @@ async fn rendered_ctrl_a_cycle_expires_before_second_press(cx: &mut TestAppConte
             Instant::now() - (Editor::RENDERED_SELECT_ALL_CYCLE_WINDOW + Duration::from_millis(1));
     });
 
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes(&select_all_keystroke());
     redraw(cx);
 
     editor.read_with(cx, |editor, cx| {
@@ -3477,6 +3499,976 @@ async fn tab_key_inserts_tab_in_focused_code_block(cx: &mut TestAppContext) {
         let block = editor.document.visible_blocks()[0].entity.clone();
         assert_eq!(block.read(cx).display_text(), "a    b");
         assert_eq!(editor.document.markdown_text(cx), "```rust\na    b\n```");
+    });
+}
+
+#[gpui::test]
+async fn home_and_end_use_visual_line_in_multiline_code_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```rust\none\ntwo\nthree\n```".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(6, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::Home));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        // Caret moves to the start of "two", not the start of the block.
+        assert_eq!(block.selected_range, 4..4);
+        assert_ne!(block.selected_range.start, 0);
+    });
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::End));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        let visible_len = block.read(cx).visible_len();
+        // Caret moves to the end of "two", not the end of the block.
+        assert_eq!(block.read(cx).selected_range, 7..7);
+        assert_ne!(visible_len, 7);
+    });
+
+    // From the last hard line, End still reaches the block end.
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        block.update(cx, |block, block_cx| {
+            block.move_to(9, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::End));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        assert_eq!(block.selected_range, block.visible_len()..block.visible_len());
+    });
+}
+
+#[gpui::test]
+async fn select_home_and_select_end_use_visual_line_in_multiline_code_block(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```rust\none\ntwo\nthree\n```".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(6, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectHome));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        assert_eq!(block.selected_range, 4..6);
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        block.update(cx, |block, block_cx| {
+            block.move_to(6, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectEnd));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        assert_eq!(block.selected_range, 6..7);
+    });
+}
+
+#[gpui::test]
+async fn home_and_end_in_single_line_block_span_block_bounds(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "hello".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(3, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::Home));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        assert_eq!(block.selected_range, 0..0);
+    });
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::End));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        assert_eq!(block.selected_range, 5..5);
+        assert_eq!(block.selected_range.start, block.visible_len());
+    });
+}
+
+#[gpui::test]
+async fn jump_to_top_moves_caret_to_document_start(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    let prior_active = editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let first_id = visible[0].entity.entity_id();
+        let last = visible[2].entity.clone();
+        editor.focus_block(last.entity_id());
+        last.update(cx, |block, block_cx| {
+            block.move_to(5, block_cx);
+        });
+        let active = editor.active_entity_id.expect("active block after focus");
+        // The caret block before the jump is the last block, never the first.
+        assert_ne!(active, first_id);
+        active
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::JumpToTop));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let block0 = visible[0].entity.clone();
+        assert_eq!(editor.active_entity_id, Some(block0.entity_id()));
+        assert_ne!(editor.active_entity_id, Some(prior_active));
+        assert_eq!(block0.read(cx).selected_range, 0..0);
+    });
+}
+
+#[gpui::test]
+async fn jump_to_bottom_moves_caret_to_document_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let first = visible[0].entity.clone();
+        editor.focus_block(first.entity_id());
+        first.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::JumpToBottom));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let last = visible[2].entity.clone();
+        let len = last.read(cx).visible_len();
+        assert_ne!(len, 0);
+        assert_eq!(editor.active_entity_id, Some(last.entity_id()));
+        assert_eq!(last.read(cx).selected_range, len..len);
+    });
+}
+
+#[gpui::test]
+async fn select_document_start_extends_selection_to_document_start(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(2, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectDocumentStart));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let block0 = visible[0].entity.clone();
+        let block1 = visible[1].entity.clone();
+        let selection = editor
+            .cross_block_selection
+            .expect("cross-block selection after SelectDocumentStart");
+        assert_eq!(selection.anchor.entity_id, block1.entity_id());
+        assert_eq!(selection.anchor.offset, 2);
+        assert_eq!(selection.focus.entity_id, block0.entity_id());
+        assert_eq!(selection.focus.offset, 0);
+        // A no-op would leave focus on the caret's own block at offset 2.
+        assert_ne!(selection.focus.offset, selection.anchor.offset);
+        assert_ne!(selection.focus.entity_id, selection.anchor.entity_id);
+        // The anchor block's local selection collapses to the anchor offset.
+        assert_eq!(block1.read(cx).selected_range, 2..2);
+        // The boundary block's highlight covers its full text from offset 0.
+        let highlight = block0
+            .read(cx)
+            .editor_selection_range
+            .clone()
+            .expect("block 0 highlight range");
+        assert_eq!(highlight.start, 0);
+        assert_eq!(highlight.end, block0.read(cx).visible_len());
+    });
+}
+
+#[gpui::test]
+async fn select_document_end_extends_selection_to_document_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(1, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectDocumentEnd));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let block0 = visible[0].entity.clone();
+        let block1 = visible[1].entity.clone();
+        let last = visible[2].entity.clone();
+        let last_len = last.read(cx).visible_len();
+        assert_ne!(last_len, 0);
+        let selection = editor
+            .cross_block_selection
+            .expect("cross-block selection after SelectDocumentEnd");
+        assert_eq!(selection.anchor.entity_id, block1.entity_id());
+        assert_eq!(selection.anchor.offset, 1);
+        assert_eq!(selection.focus.entity_id, last.entity_id());
+        assert_eq!(selection.focus.offset, last_len);
+        assert_ne!(selection.focus.offset, selection.anchor.offset);
+        assert_ne!(selection.focus.entity_id, selection.anchor.entity_id);
+        // The boundary block is the last one, so the first block gets no
+        // projected highlight.
+        assert_eq!(block0.read(cx).editor_selection_range, None);
+    });
+}
+
+#[gpui::test]
+async fn select_block_up_extends_selection_to_block_start(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(4, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectBlockUp));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let middle = editor.document.visible_blocks()[1].entity.read(cx);
+        // The middle paragraph is "two two", seven characters long; ending
+        // at 4 (not the length) rules out a whole-block selection, and the
+        // start collapsing to 0 rules out a wrong-edge selection.
+        assert_ne!(middle.visible_len(), 4);
+        assert_eq!(middle.selected_range, 0..4);
+        assert_eq!(middle.selection_reversed, true);
+    });
+}
+
+#[gpui::test]
+async fn select_block_down_extends_selection_to_block_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(2, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectBlockDown));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let middle = editor.document.visible_blocks()[1].entity.read(cx);
+        let len = middle.visible_len();
+        // Starting at 2 and ending at the full length rules out a no-op or
+        // a start-edge selection.
+        assert_ne!(len, 2);
+        assert_eq!(middle.selected_range, 2..len);
+        assert_eq!(middle.selection_reversed, false);
+    });
+}
+
+#[gpui::test]
+async fn select_block_up_at_block_start_selects_previous_paragraph(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectBlockUp));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let block0 = visible[0].entity.clone();
+        let block1 = visible[1].entity.clone();
+        let block2 = visible[2].entity.clone();
+        let selection = editor
+            .cross_block_selection
+            .expect("cross-block selection after SelectBlockUp hop");
+        assert_eq!(selection.anchor.entity_id, block1.entity_id());
+        assert_eq!(selection.anchor.offset, 0);
+        assert_eq!(selection.focus.entity_id, block0.entity_id());
+        assert_eq!(selection.focus.offset, 0);
+        // A block-local selection or a wrong-direction hop would keep the
+        // focus inside the origin block.
+        assert_ne!(selection.focus.entity_id, selection.anchor.entity_id);
+        // The previous paragraph highlights in full from offset 0.
+        let len0 = block0.read(cx).visible_len();
+        assert_ne!(len0, 0);
+        let highlight = block0
+            .read(cx)
+            .editor_selection_range
+            .clone()
+            .expect("block 0 highlight range");
+        assert_eq!(highlight, 0..len0);
+        // Neither the origin nor the following block gets a highlight.
+        assert_eq!(block1.read(cx).editor_selection_range, None);
+        assert_eq!(block2.read(cx).editor_selection_range, None);
+    });
+}
+
+#[gpui::test]
+async fn select_block_down_at_block_end_selects_next_paragraph(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    let (middle_id, middle_len) = editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        let len = middle.read(cx).visible_len();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(len, block_cx);
+        });
+        (middle.entity_id(), len)
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectBlockDown));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let block0 = visible[0].entity.clone();
+        let block1 = visible[1].entity.clone();
+        let block2 = visible[2].entity.clone();
+        let len2 = block2.read(cx).visible_len();
+        assert_ne!(len2, 0);
+        let selection = editor
+            .cross_block_selection
+            .expect("cross-block selection after SelectBlockDown hop");
+        assert_eq!(selection.anchor.entity_id, middle_id);
+        assert_eq!(selection.anchor.offset, middle_len);
+        assert_eq!(selection.focus.entity_id, block2.entity_id());
+        assert_eq!(selection.focus.offset, len2);
+        // The following paragraph highlights in full; earlier blocks do not.
+        let highlight = block2
+            .read(cx)
+            .editor_selection_range
+            .clone()
+            .expect("block 2 highlight range");
+        assert_eq!(highlight, 0..len2);
+        assert_eq!(block0.read(cx).editor_selection_range, None);
+        assert_eq!(block1.read(cx).editor_selection_range, None);
+    });
+}
+
+#[gpui::test]
+async fn select_block_up_at_document_start_is_noop(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two\n\nthree three three".to_string(), None)
+    });
+
+    let first_id = editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let first = visible[0].entity.clone();
+        editor.focus_block(first.entity_id());
+        first.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+        first.entity_id()
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectBlockUp));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let first = editor.document.visible_blocks()[0].entity.read(cx);
+        // No neighbour exists above the first block, so nothing moves.
+        assert_eq!(first.selected_range, 0..0);
+        assert_eq!(editor.active_entity_id, Some(first_id));
+        assert_eq!(editor.cross_block_selection, None);
+    });
+}
+
+#[gpui::test]
+async fn delete_to_line_end_removes_text_to_visual_line_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "hello world".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(5, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::DeleteToLineEnd));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        // Only " world" is removed; the caret stays at offset 5, which
+        // rules out a delete-all-and-collapse-to-start implementation.
+        assert_eq!(block.display_text(), "hello");
+        assert_eq!(block.selected_range, 5..5);
+        assert_ne!(block.selected_range.start, 0);
+        assert_ne!(block.visible_len(), 11);
+    });
+}
+
+#[gpui::test]
+async fn delete_to_line_start_removes_text_to_visual_line_start(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "hello world".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(6, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::DeleteToLineStart));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        // Only "hello " is removed; the caret collapses to 0 and the
+        // remaining length proves the tail was kept.
+        assert_eq!(block.display_text(), "world");
+        assert_eq!(block.selected_range, 0..0);
+        assert_ne!(block.visible_len(), 11);
+    });
+}
+
+#[gpui::test]
+async fn delete_to_line_start_with_selection_deletes_only_selection(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "hello world".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(2, block_cx);
+            block.select_to(7, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::DeleteToLineStart));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        // The selection 2..7 ("llo w") is deleted as-is; extending to the
+        // line start would have removed "he" as well.
+        assert_eq!(block.display_text(), "heorld");
+        assert_eq!(block.selected_range, 2..2);
+        assert_ne!(block.visible_len(), 11);
+    });
+}
+
+#[gpui::test]
+async fn delete_to_line_start_at_block_start_merges_with_previous_block(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "abc\n\ndef".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 2);
+        let second = visible[1].entity.clone();
+        editor.focus_block(second.entity_id());
+        second.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::DeleteToLineStart));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        // The caret at offset 0 defers to grapheme backspace, which merges
+        // this block into the previous paragraph.
+        assert_eq!(visible.len(), 1);
+        assert_ne!(visible.len(), 2);
+        let merged = visible[0].entity.read(cx);
+        assert_eq!(merged.display_text(), "abcdef");
+        assert_eq!(merged.selected_range, 3..3);
+    });
+}
+
+#[gpui::test]
+async fn delete_to_line_end_at_block_end_merges_with_next_block(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "abc\n\ndef".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 2);
+        let first = visible[0].entity.clone();
+        editor.focus_block(first.entity_id());
+        first.update(cx, |block, block_cx| {
+            block.move_to(3, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::DeleteToLineEnd));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        // The deferred delete hits block end with an empty selection, which
+        // emits RequestMergeIntoNext; the next block's content is appended.
+        assert_eq!(visible.len(), 1);
+        assert_ne!(visible.len(), 2);
+        let merged = visible[0].entity.read(cx);
+        assert_eq!(merged.display_text(), "abcdef");
+        assert_eq!(merged.selected_range, 3..3);
+    });
+}
+
+#[gpui::test]
+async fn delete_at_block_end_merges_with_next_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "abc\n\ndef".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 2);
+        let first = visible[0].entity.clone();
+        editor.focus_block(first.entity_id());
+        first.update(cx, |block, block_cx| {
+            block.move_to(3, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::Delete));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 1);
+        assert_ne!(visible.len(), 2);
+        let merged = visible[0].entity.read(cx);
+        assert_eq!(merged.display_text(), "abcdef");
+        assert_eq!(merged.selected_range, 3..3);
+    });
+}
+
+#[gpui::test]
+async fn word_delete_forward_at_block_end_merges_with_next_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "abc\n\ndef".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 2);
+        let first = visible[0].entity.clone();
+        editor.focus_block(first.entity_id());
+        first.update(cx, |block, block_cx| {
+            block.move_to(3, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::WordDeleteForward));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        // on_word_delete_forward defers end-of-block cases to on_delete, so
+        // the merge flows through the same RequestMergeIntoNext choke point.
+        assert_eq!(visible.len(), 1);
+        assert_ne!(visible.len(), 2);
+        let merged = visible[0].entity.read(cx);
+        assert_eq!(merged.display_text(), "abcdef");
+        assert_eq!(merged.selected_range, 3..3);
+    });
+}
+
+#[gpui::test]
+async fn delete_at_block_end_before_structural_block_is_noop(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "abc\n\n```rust\ncode\n```".to_string(), None)
+    });
+
+    let visible_len_before =
+        editor.read_with(cx, |editor, _cx| editor.document.visible_blocks().len());
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let first = visible[0].entity.clone();
+        editor.focus_block(first.entity_id());
+        first.update(cx, |block, block_cx| {
+            block.move_to(3, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::Delete));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        // The next block is an atomic structural code fence, so the merge is
+        // refused and nothing changes.
+        assert_eq!(visible.len(), visible_len_before);
+        assert_ne!(visible.len(), visible_len_before - 1);
+        let first = visible[0].entity.read(cx);
+        assert_eq!(first.display_text(), "abc");
+        assert_eq!(first.selected_range, 3..3);
+    });
+}
+
+#[gpui::test]
+async fn delete_at_end_of_last_block_is_noop(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "abc".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 1);
+        let only = visible[0].entity.clone();
+        editor.focus_block(only.entity_id());
+        only.update(cx, |block, block_cx| {
+            block.move_to(3, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::Delete));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        // No next block: the merge is a silent no-op.
+        assert_eq!(visible.len(), 1);
+        let only = visible[0].entity.read(cx);
+        assert_eq!(only.display_text(), "abc");
+        assert_eq!(only.selected_range, 3..3);
+        assert_ne!(only.display_text(), "abcdef");
+    });
+}
+
+#[gpui::test]
+async fn delete_uses_visual_line_in_multiline_code_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```rust\none\ntwo\nthree\n```".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(6, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::DeleteToLineStart));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        // Caret 6 sits on the "two" row (display offsets 4..7); only the
+        // "tw" before the caret is removed, not the earlier "one" row.
+        assert_eq!(block.display_text(), "one\no\nthree");
+        assert_eq!(block.selected_range, 4..4);
+        assert_ne!(block.display_text(), "one\nthree");
+    });
+
+    // A second editor keeps the original document for the forward case.
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```rust\none\ntwo\nthree\n```".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(block.entity_id());
+        block.update(cx, |block, block_cx| {
+            block.move_to(6, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::DeleteToLineEnd));
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        // The caret at 6 sits before the "o" in "two"; only that grapheme
+        // is removed because the range stops at the visual line end (7).
+        // A block-end delete would have collapsed to "one\ntw".
+        assert_eq!(block.display_text(), "one\ntw\nthree");
+        assert_eq!(block.selected_range, 6..6);
+        assert_ne!(block.display_text(), "one\ntw");
+    });
+}
+
+#[gpui::test]
+async fn block_up_moves_to_paragraph_start_before_leaving_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(4, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::BlockUp));
+    redraw(cx);
+
+    editor.update(cx, |editor, _cx| {
+        let visible = editor.document.visible_blocks();
+        let middle_id = visible[1].entity.entity_id();
+        let first_id = visible[0].entity.entity_id();
+        // The caret started mid-paragraph (offset 4), so the first press
+        // only moves to the paragraph start and keeps this block focused.
+        assert_eq!(editor.active_entity_id, Some(middle_id));
+        assert_eq!(visible[1].entity.read(_cx).selected_range, 0..0);
+        // A one-hop implementation would have jumped into the previous
+        // block on the first press.
+        assert_ne!(editor.active_entity_id, Some(first_id));
+    });
+}
+
+#[gpui::test]
+async fn block_up_at_paragraph_start_moves_to_previous_paragraph(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::BlockUp));
+    redraw(cx);
+
+    editor.update(cx, |editor, _cx| {
+        let visible = editor.document.visible_blocks();
+        let first_id = visible[0].entity.entity_id();
+        // Already at the paragraph start, so the press leaves the paragraph
+        // and focuses the previous block with a collapsed caret at 0.
+        assert_eq!(editor.active_entity_id, Some(first_id));
+        assert_eq!(visible[0].entity.read(_cx).selected_range, 0..0);
+    });
+}
+
+#[gpui::test]
+async fn block_down_moves_to_paragraph_end_before_leaving_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(4, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::BlockDown));
+    redraw(cx);
+
+    editor.update(cx, |editor, _cx| {
+        let visible = editor.document.visible_blocks();
+        let middle = visible[1].entity.read(_cx);
+        let middle_id = visible[1].entity.entity_id();
+        let last_id = visible[2].entity.entity_id();
+        let len = middle.visible_len();
+        // The caret started mid-paragraph (offset 4), so the first press
+        // only moves to the paragraph end and keeps this block focused.
+        assert_ne!(len, 4);
+        assert_eq!(editor.active_entity_id, Some(middle_id));
+        assert_eq!(middle.selected_range, len..len);
+        // A one-hop implementation would have jumped into the next block.
+        assert_ne!(editor.active_entity_id, Some(last_id));
+    });
+}
+
+#[gpui::test]
+async fn block_down_at_paragraph_end_moves_to_next_paragraph(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo two two\n\nthree three three".to_string(), None)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        assert_eq!(visible.len(), 3);
+        let middle = visible[1].entity.clone();
+        let len = middle.read(cx).visible_len();
+        editor.focus_block(middle.entity_id());
+        middle.update(cx, |block, block_cx| {
+            block.move_to(len, block_cx);
+        });
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::BlockDown));
+    redraw(cx);
+
+    editor.update(cx, |editor, _cx| {
+        let visible = editor.document.visible_blocks();
+        let last_id = visible[2].entity.entity_id();
+        // Already at the paragraph end, so the press leaves the paragraph
+        // and focuses the next block with a collapsed caret at 0.
+        assert_eq!(editor.active_entity_id, Some(last_id));
+        assert_eq!(visible[2].entity.read(_cx).selected_range, 0..0);
     });
 }
 
@@ -6180,6 +7172,150 @@ async fn status_bar_metrics_cache_hits_until_selection_changes(cx: &mut TestAppC
     assert_eq!(third.1, first.1, "total word count must survive a caret move");
 }
 
+#[gpui::test]
+async fn status_bar_metrics_never_slices_inside_multibyte_chars(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "# **Bold heading** with é, — and 🎉\n",
+        "\n",
+        "| **Col** | Café |\n",
+        "| --- | --- |\n",
+        "| *it* | naïve — ok |\n",
+        "\n",
+        "Trailing **paragraph** with *emphasis*, é, — and 🚀.\n",
+    );
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown.to_string(), None)
+    });
+
+    let block_count = editor.read_with(cx, |editor, _cx| editor.document.visible_blocks().len());
+    assert!(
+        block_count >= 3,
+        "fixture must yield heading, table, and paragraph blocks"
+    );
+
+    for block_index in 0..block_count {
+        let (entity, display_len) = editor.update(cx, |editor, _cx| {
+            let entity = editor.document.visible_blocks()[block_index].entity.clone();
+            let len = entity.read(_cx).display_text().len();
+            (entity, len)
+        });
+        for offset in 0..=display_len {
+            let (line, col) = editor.update(cx, |editor, cx| {
+                entity.update(cx, |block, _cx| {
+                    block.selected_range = offset..offset;
+                });
+                editor.active_entity_id = Some(entity.entity_id());
+                cx.notify();
+                let ((line, col), _, _) = editor.status_bar_metrics(cx);
+                (line, col)
+            });
+            assert!(
+                line > 0,
+                "line must stay 1-based in block {block_index} at byte offset {offset}"
+            );
+            assert!(
+                col > 0,
+                "column must stay 1-based in block {block_index} at byte offset {offset}"
+            );
+        }
+    }
+}
+
+/// Regression for the release-build SIGABRT seen when holding Shift+Down until
+/// the selection reached the last row of a heterogeneous tail (paragraph ->
+/// fenced code block -> native table) on a document with multi-byte
+/// characters. The status bar slices `raw_source_text` (a display-text
+/// reconstruction) with a canonical selection offset; when display and
+/// canonical byte lengths disagree the raw slice landed inside a multi-byte
+/// character and panicked. Walking down and back up must keep every
+/// status-bar recomputation boundary-safe.
+#[gpui::test]
+async fn shift_down_walk_multibyte_heterogeneous_tail_stays_sane(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "première paragraph with é, — and 🎉\n",
+        "\n",
+        "```rust\n",
+        "let café = \"naïve — ok 🚀\";\n",
+        "```\n",
+        "\n",
+        "| tête | café |\n",
+        "| --- | --- |\n",
+        "| naïve | 🚀 |\n",
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let first_block_id = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .visible_blocks()
+            .first()
+            .map(|v| v.entity.entity_id())
+    });
+    let first_block_id = first_block_id.expect("fixture must have visible blocks");
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(first_block_id);
+        let block = editor.document.block_entity_by_id(first_block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Walk the caret with held Shift+Down, recomputing the status bar at every
+    // step the way the app's caret-blink re-render does.
+    for step in 0..40 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let (line, col) = editor.update(cx, |editor, cx| {
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (line, col)
+        });
+        assert!(line > 0, "line must stay 1-based at down-step {step}");
+        assert!(col > 0, "column must stay 1-based at down-step {step}");
+    }
+
+    // Then walk back with held Shift+Up until the caret is home again.
+    for step in 0..80 {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let (line, col) = editor.update(cx, |editor, cx| {
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (line, col)
+        });
+        assert!(line > 0, "line must stay 1-based at up-step {step}");
+        assert!(col > 0, "column must stay 1-based at up-step {step}");
+    }
+
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the walk must not destroy the document view"
+        );
+        assert_eq!(
+            editor.active_entity_id,
+            Some(first_block_id),
+            "the up-walk must return the active entity to the first block"
+        );
+        let range = editor
+            .document
+            .block_entity_by_id(first_block_id)
+            .expect("first block still exists")
+            .read(cx)
+            .selected_range
+            .clone();
+        assert_eq!(range, 0..0, "the up-walk must collapse the selection back at the start");
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "cross-block selection must clear after walking back to the anchor"
+        );
+    });
+}
 
 #[gpui::test]
 async fn view_mode_round_trip_keeps_measured_row_footprints(cx: &mut TestAppContext) {
@@ -6254,4 +7390,8202 @@ async fn view_mode_round_trip_keeps_measured_row_footprints(cx: &mut TestAppCont
         after_start.is_some_and(|start| start + 2 >= before_start),
         "the reader must stay below the diagram across the round trip; run started at {before_start}, came back at {after_start:?}"
     );
+}
+
+/// Hard-line start offsets for the vertical selection tests, mirroring how
+/// `hard_line_ranges` splits a block's display text.
+fn vertical_selection_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (index, _) in text.match_indices('\n') {
+        starts.push(index + 1);
+    }
+    starts
+}
+
+#[gpui::test]
+async fn shift_down_steps_head_through_intra_block_rows(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "alpha\n\n```\nl1\nl2\nl3\n```\n\nbeta".to_string(),
+            None,
+        )
+    });
+
+    let (alpha_id, code_id, beta_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() >= 3, "the fixture must render three blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+
+    let line_starts = editor.read_with(cx, |editor, _| {
+        let block = editor.document.block_entity_by_id(code_id).unwrap();
+        block.read_with(cx, |block, _| vertical_selection_line_starts(block.display_text()))
+    });
+    assert!(
+        line_starts.len() >= 3,
+        "the code block must render at least three rows, got {line_starts:?}"
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(alpha_id);
+        let block = editor.document.block_entity_by_id(alpha_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // alpha is single-line, so the first press hops straight onto the code
+    // block's first row with no intermediate step.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the first Shift+Down must hop into the code block");
+    assert_eq!(cross.anchor.entity_id, alpha_id);
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "the anchor must stay where the selection started"
+    );
+    assert_eq!(
+        cross.focus.entity_id, code_id,
+        "the hop must land inside the code block"
+    );
+    assert_eq!(
+        cross.focus.offset,
+        line_starts[0],
+        "the hop must land on the code block's first row"
+    );
+
+    // Every further press must step the head one visual row inside the block
+    // while the anchor stays put and the head strictly increases.
+    let mut head = cross.focus.offset;
+    for index in 1..line_starts.len() {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let cross = editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .expect("the cross-block selection must survive every press");
+        assert_eq!(cross.anchor.entity_id, alpha_id, "the anchor must never move");
+        assert_eq!(cross.anchor.offset, 0, "the anchor must never move");
+        assert_eq!(
+            cross.focus.entity_id, code_id,
+            "press {index} must stay inside the code block"
+        );
+        assert_eq!(
+            cross.focus.offset, line_starts[index],
+            "press {index} must land on the next visual row, lines {line_starts:?}"
+        );
+        assert!(
+            cross.focus.offset > head,
+            "the head must strictly increase across presses"
+        );
+        head = cross.focus.offset;
+    }
+
+    // The press after the last row must hop into beta instead of stalling, and
+    // it must land on beta's first row rather than past it.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the leaving press must keep the cross-block selection");
+    assert_eq!(cross.anchor.entity_id, alpha_id, "the anchor must never move");
+    assert_eq!(cross.anchor.offset, 0, "the anchor must never move");
+    assert_eq!(
+        cross.focus.entity_id, beta_id,
+        "the press after the last row must hop into beta"
+    );
+    assert_eq!(
+        cross.focus.offset, 0,
+        "the leaving hop must land on beta's first row, not past it"
+    );
+
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(code_id).unwrap());
+    let caret = block.read_with(cx, |block, _| block.cursor_offset());
+    assert_eq!(
+        caret,
+        line_starts[line_starts.len() - 1],
+        "the code block caret must ride the last stepped row"
+    );
+}
+
+#[gpui::test]
+async fn shift_up_steps_head_through_intra_block_rows(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "alpha\n\n```\nl1\nl2\nl3\n```\n\nbeta".to_string(),
+            None,
+        )
+    });
+
+    let (alpha_id, code_id, beta_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() >= 3, "the fixture must render three blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+
+    let line_starts = editor.read_with(cx, |editor, _| {
+        let block = editor.document.block_entity_by_id(code_id).unwrap();
+        block.read_with(cx, |block, _| vertical_selection_line_starts(block.display_text()))
+    });
+    assert!(
+        line_starts.len() >= 3,
+        "the code block must render at least three rows, got {line_starts:?}"
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(beta_id);
+        let block = editor.document.block_entity_by_id(beta_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // beta is single-line, so the first press hops onto the code block's last
+    // row with no intermediate step.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the first Shift+Up must hop into the code block");
+    assert_eq!(cross.anchor.entity_id, beta_id);
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "the anchor must stay where the selection started"
+    );
+    assert_eq!(
+        cross.focus.entity_id, code_id,
+        "the hop must land inside the code block"
+    );
+    assert_eq!(
+        cross.focus.offset,
+        line_starts[line_starts.len() - 1],
+        "the upward hop must land on the code block's last row"
+    );
+
+    // Every further press must step the head one visual row up inside the block
+    // while the anchor stays put and the head strictly decreases.
+    let mut head = cross.focus.offset;
+    for index in (0..line_starts.len() - 1).rev() {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let cross = editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .expect("the cross-block selection must survive every press");
+        assert_eq!(cross.anchor.entity_id, beta_id, "the anchor must never move");
+        assert_eq!(cross.anchor.offset, 0, "the anchor must never move");
+        assert_eq!(
+            cross.focus.entity_id, code_id,
+            "the press must stay inside the code block while rows remain above"
+        );
+        assert_eq!(
+            cross.focus.offset, line_starts[index],
+            "the press must land on the next visual row up, lines {line_starts:?}"
+        );
+        assert!(
+            cross.focus.offset < head,
+            "the head must strictly decrease across presses"
+        );
+        head = cross.focus.offset;
+    }
+
+    // The press past the first row must hop into alpha instead of stalling.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the leaving press must keep the cross-block selection");
+    assert_eq!(cross.anchor.entity_id, beta_id, "the anchor must never move");
+    assert_eq!(cross.anchor.offset, 0, "the anchor must never move");
+    assert_eq!(
+        cross.focus.entity_id, alpha_id,
+        "the press past the first row must hop into alpha"
+    );
+    assert_eq!(
+        cross.focus.offset, 0,
+        "the leaving hop must land on alpha's only row"
+    );
+
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(code_id).unwrap());
+    let caret = block.read_with(cx, |block, _| block.cursor_offset());
+    assert_eq!(
+        caret,
+        line_starts[0],
+        "the code block caret must ride the first stepped row"
+    );
+}
+
+#[gpui::test]
+async fn shift_vertical_single_line_block_has_no_intra_step(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\nbeta".to_string(), None)
+    });
+
+    let (alpha_id, beta_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() == 2, "the fixture must render exactly two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(alpha_id);
+        let block = editor.document.block_entity_by_id(alpha_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Single-line blocks have no second visual row, so the intra-block head
+    // step must never fire: one press each way hops straight across with no
+    // intermediate stop, at the same offsets as before the fix.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("one Shift+Down must hop from alpha to beta");
+    assert_eq!(cross.anchor.entity_id, alpha_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(
+        cross.focus.entity_id, beta_id,
+        "the downward hop must not stall inside the single-line block"
+    );
+    assert_eq!(
+        cross.focus.offset, 0,
+        "the hop must land on beta's only row"
+    );
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    // The upward hop returns the head to the anchor in a single press, and
+    // with head and anchor coincident the cross-block selection collapses.
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    assert!(
+        cross.is_none(),
+        "one Shift+Up must return the head to the anchor, collapsing the selection, got {cross:?}"
+    );
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(alpha_id).unwrap());
+    let caret = block.read_with(cx, |block, _| block.cursor_offset());
+    assert_eq!(
+        caret, 0,
+        "the single upward press must land the head on alpha's only row"
+    );
+}
+
+#[gpui::test]
+async fn select_down_extends_within_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```\nalpha\nbeta\ngamma\n```".to_string(), None)
+    });
+
+    let block_id = editor.read_with(cx, |editor, _| {
+        editor.document.visible_blocks()[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let (selected_range, reversed, line_starts, caret) = block.read_with(cx, |block, _| {
+        (
+            block.selected_range.clone(),
+            block.selection_reversed,
+            vertical_selection_line_starts(block.display_text()),
+            block.cursor_offset(),
+        )
+    });
+    assert_eq!(
+        selected_range,
+        0..line_starts[2],
+        "two Shift+Down presses from the first line must select through the third line, got {selected_range:?} with lines {line_starts:?}"
+    );
+    assert!(!reversed, "downward extension must stay forward");
+    assert_eq!(caret, line_starts[2], "the caret must ride the selection end");
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "in-block extension must not create a cross-block selection"
+        );
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.read_with(cx, |block, _| {
+            assert!(block.editor_selection_range.is_none());
+            assert!(!block.cross_block_selection_active);
+        });
+    });
+}
+
+#[gpui::test]
+async fn select_up_extends_within_block_reversed(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```\nalpha\nbeta\ngamma\n```".to_string(), None)
+    });
+
+    let block_id = editor.read_with(cx, |editor, _| {
+        editor.document.visible_blocks()[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, _| {
+        editor.focus_block(block_id);
+    });
+    redraw(cx);
+
+    let line_starts = editor.read_with(cx, |editor, _| {
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.read_with(cx, |block, _| vertical_selection_line_starts(block.display_text()))
+    });
+    assert!(
+        line_starts.len() >= 2,
+        "the code block must render multiple lines, got {line_starts:?}"
+    );
+
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(line_starts[1], cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let (selected_range, reversed, caret) = block.read_with(cx, |block, _| {
+        (
+            block.selected_range.clone(),
+            block.selection_reversed,
+            block.cursor_offset(),
+        )
+    });
+    assert_eq!(
+        selected_range,
+        0..line_starts[1],
+        "Shift+Up from the second line must select up to the first line, got {selected_range:?} with lines {line_starts:?}"
+    );
+    assert!(
+        reversed,
+        "upward extension must reverse the selection away from the anchor"
+    );
+    assert_eq!(caret, 0, "the caret must ride the upper endpoint");
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "in-block extension must not create a cross-block selection"
+        );
+    });
+}
+
+#[gpui::test]
+async fn select_down_extends_across_blocks(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "```\nalpha\nbeta\n```\n\nsecond".to_string(),
+            None,
+        )
+    });
+
+    let (block_id, next_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() >= 2, "the fixture must render two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // The first press extends inside the block; the second hands off at its
+    // last line because the in-block extension has nowhere left to go.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the second Shift+Down must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "the anchor must stay where the selection started"
+    );
+    assert_eq!(
+        cross.focus.entity_id, next_id,
+        "focus must hop into the adjacent visible block"
+    );
+
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let (visible_len, selected_range, editor_range, active) =
+        block.read_with(cx, |block, _| {
+            (
+                block.visible_len(),
+                block.selected_range.clone(),
+                block.editor_selection_range.clone(),
+                block.cross_block_selection_active,
+            )
+        });
+    assert_eq!(
+        editor_range,
+        Some(0..visible_len),
+        "the anchor block must carry the whole-block editor projection, visible length {visible_len}"
+    );
+    assert!(
+        selected_range.start == selected_range.end,
+        "the anchor block's local selection must collapse so the two never double up, got {selected_range:?}"
+    );
+    assert!(
+        active,
+        "the anchor block must report the editor-owned selection"
+    );
+}
+
+#[gpui::test]
+async fn select_up_extends_across_blocks(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\nbeta\n\ngamma".to_string(), None)
+    });
+
+    let (first_id, block_id, last_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() == 3, "the fixture must render three blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // The single-line focus block has no visual line above it, so the very
+    // first Shift+Up hands off into the previous block.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the upward handoff must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "the anchor must stay where the selection started"
+    );
+    assert_eq!(
+        cross.focus.entity_id, first_id,
+        "focus must hop into the adjacent visible block"
+    );
+    assert_eq!(
+        cross.focus.offset, 0,
+        "the single-line previous block must focus at offset 0"
+    );
+
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let (caret, selected_range, active) = block.read_with(cx, |block, _| {
+        (
+            block.cursor_offset(),
+            block.selected_range.clone(),
+            block.cross_block_selection_active,
+        )
+    });
+    assert_eq!(
+        caret, 0,
+        "the anchor block's caret must stay at offset 0"
+    );
+    assert!(
+        selected_range.start == selected_range.end,
+        "the anchor block's local selection must stay collapsed, got {selected_range:?}"
+    );
+    assert!(
+        active,
+        "the anchor block must report the editor-owned selection"
+    );
+
+    let first_block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(first_id).unwrap());
+    let (caret, editor_range, active) = first_block.read_with(cx, |block, _| {
+        (
+            block.cursor_offset(),
+            block.editor_selection_range.clone(),
+            block.cross_block_selection_active,
+        )
+    });
+    assert_eq!(
+        caret, 0,
+        "the focus block's caret must land at offset 0"
+    );
+    assert_eq!(
+        editor_range,
+        Some(0..5),
+        "the focus block must project the whole single-line block"
+    );
+    assert!(
+        active,
+        "the focus block must report the editor-owned selection"
+    );
+
+    let focused = editor.read_with(cx, |editor, _| editor.active_entity_id);
+    assert_eq!(
+        focused,
+        Some(first_id),
+        "window focus must move to the focused block"
+    );
+
+    // A second Shift+Up from the document's first block must clamp: the
+    // handler returns early when no candidate block exists, leaving the
+    // selection untouched.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the clamped press must leave the cross-block selection intact");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(cross.focus.entity_id, first_id);
+    assert_eq!(cross.focus.offset, 0);
+
+    let first_block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(first_id).unwrap());
+    let (caret, editor_range, active) = first_block.read_with(cx, |block, _| {
+        (
+            block.cursor_offset(),
+            block.editor_selection_range.clone(),
+            block.cross_block_selection_active,
+        )
+    });
+    assert_eq!(
+        caret, 0,
+        "the clamped press must not move the focus block's caret"
+    );
+    assert_eq!(
+        editor_range,
+        Some(0..5),
+        "the clamped press must not alter the editor projection"
+    );
+    assert!(
+        active,
+        "the clamped press must keep the focus block's editor flag"
+    );
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let active = block.read_with(cx, |block, _| block.cross_block_selection_active);
+    assert!(
+        active,
+        "the clamped press must keep the anchor block's editor flag"
+    );
+
+    // Stepping back down lands on the anchor block, which must dissolve the
+    // editor-wide selection into a plain block-local one.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .is_none(),
+        "landing back on the anchor block must dissolve the selection"
+    );
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let (selected_range, reversed, active) = block.read_with(cx, |block, _| {
+        (
+            block.selected_range.clone(),
+            block.selection_reversed,
+            block.cross_block_selection_active,
+        )
+    });
+    assert!(
+        selected_range.start == selected_range.end,
+        "the dissolved selection must collapse to an empty block-local range, got {selected_range:?}"
+    );
+    assert!(
+        !reversed,
+        "the dissolved selection must stay forward from the anchor"
+    );
+    assert!(
+        !active,
+        "the anchor block must release the editor-owned selection flag"
+    );
+    let first_block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(first_id).unwrap());
+    let (editor_range, active) = first_block.read_with(cx, |block, _| {
+        (
+            block.editor_selection_range.clone(),
+            block.cross_block_selection_active,
+        )
+    });
+    assert!(
+        editor_range.is_none(),
+        "no editor-owned projection may survive the dissolve"
+    );
+    assert!(
+        !active,
+        "the first block must release the editor-owned selection flag"
+    );
+
+    // A further Shift+Down hands off again: the editor re-establishes a fresh
+    // cross-block selection with the anchor in the middle block.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the second Shift+Down must re-establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(
+        cross.focus.entity_id, last_id,
+        "the fresh handoff must target the next visible block"
+    );
+    assert_eq!(
+        cross.focus.offset, 0,
+        "the single-line next block must focus at offset 0"
+    );
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let active = block.read_with(cx, |block, _| block.cross_block_selection_active);
+    assert!(
+        active,
+        "the new anchor block must report the editor-owned selection"
+    );
+    let last_block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(last_id).unwrap());
+    let (caret, editor_range, active) = last_block.read_with(cx, |block, _| {
+        (
+            block.cursor_offset(),
+            block.editor_selection_range.clone(),
+            block.cross_block_selection_active,
+        )
+    });
+    assert_eq!(
+        caret, 0,
+        "the fresh focus block's caret must land at offset 0"
+    );
+    assert!(
+        editor_range.is_none(),
+        "a caret-0 focus projection is empty, got {editor_range:?}"
+    );
+    assert!(
+        active,
+        "the fresh focus block must still report the editor-owned selection"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Cross-block caret coherence (coordinator clusters A + B) and Source-mode
+// Home/End semantics. These lock the contract: every block-local caret or
+// selection mutation either clears the editor-wide projection or is reflected
+// into it in the same dispatch, and Source-mode Home/End target hard lines.
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+async fn plain_right_after_cross_block_selection_clears_stale_highlights(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "```\nalpha\nbeta\n```\n\nmiddle\n\nsecond".to_string(),
+            None,
+        )
+    });
+    let (code_id, middle_id, second_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(second_id);
+        let block = editor.document.block_entity_by_id(second_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Baseline: the hop lifts the caret into the middle paragraph while the
+    // anchor stays at second:0 - an active editor-owned selection.
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-up must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, second_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(cross.focus.entity_id, middle_id);
+    let middle =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(middle_id).unwrap());
+    let (active, editor_range, local) = middle.read_with(cx, |block, _cx| {
+        (
+            block.cross_block_selection_active,
+            block.editor_selection_range.clone(),
+            block.selected_range.clone(),
+        )
+    });
+    assert!(active);
+    assert_eq!(
+        editor_range,
+        Some(0..6),
+        "baseline: whole middle paragraph highlighted"
+    );
+    assert_eq!(local, 0..0);
+
+    // A plain caret move must never leave the editor-wide highlight behind.
+    cx.simulate_keystrokes("right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (active, editor_range, local) = middle.read_with(cx, |block, _cx| {
+        (
+            block.cross_block_selection_active,
+            block.editor_selection_range.clone(),
+            block.selected_range.clone(),
+        )
+    });
+    assert!(!active, "plain right must end the editor-owned selection state");
+    assert_eq!(
+        editor_range, None,
+        "a plain caret move must clear the stale editor-wide highlight"
+    );
+    assert_eq!(local, 1..1, "caret advances exactly one character");
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection.is_none()),
+        "the editor-wide selection must be dissolved by the caret move"
+    );
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.active_entity_id),
+        Some(middle_id),
+        "the caret stays in the block it moved within"
+    );
+    let code_block = editor.read_with(cx, |editor, _| {
+        editor.document.block_entity_by_id(code_id).unwrap()
+    });
+    let code_range = code_block.read_with(cx, |block, _| block.editor_selection_range.clone());
+    assert_eq!(code_range, None, "uncovered blocks keep no highlight");
+}
+
+#[gpui::test]
+async fn plain_down_focus_hop_after_cross_block_selection_clears_stale_highlights(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "```\nalpha\nbeta\n```\n\nmiddle\n\nsecond".to_string(),
+            None,
+        )
+    });
+    let (middle_id, second_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (blocks[1].entity.entity_id(), blocks[2].entity.entity_id())
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(second_id);
+        let block = editor.document.block_entity_by_id(second_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-up must establish a cross-block selection");
+    assert_eq!(cross.focus.entity_id, middle_id);
+    let middle =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(middle_id).unwrap());
+    let (active, editor_range) = middle.read_with(cx, |block, _cx| {
+        (
+            block.cross_block_selection_active,
+            block.editor_selection_range.clone(),
+        )
+    });
+    assert!(active);
+    assert_eq!(
+        editor_range,
+        Some(0..6),
+        "baseline: whole middle paragraph highlighted"
+    );
+
+    // Plain down at the block's only line hops focus; the stale highlight must
+    // die with the hop.
+    cx.simulate_keystrokes("down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (active, editor_range, local) = middle.read_with(cx, |block, _cx| {
+        (
+            block.cross_block_selection_active,
+            block.editor_selection_range.clone(),
+            block.selected_range.clone(),
+        )
+    });
+    assert!(!active);
+    assert_eq!(
+        editor_range, None,
+        "a plain focus hop must clear the stale editor-wide highlight"
+    );
+    assert_eq!(local, 0..0);
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection.is_none()),
+        "the editor-wide selection must be dissolved by the focus hop"
+    );
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.active_entity_id),
+        Some(second_id),
+        "plain down hops to the next block when the caret cannot move further"
+    );
+}
+
+#[gpui::test]
+async fn cross_block_shift_down_return_to_anchor_dissolves_selection(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "```\nalpha\nbeta\n```\n\nmiddle\n\nsecond".to_string(),
+            None,
+        )
+    });
+    let (middle_id, second_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (blocks[1].entity.entity_id(), blocks[2].entity.entity_id())
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(second_id);
+        let block = editor.document.block_entity_by_id(second_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // After the hop the caret sits on the middle paragraph and the anchor is
+    // still second:0, an active editor-owned selection.
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-up must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, second_id);
+    assert_eq!(cross.focus.entity_id, middle_id);
+    let middle =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(middle_id).unwrap());
+    let (active, editor_range) = middle.read_with(cx, |block, _cx| {
+        (
+            block.cross_block_selection_active,
+            block.editor_selection_range.clone(),
+        )
+    });
+    assert!(active);
+    assert_eq!(editor_range, Some(0..6));
+
+    // Shifting back down lands on the anchor's block: the selection must
+    // dissolve into a plain collapsed caret instead of surviving as an
+    // editor-wide projection.
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection.is_none()),
+        "returning to the anchor block must dissolve the editor-wide selection"
+    );
+    let blocks = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .collect::<Vec<_>>()
+    });
+    for block in blocks {
+        let (active, editor_range, local) = block.read_with(cx, |block, _cx| {
+            (
+                block.cross_block_selection_active,
+                block.editor_selection_range.clone(),
+                block.selected_range.clone(),
+            )
+        });
+        assert!(
+            !active,
+            "dissolve must clear the editor-owned selection state"
+        );
+        assert_eq!(editor_range, None, "dissolve must clear the highlight");
+        assert_eq!(local, 0..0, "caret stays collapsed at the same offset");
+    }
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.active_entity_id),
+        Some(second_id),
+        "the dissolved caret returns to the anchor block"
+    );
+}
+
+#[gpui::test]
+async fn cross_block_projection_matches_paint_across_distinct_styles(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "# Title\n\nparagraph text\n\n```\ncode\n```".to_string(),
+            None,
+        )
+    });
+    let (heading_id, paragraph_id, code_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(code_id);
+        let block = editor.document.block_entity_by_id(code_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // The caret hopped into the paragraph while the anchor stays at code:0.
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-up must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, code_id);
+    assert_eq!(cross.focus.entity_id, paragraph_id);
+
+    // Paint reads editor_selection_range: the paragraph must be covered from
+    // its start through the caret, the anchor block stays empty, and the
+    // heading - outside the span - keeps no highlight at all.
+    let states: Vec<(Option<std::ops::Range<usize>>, bool)> =
+        [heading_id, paragraph_id, code_id]
+            .iter()
+            .map(|id| {
+                let block = editor.read_with(cx, |editor, _| {
+                    editor.document.block_entity_by_id(*id).unwrap()
+                });
+                block.read_with(cx, |block, _cx| {
+                    (
+                        block.editor_selection_range.clone(),
+                        block.cross_block_selection_active,
+                    )
+                })
+            })
+            .collect();
+    assert_eq!(states[0], (None, false), "heading is outside the span");
+    assert_eq!(
+        states[1],
+        (Some(0..14), true),
+        "paragraph covered from its start to the caret"
+    );
+    assert_eq!(states[2], (None, true), "anchor block stays empty at offset 0");
+
+    // Shift-up again: the caret lands on the heading, so the heading becomes
+    // the focus block: covered from its start while the paragraph keeps full
+    // coverage and the anchor block stays empty.
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the span must survive the second hop");
+    assert_eq!(cross.anchor.entity_id, code_id);
+    assert_eq!(cross.focus.entity_id, heading_id);
+    assert_eq!(cross.focus.offset, 0);
+
+    let states: Vec<(Option<std::ops::Range<usize>>, bool)> =
+        [heading_id, paragraph_id, code_id]
+            .iter()
+            .map(|id| {
+                let block = editor.read_with(cx, |editor, _| {
+                    editor.document.block_entity_by_id(*id).unwrap()
+                });
+                block.read_with(cx, |block, _cx| {
+                    (
+                        block.editor_selection_range.clone(),
+                        block.cross_block_selection_active,
+                    )
+                })
+            })
+            .collect();
+    assert_eq!(
+        states[0],
+        (Some(0..5), true),
+        "heading is the focus block: caret at its top edge with the span below, so the whole heading is covered"
+    );
+    assert_eq!(states[1], (Some(0..14), true), "paragraph stays covered");
+    assert_eq!(states[2], (None, true), "anchor block stays empty");
+}
+
+// ---------------------------------------------------------------------------
+// Multi-run repro coverage: the user's original stale-highlight repro involved
+// blocks with several inline styles. These tests pin that a multi-run
+// paragraph behaves exactly like the plain-text fixtures above: plain caret
+// moves dissolve every projection, shift steps track visual rows one at a
+// time, and a relinquished span can re-engage cleanly.
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+async fn multi_run_styled_block_clears_stale_highlight_on_plain_moves(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let styled = "**bold** and *italic* with `code` and [link](https://x.y)".to_string();
+    let source = format!("```\nalpha\nbeta\n```\n\n{styled}\n\nplain tail");
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source, None)
+    });
+    let (styled_id, tail_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(tail_id);
+        let block = editor.document.block_entity_by_id(tail_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let styled_block = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(styled_id).unwrap());
+
+    // The fixture must genuinely be multi-style; if the markdown pipeline
+    // degraded the styling this test would silently become a plain-text repro
+    // and prove nothing about styled blocks. The guard reads the block's
+    // styled spans rather than shaped glyph runs because the test font system
+    // collapses every weight into a single font_id.
+    let (span_count, has_bold, has_code) = styled_block.read_with(cx, |block, _cx| {
+        let spans = block.inline_spans();
+        (
+            spans.len(),
+            spans.iter().any(|s| s.style.bold),
+            spans.iter().any(|s| s.style.code),
+        )
+    });
+    assert!(
+        span_count >= 2,
+        "fixture degraded: the styled paragraph has {span_count} inline span(s); \
+         this repro requires a multi-style block"
+    );
+    assert!(has_bold, "fixture degraded: the styled paragraph has no bold span");
+    assert!(has_code, "fixture degraded: the styled paragraph has no code span");
+
+    for key in ["right", "left", "home", "end"] {
+        // Re-establish the cross-block span from tail:0 before each case.
+        editor.update(cx, |editor, cx| {
+            editor.focus_block(tail_id);
+            let block = editor.document.block_entity_by_id(tail_id).unwrap();
+            block.update(cx, |block, cx| block.move_to(0, cx));
+        });
+        for _ in 0..4 {
+            redraw(cx);
+        }
+        cx.simulate_keystrokes("shift-up");
+        for _ in 0..4 {
+            redraw(cx);
+        }
+
+        let cross = editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .unwrap_or_else(|| panic!("{key}: shift-up must establish a cross-block selection"));
+        assert_eq!(
+            cross.anchor.entity_id, tail_id,
+            "{key}: the anchor stays in the tail block"
+        );
+        assert_eq!(
+            cross.focus.entity_id, styled_id,
+            "{key}: the caret hopped into the multi-run block"
+        );
+        let (active, editor_range) = styled_block.read_with(cx, |block, _cx| {
+            (
+                block.cross_block_selection_active,
+                block.editor_selection_range.clone(),
+            )
+        });
+        assert!(
+            active,
+            "{key}: the multi-run block must report the editor-owned selection"
+        );
+        assert!(
+            editor_range.is_some(),
+            "{key}: the multi-run block must project the span before the plain move, \
+             got {editor_range:?}"
+        );
+
+        cx.simulate_keystrokes(key);
+        for _ in 0..4 {
+            redraw(cx);
+        }
+
+        assert!(
+            editor
+                .read_with(cx, |editor, _| editor.cross_block_selection.is_none()),
+            "{key}: the editor-wide selection must dissolve on a plain move"
+        );
+        let (active, editor_range, local) = styled_block.read_with(cx, |block, _cx| {
+            (
+                block.cross_block_selection_active,
+                block.editor_selection_range.clone(),
+                block.selected_range.clone(),
+            )
+        });
+        assert!(
+            !active,
+            "{key}: the multi-run block must end the editor-owned selection state"
+        );
+        assert_eq!(
+            editor_range, None,
+            "{key}: a plain move must clear the stale multi-run highlight"
+        );
+        assert_eq!(
+            local.start, local.end,
+            "{key}: selected_range must collapse to a caret, got {local:?}"
+        );
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.active_entity_id),
+            Some(styled_id),
+            "{key}: the caret stays inside the block it moved within"
+        );
+
+        let blocks: Vec<_> = editor.read_with(cx, |editor, _| {
+            editor
+                .document
+                .visible_blocks()
+                .iter()
+                .map(|visible| visible.entity.clone())
+                .collect()
+        });
+        for block in blocks {
+            let editor_range =
+                block.read_with(cx, |block, _| block.editor_selection_range.clone());
+            assert_eq!(
+                editor_range, None,
+                "{key}: no visible block may keep a projection after the clear"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+async fn shift_steps_on_soft_wrapped_multi_run_paragraph_track_visual_rows(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let unit = "**bold** and *italic* with `code` and [link](https://x.y). ";
+    let paragraph = unit.repeat(12);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, paragraph, None)
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // The fixture must be multi-style and soft-wrapped. The guard is
+    // span-based (not shaped-run-based) because the test font system
+    // collapses every weight into one font_id; the wrap guard stays
+    // row-based because wrapping is width-driven.
+    let (span_count, has_bold, has_code, row_offsets) = block.read_with(cx, |block, _cx| {
+        let spans = block.inline_spans();
+        let lines = block
+            .last_layout
+            .as_ref()
+            .expect("the wrapped paragraph must be laid out after redraw");
+        assert_eq!(lines.len(), 1, "a single soft-wrapped paragraph");
+        (
+            spans.len(),
+            spans.iter().any(|s| s.style.bold),
+            spans.iter().any(|s| s.style.code),
+            shaped_row_offsets(&lines[0]),
+        )
+    });
+    assert!(
+        span_count >= 2,
+        "fixture degraded: paragraph has {span_count} inline span(s); this repro requires a multi-style block"
+    );
+    assert!(
+        has_bold,
+        "fixture degraded: the styled paragraph has no bold span"
+    );
+    assert!(
+        has_code,
+        "fixture degraded: the styled paragraph has no code span"
+    );
+    assert!(
+        row_offsets.len() >= 4,
+        "fixture must soft-wrap into at least three visual rows, got {}",
+        row_offsets.len() - 1
+    );
+
+    // Caret mid-row-0, not at a row boundary.
+    let caret = row_offsets[0] + 3;
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Each Shift+Down extends the selection by exactly one visual row, with
+    // `.end` growing monotonically and the anchor pinned at the caret.
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let (range, reversed) = block.read_with(cx, |block, _cx| {
+        (block.selected_range.clone(), block.selection_reversed)
+    });
+    assert!(!reversed, "a downward extension must not reverse the selection");
+    assert_eq!(
+        range.start, caret,
+        "the anchor stays at the caret in row 0, got {range:?}"
+    );
+    assert!(
+        range.end >= row_offsets[1] && range.end < row_offsets[2],
+        "first Shift+Down must land within row 1, got {:?} (rows {row_offsets:?})",
+        range
+    );
+    let end1 = range.end;
+
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let range = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        range.start, caret,
+        "the anchor must not move while extending, got {range:?}"
+    );
+    assert!(
+        range.end > end1,
+        "second Shift+Down must extend past the first step (end1 {end1}, range {range:?})"
+    );
+    assert!(
+        range.end >= row_offsets[2] && range.end < row_offsets[3],
+        "second Shift+Down must land within row 2, got {:?} (rows {row_offsets:?})",
+        range
+    );
+    let end2 = range.end;
+
+    // Each Shift+Up shrinks the selection by exactly one visual row. For a
+    // downward selection the moving head is `.end`, so the -1 row step shows
+    // as the far end stepping back up one row with `.start` pinned.
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let range = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        range.start, caret,
+        "the anchor stays pinned while stepping up, got {range:?}"
+    );
+    assert!(
+        range.end < end2,
+        "Shift+Up must shrink the selection by a row (end2 {end2}, range {range:?})"
+    );
+    assert!(
+        range.end >= row_offsets[1] && range.end < row_offsets[2],
+        "Shift+Up must step the head back onto row 1, got {:?} (rows {row_offsets:?})",
+        range
+    );
+
+    // A plain Down collapses the selection and steps the caret one visual
+    // row from the head (row 1 -> row 2).
+    cx.simulate_keystrokes("down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let (selected, reversed) = block.read_with(cx, |block, _cx| {
+        (block.selected_range.clone(), block.selection_reversed)
+    });
+    assert!(!reversed);
+    assert_eq!(
+        selected.start, selected.end,
+        "a plain Down must collapse the selection, got {selected:?}"
+    );
+    assert!(
+        selected.start >= row_offsets[2] && selected.start < row_offsets[3],
+        "a plain Down from row 1 must land the caret within row 2, got {:?} (rows {row_offsets:?})",
+        selected
+    );
+}
+
+#[gpui::test]
+async fn plain_up_and_down_step_one_visual_row_from_a_middle_row(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let unit = "**bold** and *italic* with `code` and [link](https://x.y). ";
+    let paragraph = unit.repeat(12);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, paragraph, None)
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let row_offsets = block.read_with(cx, |block, _cx| {
+        let lines = block
+            .last_layout
+            .as_ref()
+            .expect("the wrapped paragraph must be laid out after redraw");
+        assert_eq!(lines.len(), 1, "a single soft-wrapped paragraph");
+        shaped_row_offsets(&lines[0])
+    });
+    assert!(
+        row_offsets.len() >= 3,
+        "fixture must soft-wrap into at least two visual rows, got {}",
+        row_offsets.len() - 1
+    );
+
+    // Caret mid-row-1, not at a row boundary.
+    let caret = row_offsets[1] + 3;
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // A plain Down steps exactly one visual row, collapsing the selection.
+    cx.simulate_keystrokes("down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let (offset, selected) = block.read_with(cx, |block, _cx| {
+        (block.cursor_offset(), block.selected_range.clone())
+    });
+    assert_eq!(
+        selected.start, selected.end,
+        "a plain Down must collapse the selection, got {selected:?}"
+    );
+    assert!(
+        offset >= row_offsets[2] && offset < row_offsets[3],
+        "Down from mid-row-1 must land the caret within row 2, got {offset} (rows {row_offsets:?})"
+    );
+
+    // A plain Up steps exactly one visual row back and restores the exact
+    // column the caret started from.
+    cx.simulate_keystrokes("up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let offset = block.read_with(cx, |block, _cx| block.cursor_offset());
+    assert!(
+        offset >= row_offsets[1] && offset < row_offsets[2],
+        "Up from row 2 must land the caret within row 1, got {offset} (rows {row_offsets:?})"
+    );
+    assert_eq!(
+        offset, caret,
+        "Up must restore the exact column the caret started from"
+    );
+
+    // A second Up continues one visual row further up.
+    cx.simulate_keystrokes("up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let offset = block.read_with(cx, |block, _cx| block.cursor_offset());
+    assert!(
+        offset < row_offsets[1],
+        "a second Up must step the caret onto row 0, got {offset} (rows {row_offsets:?})"
+    );
+}
+
+#[gpui::test]
+async fn relinquished_cross_block_span_re_engages_on_next_shift_down(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let styled = "**bold** and *italic* with `code` and [link](https://x.y)".to_string();
+    let source = format!("```\nalpha\nbeta\n```\n\n{styled}\n\nplain tail");
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source, None)
+    });
+    let (styled_id, tail_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(tail_id);
+        let block = editor.document.block_entity_by_id(tail_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let styled_block = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(styled_id).unwrap());
+
+    // Establish a span from the tail, then dissolve it with a plain move,
+    // exactly like the M1 repro does per key.
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection.is_some()),
+        "shift-up must establish the initial cross-block selection"
+    );
+    cx.simulate_keystrokes("right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection.is_none()),
+        "the plain move must dissolve the first span"
+    );
+
+    // The repro requires a single-row styled block. The guard is span-based
+    // because the test font system collapses every weight into one font_id.
+    let (span_count, has_bold, row_offsets) = styled_block.read_with(cx, |block, _cx| {
+        let spans = block.inline_spans();
+        let lines = block
+            .last_layout
+            .as_ref()
+            .expect("the styled paragraph must be laid out after the redraw");
+        assert_eq!(lines.len(), 1, "the styled paragraph must stay a single hard line");
+        (
+            spans.len(),
+            spans.iter().any(|s| s.style.bold),
+            shaped_row_offsets(&lines[0]),
+        )
+    });
+    assert!(
+        span_count >= 2,
+        "fixture degraded: paragraph has {span_count} inline span(s); this repro requires a multi-style block"
+    );
+    assert!(
+        has_bold,
+        "fixture degraded: the styled paragraph has no bold span"
+    );
+    assert_eq!(
+        row_offsets.len(),
+        2,
+        "the styled block must be single-row, got row offsets {row_offsets:?}"
+    );
+
+    // Caret now sits inside the styled block after the plain move; a
+    // Shift+Down from there must re-engage a fresh cross-block span.
+    let caret = styled_block.read_with(cx, |block, _cx| block.cursor_offset());
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-down from the styled block must re-engage a cross-block span");
+    assert_eq!(
+        cross.anchor.entity_id, styled_id,
+        "the anchor must be the styled block, not the tail block"
+    );
+    assert_eq!(
+        cross.anchor.offset, caret,
+        "the anchor must sit at the styled block's caret ({caret}), got {}",
+        cross.anchor.offset
+    );
+    assert_eq!(
+        cross.focus.entity_id, tail_id,
+        "the focus must hop into the tail block"
+    );
+
+    let (styled_active, tail_active) = editor.read_with(cx, |editor, _| {
+        let styled = editor.document.block_entity_by_id(styled_id).unwrap();
+        let tail = editor.document.block_entity_by_id(tail_id).unwrap();
+        (
+            styled.read_with(cx, |b, _| b.cross_block_selection_active),
+            tail.read_with(cx, |b, _| b.cross_block_selection_active),
+        )
+    });
+    assert!(
+        styled_active,
+        "the styled block must report the editor-owned selection after re-engagement"
+    );
+    assert!(
+        tail_active,
+        "the tail block must report the editor-owned selection after re-engagement"
+    );
+}
+
+#[gpui::test]
+async fn source_mode_home_moves_to_visual_row_start(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "first paragraph\nsecond line here\n\nthird".to_string(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    block.update(cx, |block, cx| block.move_to(21, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected, 16..16,
+        "source-mode Home targets the start of the visual row owning the caret (the line fits one row, so the row start is the line start)"
+    );
+
+    // Discriminating assertion: the visual-row resolver fired on a freshly
+    // stamped layout, not the stale-layout hard-line fallback.
+    block.read_with(cx, |block, _cx| {
+        assert_eq!(
+            block.last_layout_source_len,
+            Some(block.display_text().len()),
+            "source mode must stamp the shaped layout for the visual-row resolver"
+        );
+    });
+}
+
+#[gpui::test]
+async fn source_mode_end_moves_to_visual_row_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "first paragraph\nsecond line here\n\nthird".to_string(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    block.update(cx, |block, cx| block.move_to(21, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected, 32..32,
+        "source-mode End targets the end of the visual row owning the caret (the line fits one row, so the row end is the line end)"
+    );
+
+    // Discriminating assertion: the visual-row resolver fired on a freshly
+    // stamped layout, not the stale-layout hard-line fallback.
+    block.read_with(cx, |block, _cx| {
+        assert_eq!(
+            block.last_layout_source_len,
+            Some(block.display_text().len()),
+            "source mode must stamp the shaped layout for the visual-row resolver"
+        );
+    });
+}
+
+#[gpui::test]
+async fn source_mode_select_home_extends_to_visual_row_start(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "first paragraph\nsecond line here\n\nthird".to_string(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    block.update(cx, |block, cx| block.move_to(21, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (selected, offset) = block.read_with(cx, |block, _cx| {
+        (block.selected_range.clone(), block.cursor_offset())
+    });
+    assert_eq!(selected, 16..21, "shift-Home selects back to the start of the visual row owning the caret");
+    assert_eq!(offset, 16);
+}
+
+#[gpui::test]
+async fn source_mode_home_and_end_are_idempotent_at_targets(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "first paragraph\nsecond line here\n\nthird".to_string(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    block.update(cx, |block, cx| block.move_to(16, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("home home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(selected, 16..16, "repeated Home at the visual row start is a no-op");
+
+    block.update(cx, |block, cx| block.move_to(32, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("end end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(selected, 32..32, "repeated End at the visual row end is a no-op");
+}
+
+#[gpui::test]
+async fn source_mode_home_targets_visual_row_start_of_wrapped_raw_line(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let long_line = "wrap target line ".repeat(12);
+    let source = format!("# h\n\n{long_line}");
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source.clone(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // This assertion is the discriminator: without a populated layout the
+    // visual-row path silently falls back to hard-line targets and the test
+    // cannot tell whether the painted path or the fallback fired.
+    assert!(
+        block.read_with(cx, |b, _| b.last_layout.is_some()),
+        "source mode must populate last_layout, else the visual-row path is never exercised"
+    );
+
+    // Offset 105 sits inside the long line. Home must target the start of the
+    // soft-wrapped row that owns the caret under the default Upstream
+    // affinity, in row coordinates rather than hard-line coordinates.
+    block.update(cx, |block, cx| block.move_to(105, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let expected = block.read_with(cx, |block, _cx| {
+        let lines = block
+            .last_layout
+            .as_ref()
+            .expect("source mode populates last_layout");
+        assert_eq!(lines.len(), 3, "one layout line per hard line");
+        let offsets = shaped_row_offsets(&lines[2]);
+        let offset_in_line = 105 - 5;
+        let row = offsets
+            .windows(2)
+            .find(|window| offset_in_line <= window[1])
+            .expect("caret offset must fall inside a wrapped row");
+        5 + row[0]
+    });
+
+    cx.simulate_keystrokes("home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected, expected..expected,
+        "Home inside a wrapped source line lands on the start of the row owning the caret, not the hard line start"
+    );
+}
+
+/// Soft-wrap row byte offsets (relative to the hard line) of a shaped
+/// layout line, mirroring the row partition used by the paint path.
+fn shaped_row_offsets(line: &gpui::WrappedLine) -> Vec<usize> {
+    let mut offsets = vec![0];
+    for boundary in line.wrap_boundaries() {
+        if let Some(glyph) = line
+            .unwrapped_layout
+            .runs
+            .get(boundary.run_ix)
+            .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+        {
+            offsets.push(glyph.index);
+        }
+    }
+    offsets.push(line.len());
+    offsets.dedup();
+    offsets
+}
+
+#[gpui::test]
+async fn source_mode_home_from_second_wrapped_row_targets_visual_row_start(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let long_line = "wrap target line ".repeat(24);
+    let source = format!("# h\n\n{long_line}");
+    let hard_start = 5;
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source.clone(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // The long raw line must wrap into at least three visual rows, or the
+    // second-row premise of this test silently degrades to a first-row case
+    // that cannot distinguish hard-line targeting from visual-row targeting.
+    let row_offsets = block.read_with(cx, |b, _| {
+        let lines = b
+            .last_layout
+            .as_ref()
+            .expect("source mode populates last_layout");
+        assert_eq!(lines.len(), 3, "one layout line per hard line");
+        let offsets = shaped_row_offsets(&lines[2]);
+        assert!(
+            offsets.len() >= 4,
+            "fixture must wrap the raw line into at least three rows, got {}",
+            offsets.len() - 1
+        );
+        offsets
+    });
+
+    // Caret three bytes into the SECOND wrapped row.
+    let caret = hard_start + row_offsets[1] + 3;
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        (hard_start + row_offsets[1])..(hard_start + row_offsets[1]),
+        "Home from the second wrapped row lands on that row's start, not the hard line start (row offsets {row_offsets:?})"
+    );
+
+    // A second Home stays on that row: the caret landed on the row start with
+    // Downstream affinity, so it keeps painting there instead of crossing the
+    // boundary again.
+    cx.simulate_keystrokes("home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        (hard_start + row_offsets[1])..(hard_start + row_offsets[1]),
+        "second Home is a no-op at the visual row start"
+    );
+}
+
+#[gpui::test]
+async fn source_mode_end_targets_visual_row_end_and_advances_to_next_row(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let long_line = "wrap target line ".repeat(24);
+    let source = format!("# h\n\n{long_line}");
+    let hard_start = 5;
+    let hard_end = source.len();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source.clone(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let row_offsets = block.read_with(cx, |b, _| {
+        let lines = b
+            .last_layout
+            .as_ref()
+            .expect("source mode populates last_layout");
+        assert_eq!(lines.len(), 3, "one layout line per hard line");
+        let offsets = shaped_row_offsets(&lines[2]);
+        assert!(
+            offsets.len() >= 4,
+            "fixture must wrap the raw line into at least three rows, got {}",
+            offsets.len() - 1
+        );
+        offsets
+    });
+
+    // Caret three bytes into the SECOND wrapped row.
+    let caret = hard_start + row_offsets[1] + 3;
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // The row targets must stay strictly inside the hard line, or the test
+    // cannot discriminate row targeting from hard-line targeting.
+    assert!(
+        hard_start + row_offsets[2] < hard_end,
+        "fixture must wrap the raw line into more than two rows"
+    );
+
+    cx.simulate_keystrokes("end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        (hard_start + row_offsets[2])..(hard_start + row_offsets[2]),
+        "End from the second wrapped row lands on that row's end, not the hard line end (row offsets {row_offsets:?})"
+    );
+
+    // A second End advances to the end of the NEXT wrapped row.
+    cx.simulate_keystrokes("end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        (hard_start + row_offsets[3])..(hard_start + row_offsets[3]),
+        "a second End advances to the end of the next wrapped row"
+    );
+}
+
+/// The gpui test harness draws invalidated windows inside the
+/// `finish_update -> flush_effects` flush at the end of every `cx.update`,
+/// which reshapes the block and re-stamps a fresh `last_layout`, so Home and
+/// End share one update and both handlers run while the stale fixture is
+/// still in place.
+#[gpui::test]
+async fn source_mode_home_and_end_ignore_stale_layout(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let long_line = "wrap target line ".repeat(24);
+    let source = format!("# h\n\n{long_line}");
+    let hard_start = 5;
+    let hard_end = source.len();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source.clone(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    block.update(cx, |block, cx| block.move_to(150, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Install a stale layout: shape unrelated text (different line lengths
+    // and wrap positions) and pretend it belongs to this block. Source-mode
+    // Home/End must never consult it.
+    let stale_text = format!("aa\nbb\n{}", "W".repeat(120));
+    let stale_lines: Vec<gpui::WrappedLine> = cx.update(|window, _app| {
+        window
+            .text_system()
+            .shape_text(
+                stale_text.to_string().into(),
+                gpui::px(16.0),
+                &[gpui::TextRun {
+                    len: stale_text.len(),
+                    font: gpui::font(".SystemUIFont"),
+                    color: gpui::Hsla::from(gpui::rgba(0xffffffff)),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                Some(gpui::px(160.0)),
+                None,
+            )
+            .expect("stale fixture must shape")
+            .into_vec()
+    });
+    assert!(
+        stale_lines.len() >= 3,
+        "stale fixture must have three layout lines, got {}",
+        stale_lines.len()
+    );
+    block.update(cx, |block, _| block.last_layout = Some(stale_lines));
+
+    // Both handlers run inside ONE `cx.update`: the gpui test harness draws
+    // invalidated windows inside `finish_update -> flush_effects ->
+    // Window::draw` at the end of every update, and that draw would reshape
+    // the block and re-stamp a fresh `last_layout` between the two
+    // dispatches, silently un-staling the fixture before `on_end` ran.
+    let (after_home, after_end) = cx.update(|window, app| {
+        block.update(app, |block, cx| {
+            block.on_home(&crate::components::Home, window, cx);
+            let after_home = block.selected_range.clone();
+            block.on_end(&crate::components::End, window, cx);
+            let after_end = block.selected_range.clone();
+            (after_home, after_end)
+        })
+    });
+
+    let selected = after_home;
+    assert_eq!(
+        selected,
+        hard_start..hard_start,
+        "a stale layout must not redirect source-mode Home"
+    );
+
+    let selected = after_end;
+    assert_eq!(
+        selected,
+        hard_end..hard_end,
+        "a stale layout must not redirect source-mode End"
+    );
+}
+
+#[gpui::test]
+async fn source_mode_shift_home_and_shift_end_target_visual_row_bounds(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let long_line = "wrap target line ".repeat(24);
+    let source = format!("# h\n\n{long_line}");
+    let hard_start = 5;
+    let hard_end = source.len();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source.clone(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| editor.document.visible_blocks()[0].entity.clone());
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let row_offsets = block.read_with(cx, |b, _| {
+        let lines = b
+            .last_layout
+            .as_ref()
+            .expect("source mode populates last_layout");
+        assert_eq!(lines.len(), 3, "one layout line per hard line");
+        let offsets = shaped_row_offsets(&lines[2]);
+        assert!(
+            offsets.len() >= 4,
+            "fixture must wrap the raw line into at least three rows, got {}",
+            offsets.len() - 1
+        );
+        offsets
+    });
+
+    // Caret three bytes into the SECOND wrapped row.
+    let caret = hard_start + row_offsets[1] + 3;
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // The row targets must stay strictly inside the hard line, or the test
+    // cannot discriminate row targeting from hard-line targeting.
+    assert!(
+        hard_start + row_offsets[2] < hard_end,
+        "fixture must wrap the raw line into more than two rows"
+    );
+
+    cx.simulate_keystrokes("shift-end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        caret..(hard_start + row_offsets[2]),
+        "Shift+End extends to the end of the row owning the caret, not the hard line end (row offsets {row_offsets:?})"
+    );
+
+    // A second Shift+End advances to the end of the NEXT wrapped row.
+    cx.simulate_keystrokes("shift-end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        caret..(hard_start + row_offsets[3]),
+        "a second Shift+End advances to the end of the next wrapped row"
+    );
+
+    // Reset the caret into the second wrapped row for the Shift+Home half.
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        (hard_start + row_offsets[1])..caret,
+        "Shift+Home extends to the start of the row owning the caret, not the hard line start"
+    );
+
+    // A second Shift+Home stays on that row: the focus landed on the row
+    // start with Downstream affinity, so it keeps painting there instead of
+    // crossing the boundary again.
+    cx.simulate_keystrokes("shift-home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |block, _cx| block.selected_range.clone());
+    assert_eq!(
+        selected,
+        (hard_start + row_offsets[1])..caret,
+        "second Shift+Home is a no-op at the visual row start"
+    );
+}
+
+#[gpui::test]
+async fn select_down_continues_from_empty_range_focus_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "```\nalpha\nbeta\n```\n\n```\none\ntwo\nthree\n```\n\nthird".to_string(),
+            None,
+        )
+    });
+
+    let (block_id, focus_id, next_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() >= 3, "the fixture must render three blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Extend within the first block, then hand off into the multi-line focus
+    // block.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the handoff must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(cross.focus.entity_id, focus_id);
+
+    // The focus block's caret sits at offset 0, so its projected range is
+    // empty while it still owns the editor-side selection. The focus block is
+    // multi-line, so it CAN extend in-block: only the span-derived ownership
+    // flag keeps it an owner and forces the next press through the editor.
+    // Under the old range-emptiness rule this flag would drop to false and the
+    // press would get stuck inside the focus block.
+    let focus_block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(focus_id).unwrap());
+    let (caret, local_range, active) = focus_block.read_with(cx, |block, _| {
+        (
+            block.cursor_offset(),
+            block.selected_range.clone(),
+            block.cross_block_selection_active,
+        )
+    });
+    assert_eq!(caret, 0, "the hopped caret must land at the block start");
+    assert!(
+        local_range.start == local_range.end,
+        "the focus block's local range must be empty at the caret, got {local_range:?}"
+    );
+    assert!(
+        active,
+        "a caret-0 focus block must still report the editor-owned selection"
+    );
+
+    // The discriminator: an empty-range focus block must keep making forward
+    // progress instead of stalling. Each further Shift+Down advances the head
+    // by exactly one visual row inside the multi-line focus block, and only
+    // once the focus block's last row is reached does the selection hop into
+    // the third block. The head must never stall at offset 0.
+
+    // Presses 3 and 4 step the head through the focus block's visual rows.
+    for expected in [4usize, 8] {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+
+        let cross = editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .expect("each in-block press must keep the cross-block selection alive");
+        assert_eq!(cross.anchor.entity_id, block_id);
+        assert_eq!(cross.anchor.offset, 0);
+        assert_eq!(cross.focus.entity_id, focus_id);
+        assert_eq!(
+            cross.focus.offset, expected,
+            "each press must advance the head by exactly one visual row and never stall at offset 0"
+        );
+
+        let focus_block = editor.read_with(cx, |editor, _| {
+            editor.document.block_entity_by_id(focus_id).unwrap()
+        });
+        let (caret, local_range, editor_range, reversed, active) =
+            focus_block.read_with(cx, |block, _| {
+                (
+                    block.cursor_offset(),
+                    block.selected_range.clone(),
+                    block.editor_selection_range.clone(),
+                    block.selection_reversed,
+                    block.cross_block_selection_active,
+                )
+            });
+        assert_eq!(
+            caret, expected,
+            "the focus block's caret must follow the stepped head"
+        );
+        assert_eq!(
+            local_range, expected..expected,
+            "the focus block's local range must stay collapsed at the caret so it never doubles up with the editor-side projection, got {local_range:?}"
+        );
+        assert_eq!(
+            editor_range,
+            Some(0..expected),
+            "the editor-side projection must cover exactly the stepped span"
+        );
+        assert!(
+            !reversed,
+            "the selection must stay forwards while stepping through the focus block"
+        );
+        assert!(
+            active,
+            "the focus block must still report the editor-owned selection"
+        );
+    }
+
+    // Press 5: the head sits on the focus block's last row, so this press hops
+    // into the third block; the focus block keeps the range the head passed
+    // through.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the hop press must keep the cross-block selection alive");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(
+        cross.focus.entity_id, next_id,
+        "the hop must advance into the third block instead of stalling"
+    );
+    assert_eq!(
+        cross.focus.offset, 0,
+        "the hop must land on the third block's only row"
+    );
+
+    let focus_block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(focus_id).unwrap());
+    let (visible_len, caret, editor_range) = focus_block.read_with(cx, |block, _| {
+        (
+            block.visible_len(),
+            block.cursor_offset(),
+            block.editor_selection_range.clone(),
+        )
+    });
+    assert_eq!(
+        caret, 8,
+        "the focus block's caret must remain where the head left it"
+    );
+    assert_eq!(
+        editor_range,
+        Some(0..visible_len),
+        "the passed-through focus block must keep the whole-block editor projection, visible length {visible_len}"
+    );
+}
+
+#[gpui::test]
+async fn select_up_clamps_to_first_line_of_single_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha beta gamma".to_string(), None)
+    });
+
+    let block_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 1, "the fixture must render a single block");
+        blocks[0].entity.entity_id()
+    });
+    let block = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        editor
+            .document
+            .block_entity_by_id(block_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(5, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "a single block clamp must stay block-local"
+        );
+    });
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..5,
+            "shift-Up mid-line must clamp the head onto the first line start"
+        );
+        assert!(
+            block.selection_reversed,
+            "the clamped span must run backwards from the clamp target"
+        );
+        assert_eq!(
+            block.cursor_offset(), 0,
+            "the caret must ride the clamped head"
+        );
+    });
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..5,
+            "a repeat press on the clamp target must leave the selection untouched"
+        );
+        assert!(block.selection_reversed);
+        assert_eq!(block.cursor_offset(), 0);
+    });
+}
+
+#[gpui::test]
+async fn select_down_clamps_to_last_line_of_final_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\nbeta".to_string(), None)
+    });
+
+    let (first_id, last_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 2, "the fixture must render two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+    let last = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(last_id).unwrap());
+    let visible_len = last.read_with(cx, |block, _| block.visible_len());
+    assert_eq!(visible_len, 4, "beta must render as a four character line");
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(last_id);
+        editor
+            .document
+            .block_entity_by_id(last_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(2, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "the final block clamp must stay block-local"
+        );
+    });
+    let first = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(first_id).unwrap());
+    first.read_with(cx, |block, _| {
+        assert!(
+            block.editor_selection_range.is_none(),
+            "the clamp must not project a highlight into the untouched block"
+        );
+    });
+    last.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 2..4,
+            "shift-Down mid-line must clamp the head onto the last line end"
+        );
+        assert!(
+            !block.selection_reversed,
+            "the clamped span must run forwards from the anchor"
+        );
+        assert_eq!(
+            block.cursor_offset(), 4,
+            "the caret must ride the clamped head"
+        );
+    });
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    last.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 2..4,
+            "a repeat press on the clamp target must leave the selection untouched"
+        );
+        assert!(!block.selection_reversed);
+        assert_eq!(block.cursor_offset(), 4);
+    });
+}
+
+#[gpui::test]
+async fn select_down_steps_one_row_then_clamps_at_code_block_last_row(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```\nl1\nl2\nl3\n```".to_string(), None)
+    });
+
+    let block_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(
+            blocks.len(),
+            1,
+            "the fenced block must render as a single block"
+        );
+        blocks[0].entity.entity_id()
+    });
+    let block = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let visible_len = block.read_with(cx, |block, _| block.visible_len());
+    assert_eq!(
+        visible_len, 8,
+        "the code block must paint three two character rows"
+    );
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        editor
+            .document
+            .block_entity_by_id(block_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.cursor_offset(), 3,
+            "the first press must advance exactly one visual row"
+        );
+    });
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.cursor_offset(), 6,
+            "the second press must advance exactly one more visual row"
+        );
+    });
+
+    // No row exists below the last one, so the extra press clamps instead.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..8,
+            "the extra press must clamp the head onto the last row end"
+        );
+        assert!(!block.selection_reversed);
+        assert_eq!(
+            block.cursor_offset(), 8,
+            "the caret must ride the clamped head"
+        );
+    });
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..8,
+            "a repeat press on the clamp target must be inert"
+        );
+        assert_eq!(block.cursor_offset(), 8);
+    });
+}
+
+#[gpui::test]
+async fn select_up_steps_one_row_then_clamps_at_code_block_first_row(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "```\nl1\nl2\nl3\n```".to_string(), None)
+    });
+
+    let block_id = editor.read_with(cx, |editor, _| {
+        editor.document.visible_blocks()[0].entity.entity_id()
+    });
+    let block = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let visible_len = block.read_with(cx, |block, _| block.visible_len());
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        editor
+            .document
+            .block_entity_by_id(block_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(visible_len, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.cursor_offset(), 5,
+            "the first press must step back one visual row while keeping the caret column, landing on l2's end"
+        );
+    });
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.cursor_offset(), 2,
+            "the second press must step back one more visual row, landing on l1's end"
+        );
+    });
+
+    // Park explicitly at the first row's end so the next press has nowhere left
+    // to step and must clamp instead.
+    editor.update(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(block_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(2, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..2,
+            "the mirrored press must clamp the head onto the first row start"
+        );
+        assert!(
+            block.selection_reversed,
+            "an upward clamp must run backwards from the anchor"
+        );
+        assert_eq!(
+            block.cursor_offset(), 0,
+            "the caret must ride the clamped head"
+        );
+    });
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..2,
+            "a repeat press on the clamp target must be inert"
+        );
+        assert!(block.selection_reversed);
+        assert_eq!(block.cursor_offset(), 0);
+    });
+}
+
+#[gpui::test]
+async fn select_up_clamps_at_first_line_in_source_mode(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "first paragraph\nsecond line here\n\nthird".to_string(),
+            None,
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the fixture must enter source mode"
+        );
+    });
+
+    let block_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            !blocks.is_empty(),
+            "source mode must render at least one block"
+        );
+        blocks[0].entity.entity_id()
+    });
+    let block = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        editor
+            .document
+            .block_entity_by_id(block_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(5, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..5,
+            "source mode shift-Up must clamp onto the first line start"
+        );
+        assert!(block.selection_reversed);
+        assert_eq!(
+            block.cursor_offset(), 0,
+            "the caret must ride the clamped head"
+        );
+    });
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    block.read_with(cx, |block, _| {
+        assert_eq!(
+            block.selected_range, 0..5,
+            "a repeat press on the clamp target must be inert"
+        );
+        assert_eq!(block.cursor_offset(), 0);
+    });
+}
+
+#[gpui::test]
+async fn select_down_clamps_focus_endpoint_and_preserves_anchor(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "alpha\n\n```\nl1\nl2\nl3\n```\n\nbeta gamma delta epsilon".to_string(),
+            None,
+        )
+    });
+
+    let (alpha_id, code_id, beta_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            blocks.len() >= 3,
+            "the fixture must render three blocks, got {}",
+            blocks.len()
+        );
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    let beta = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(beta_id).unwrap());
+    let beta_len = beta.read_with(cx, |block, _| block.visible_len());
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(alpha_id);
+        editor
+            .document
+            .block_entity_by_id(alpha_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Hop out of the anchor block, then step the head down the two inner rows.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the presses must establish and keep a cross-block selection");
+        assert_eq!(
+            selection.focus.entity_id, code_id,
+            "the head must still be inside the code block"
+        );
+        assert_eq!(
+            selection.focus.offset, 6,
+            "two presses must step the head to the code block's last row"
+        );
+        assert_eq!(selection.anchor.entity_id, alpha_id);
+        assert_eq!(selection.anchor.offset, 0);
+    });
+
+    // Step out of the code block into the final block.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let (before_selection, before_caret) = editor.read_with(cx, |editor, _| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the hop must preserve the cross-block selection");
+        let caret = editor
+            .document
+            .block_entity_by_id(selection.focus.entity_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.cursor_offset());
+        (selection, caret)
+    });
+    assert_eq!(
+        before_selection.focus.entity_id, beta_id,
+        "the head must hop into the final block"
+    );
+    assert!(
+        before_caret < beta_len,
+        "the head must enter the final block short of its end so the next press clamps, got {before_caret} of {beta_len}"
+    );
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the clamp must preserve the cross-block selection");
+        assert_eq!(
+            selection.anchor.entity_id, alpha_id,
+            "the anchor block must not move during a clamp"
+        );
+        assert_eq!(
+            selection.anchor.offset, 0,
+            "the anchor offset must not move during a clamp"
+        );
+        assert_eq!(selection.focus.entity_id, beta_id);
+        assert_eq!(
+            selection.focus.offset, beta_len,
+            "the focus endpoint must clamp onto the final block's last row end"
+        );
+        editor
+            .document
+            .block_entity_by_id(beta_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                assert_eq!(
+                    block.cursor_offset(), beta_len,
+                    "the caret must ride the clamped head"
+                );
+            });
+        editor
+            .document
+            .block_entity_by_id(alpha_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                assert_eq!(
+                    block.editor_selection_range,
+                    Some(0..block.visible_len()),
+                    "the anchor block must keep its whole-block editor projection"
+                );
+            });
+    });
+
+    let clamped = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the clamp must preserve the cross-block selection");
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        let selection = editor
+            .cross_block_selection
+            .expect("a repeat press must not dissolve the selection");
+        assert_eq!(
+            selection, clamped,
+            "a repeat press on the clamp target must leave the endpoints untouched"
+        );
+        editor
+            .document
+            .block_entity_by_id(beta_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                assert_eq!(
+                    block.cursor_offset(), beta_len,
+                    "a repeat press must not move the caret"
+                );
+            });
+    });
+}
+
+#[gpui::test]
+async fn select_down_hops_into_next_block_instead_of_clamping(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "one\n\ntwo\n\nthree".to_string(), None)
+    });
+
+    let (middle_id, last_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(middle_id);
+        editor
+            .document
+            .block_entity_by_id(middle_id)
+            .unwrap()
+            .update(cx, |block, cx| block.move_to(2, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    editor.read_with(cx, |editor, _| {
+        let selection = editor
+            .cross_block_selection
+            .expect("a live neighbour hop must still establish the selection");
+        assert_eq!(
+            selection.focus.entity_id, last_id,
+            "the clamp must not swallow a hop into a block that still exists"
+        );
+        assert_eq!(
+            selection.focus.offset, 2,
+            "a downward hop keeps the caret column, so the head lands at the same column in the neighbour's first row"
+        );
+        assert_eq!(selection.anchor.entity_id, middle_id);
+        assert_eq!(selection.anchor.offset, 2);
+    });
+}
+
+#[gpui::test]
+async fn select_vertical_clamps_at_document_edges(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\nbeta".to_string(), None)
+    });
+
+    let (block_id, next_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() >= 2, "the fixture must render two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Above the first block there is nothing left to select, and no selection
+    // may appear from the failed attempt.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "stepping above the first block must not start a cross-block selection"
+        );
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.read_with(cx, |block, _| {
+            assert!(
+                block.selected_range.start == block.selected_range.end,
+                "stepping above the first block must not select anything, got {:?}",
+                block.selected_range
+            );
+            assert!(!block.selection_reversed);
+        });
+    });
+
+    // Establish a downward selection, then try to step past the last block.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("Shift+Down from the first block must hop into the second");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(cross.focus.entity_id, next_id);
+
+    // Past the last block there is no neighbour to hop into, so the press clamps
+    // the focus endpoint onto the last block's final row instead of dissolving
+    // the selection. The anchor endpoint must not move.
+    let last_len = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(next_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.visible_len())
+    });
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let clamped = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("stepping past the last block must clamp, not dissolve");
+    assert_eq!(clamped.anchor.entity_id, block_id);
+    assert_eq!(
+        clamped.anchor.offset, 0,
+        "the anchor endpoint must not move during a clamp"
+    );
+    assert_eq!(clamped.focus.entity_id, next_id);
+    assert_eq!(
+        clamped.focus.offset, last_len,
+        "the focus endpoint must clamp onto the last block's final row end"
+    );
+    editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(next_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                assert_eq!(
+                    block.cursor_offset(), last_len,
+                    "the caret must ride the clamped head"
+                );
+            })
+    });
+
+    // A second press lands on the same target and must be inert.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.cross_block_selection),
+        Some(clamped),
+        "a repeat press on the clamp target must leave the selection untouched"
+    );
+}
+
+#[gpui::test]
+async fn select_down_extends_across_rendered_table(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "alpha\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nafter".to_string(),
+            None,
+        )
+    });
+
+    // Step 1: pin the visible-block layout. Table cells are NOT visible blocks;
+    // the table CONTAINER is. Every assertion message below prints this layout
+    // so a failure identifies the block order that produced it.
+    let (block0_id, _block1_id, block2_id, table_id, layout) =
+        editor.read_with(cx, |editor, cx| {
+            let blocks = editor.document.visible_blocks();
+            let layout = blocks
+                .iter()
+                .map(|visible| {
+                    let id = visible.entity.entity_id();
+                    let block = visible.entity.read(cx);
+                    format!(
+                        "  id={id:?} kind={:?} display_text={:?} visible_len={}",
+                        block.kind(),
+                        block.display_text(),
+                        block.visible_len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                blocks.len(),
+                3,
+                "step 1: fixture must render exactly 3 visible blocks, got {}:\n{}",
+                blocks.len(),
+                layout
+            );
+            let mut table_id = None;
+            for visible in blocks.iter() {
+                if visible.entity.read(cx).kind() == BlockKind::Table {
+                    table_id = Some(visible.entity.entity_id());
+                }
+            }
+            (
+                blocks[0].entity.entity_id(),
+                blocks[1].entity.entity_id(),
+                blocks[2].entity.entity_id(),
+                table_id.expect("step 1: fixture must contain a table container block"),
+                layout,
+            )
+        });
+
+    // Step 2: focus the first paragraph and park the caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Step 3: first Shift+Down. Print the cross selection and the emitting
+    // paragraph's local state.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    let cross_desc = match cross {
+        Some(c) => format!(
+            "Some(anchor={:?}@{}, focus={:?}@{})",
+            c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+        ),
+        None => "None".to_string(),
+    };
+    let paragraph0 =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block0_id).unwrap());
+    let (para_caret, para_range, para_active) =
+        paragraph0.read_with(cx, |block, _| {
+            (
+                block.cursor_offset(),
+                block.selected_range.clone(),
+                block.cross_block_selection_active,
+            )
+        });
+    assert!(
+        cross.is_some(),
+        "step 3: first Shift+Down must establish a cross-block selection; \
+         cross={cross_desc}, layout=\n{layout}, paragraph caret={para_caret}, \
+         selected_range={para_range:?}, cross_block_selection_active={para_active}"
+    );
+
+    // Step 4: after the first Shift+Down the head must have landed on the TABLE
+    // CONTAINER, not on a cell. This block measures the state after press #1.
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 4: the cross-block selection must exist after the first Shift+Down");
+    assert_eq!(
+        cross.anchor.entity_id, block0_id,
+        "step 4: the anchor must stay on the first paragraph; layout=\n{layout}"
+    );
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "step 4: the anchor offset must stay 0; layout=\n{layout}"
+    );
+    assert_eq!(
+        cross.focus.entity_id, table_id,
+        "step 4: the first Shift+Down must land the head on the TABLE CONTAINER, not a cell; \
+         measured focus={:?}@{}, table container={table_id:?}, layout=\n{layout}",
+        cross.focus.entity_id, cross.focus.offset
+    );
+    let table_block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(table_id).unwrap());
+    let (table_caret, table_range, table_editor_range, table_active, table_visible_len) =
+        table_block.read_with(cx, |block, _| {
+            (
+                block.cursor_offset(),
+                block.selected_range.clone(),
+                block.editor_selection_range.clone(),
+                block.cross_block_selection_active,
+                block.visible_len(),
+            )
+        });
+    // Surface the measured table-container state for the report.
+    println!(
+        "step 4 table container: cursor_offset={table_caret}, \
+         selected_range={table_range:?}, editor_selection_range={table_editor_range:?}, \
+         cross_block_selection_active={table_active}, visible_len={table_visible_len}"
+    );
+
+    // Step 5: second Shift+Down. THE KEY DISCRIMINATOR: the head must advance
+    // past the table onto the third visible block ("after") at offset 0.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 5: the cross-block selection must survive the second Shift+Down");
+    println!(
+        "step 5 cross selection after second Shift+Down: anchor={:?}@{}, focus={:?}@{}",
+        cross.anchor.entity_id, cross.anchor.offset, cross.focus.entity_id, cross.focus.offset
+    );
+    assert_eq!(
+        cross.anchor.entity_id, block0_id,
+        "step 5: the anchor must stay on the first paragraph; layout=\n{layout}"
+    );
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "step 5: the anchor offset must stay 0; layout=\n{layout}"
+    );
+    let focused_block = editor
+        .read_with(cx, |editor, _| editor.document.block_entity_by_id(cross.focus.entity_id));
+    let focused_display = focused_block
+        .map(|block| block.read_with(cx, |block, _| block.display_text().to_string()))
+        .unwrap_or_else(|| "<no such block>".to_string());
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block2_id, 0),
+        "step 5: the second Shift+Down must advance past the table onto the third visible block; \
+         measured focus={:?}@{} (display_text={focused_display:?}), \
+         expected third block={block2_id:?}@0, layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+
+    // Step 5b: third Shift+Down at the document end. There is no fourth visible
+    // block to hop into, so the press clamps the focus endpoint onto the last
+    // visible block's final row instead of being a no-op.
+    let block2_len = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.visible_len())
+    });
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 5b: the cross-block selection must survive the document-end Shift+Down");
+    assert_eq!(
+        cross.anchor.entity_id, block0_id,
+        "step 5b: the anchor must stay on the first paragraph; layout=\n{layout}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block2_id, block2_len),
+        "step 5b: the third Shift+Down at the document end must clamp the focus endpoint onto the last visible block's final row end; measured focus={:?}@{} (visible_len={block2_len}), expected={block2_id:?}@{block2_len}, layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+
+    // Step 6: Shift+Up must pull the head back onto the TABLE CONTAINER.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 6: the cross-block selection must still exist after Shift+Up");
+    assert_eq!(
+        cross.focus.entity_id, table_id,
+        "step 6: Shift+Up must return the focus endpoint to the table container; \
+         measured focus={:?}@{}, table container={table_id:?}, layout=\n{layout}",
+        cross.focus.entity_id, cross.focus.offset
+    );
+}
+
+#[gpui::test]
+async fn select_down_across_rendered_table_highlights_cells(cx: &mut TestAppContext) {
+    use crate::components::TableAxisHighlight;
+
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "alpha\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nafter".to_string(),
+            None,
+        )
+    });
+
+    // Pin the visible-block layout and the table container id, exactly like
+    // select_down_extends_across_rendered_table. Every assertion message below
+    // prints this layout so a failure identifies the block order that produced it.
+    let (block0_id, block2_id, table_id, layout) =
+        editor.read_with(cx, |editor, cx| {
+            let blocks = editor.document.visible_blocks();
+            let layout = blocks
+                .iter()
+                .map(|visible| {
+                    let id = visible.entity.entity_id();
+                    let block = visible.entity.read(cx);
+                    format!(
+                        "  id={id:?} kind={:?} display_text={:?} visible_len={}",
+                        block.kind(),
+                        block.display_text(),
+                        block.visible_len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                blocks.len(),
+                3,
+                "setup: fixture must render exactly 3 visible blocks, got {}:\n{}",
+                blocks.len(),
+                layout
+            );
+            let mut table_id = None;
+            for visible in blocks.iter() {
+                if visible.entity.read(cx).kind() == BlockKind::Table {
+                    table_id = Some(visible.entity.entity_id());
+                }
+            }
+            (
+                blocks[0].entity.entity_id(),
+                blocks[2].entity.entity_id(),
+                table_id.expect("setup: fixture must contain a table container block"),
+                layout,
+            )
+        });
+
+    // Focus the first paragraph and park the caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Local collector: walks the table runtime's header cells ("h0", "h1", ...)
+    // then body rows ("r0c0", "r0c1", ...) in visual order, returning each
+    // cell's axis highlight alongside its address so failures name the cell.
+    let collect_highlights = |cx: &mut TestAppContext| -> (Vec<TableAxisHighlight>, Vec<String>) {
+        editor
+            .read_with(cx, |editor, _| {
+                editor.document.block_entity_by_id(table_id).unwrap()
+            })
+            .read_with(cx, |block, cx| {
+                let runtime = block
+                    .table_runtime
+                    .clone()
+                    .expect("collector: table container must expose a table runtime");
+                let mut highlights = Vec::new();
+                let mut addresses = Vec::new();
+                for (column, cell) in runtime.header.iter().enumerate() {
+                    addresses.push(format!("h{column}"));
+                    highlights.push(cell.read(cx).table_axis_highlight);
+                }
+                for (row_index, row) in runtime.rows.iter().enumerate() {
+                    for (column, cell) in row.iter().enumerate() {
+                        addresses.push(format!("r{row_index}c{column}"));
+                        highlights.push(cell.read(cx).table_axis_highlight);
+                    }
+                }
+                (highlights, addresses)
+            })
+    };
+    let describe = |highlights: &[TableAxisHighlight], addresses: &[String]| -> String {
+        addresses
+            .iter()
+            .zip(highlights.iter())
+            .map(|(address, highlight)| format!("{address}={highlight:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let describe_cross = |cross: Option<super::CrossBlockSelection>| -> String {
+        match cross {
+            Some(cross) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                cross.anchor.entity_id,
+                cross.anchor.offset,
+                cross.focus.entity_id,
+                cross.focus.offset
+            ),
+            None => "None".to_string(),
+        }
+    };
+
+    // Phase 1: baseline. No cross-block selection exists yet, so every cell
+    // highlight must read as None.
+    let (highlights, addresses) = collect_highlights(cx);
+    let measured = describe(&highlights, &addresses);
+    println!("phase 1 baseline highlights: [{measured}]");
+    assert_eq!(
+        highlights.len(),
+        4,
+        "phase 1: fixture must expose 2 header + 2 body cells, got {} at {:?}",
+        highlights.len(),
+        addresses
+    );
+    assert!(
+        highlights
+            .iter()
+            .all(|highlight| *highlight == TableAxisHighlight::None),
+        "phase 1: baseline cell highlights must all be None; measured=[{measured}], layout=\n{layout}"
+    );
+
+    // Phase 2: first Shift+Down. The head must land on the table container at
+    // offset 0, and every cell highlight must flip to Selected.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    let cross_desc = describe_cross(cross);
+    let (highlights, addresses) = collect_highlights(cx);
+    let measured = describe(&highlights, &addresses);
+    println!("phase 2 highlights after first shift-down: [{measured}]");
+    assert!(
+        cross.is_some(),
+        "phase 2: first shift-down must establish a cross-block selection; cross={cross_desc}, highlights=[{measured}], layout=\n{layout}"
+    );
+    let cross = cross.expect("phase 2: cross-block selection must exist (asserted above)");
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (table_id, 0),
+        "phase 2: focus must be the table container at offset 0; measured=({:?}, {}), cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    assert!(
+        highlights
+            .iter()
+            .all(|highlight| *highlight == TableAxisHighlight::Selected),
+        "phase 2: every cell highlight must be Selected while the table is covered; measured=[{measured}], cross={cross_desc}, layout=\n{layout}"
+    );
+
+    // Phase 3: second Shift+Down. The head must advance past the table onto the
+    // third visible block ("after") at offset 0, and the table must STAY
+    // Selected because the selection still covers it.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    let cross_desc = describe_cross(cross);
+    let (highlights, addresses) = collect_highlights(cx);
+    let measured = describe(&highlights, &addresses);
+    println!("phase 3 highlights after second shift-down: [{measured}]");
+    assert!(
+        cross.is_some(),
+        "phase 3: cross-block selection must survive the second shift-down; cross={cross_desc}, highlights=[{measured}], layout=\n{layout}"
+    );
+    let cross = cross.expect("phase 3: cross-block selection must exist (asserted above)");
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block2_id, 0),
+        "phase 3: focus must be the third visible block at offset 0; measured=({:?}, {}), expected=({block2_id:?}, 0), cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    assert!(
+        highlights
+            .iter()
+            .all(|highlight| *highlight == TableAxisHighlight::Selected),
+        "phase 3: cell highlights must stay Selected while the head is past the covered table; measured=[{measured}], cross={cross_desc}, layout=\n{layout}"
+    );
+
+    // Phase 4: Shift+Up. The head must return to the table container, and the
+    // cells must stay Selected because the table is still covered.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    let cross_desc = describe_cross(cross);
+    let (highlights, addresses) = collect_highlights(cx);
+    let measured = describe(&highlights, &addresses);
+    println!("phase 4 highlights after shift-up: [{measured}]");
+    assert!(
+        cross.is_some(),
+        "phase 4: cross-block selection must survive shift-up; cross={cross_desc}, highlights=[{measured}], layout=\n{layout}"
+    );
+    let cross = cross.expect("phase 4: cross-block selection must exist (asserted above)");
+    assert_eq!(
+        cross.focus.entity_id, table_id,
+        "phase 4: shift-up must return the focus endpoint to the table container; measured focus=({:?}, {}), table container={table_id:?}, cross={cross_desc}, highlights=[{measured}], layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    assert!(
+        highlights
+            .iter()
+            .all(|highlight| *highlight == TableAxisHighlight::Selected),
+        "phase 4: cell highlights must stay Selected while the head sits on the table; measured=[{measured}], cross={cross_desc}, layout=\n{layout}"
+    );
+
+    // Phase 5: final Shift+Up. The selection must dissolve and every cell
+    // highlight must return to None.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    let cross_desc = describe_cross(cross);
+    let (highlights, addresses) = collect_highlights(cx);
+    let measured = describe(&highlights, &addresses);
+    println!("phase 5 highlights after final shift-up: [{measured}]");
+    assert!(
+        cross.is_none(),
+        "phase 5: final shift-up must dissolve the cross-block selection; cross={cross_desc}, highlights=[{measured}], layout=\n{layout}"
+    );
+    assert!(
+        highlights
+            .iter()
+            .all(|highlight| *highlight == TableAxisHighlight::None),
+        "phase 5: cell highlights must all return to None; measured=[{measured}], cross={cross_desc}, layout=\n{layout}"
+    );
+}
+
+#[gpui::test]
+async fn select_up_dissolves_cross_block_selection(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "```\nalpha\nbeta\n```\n\nsecond".to_string(),
+            None,
+        )
+    });
+
+    let (block_id, focus_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(blocks.len() >= 2, "the fixture must render two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block_id);
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Extend within the block, then hand off into the second block.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the handoff must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, block_id);
+    assert_eq!(cross.focus.entity_id, focus_id);
+
+    // Stepping back up lands on the anchor block and must collapse the
+    // editor-wide selection back to a plain block-local one.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .is_none(),
+        "returning to the anchor block must dissolve the cross-block selection"
+    );
+
+    let line_starts = editor.read_with(cx, |editor, _| {
+        let block = editor.document.block_entity_by_id(block_id).unwrap();
+        block.read_with(cx, |block, _| vertical_selection_line_starts(block.display_text()))
+    });
+
+    let block =
+        editor.read_with(cx, |editor, _| editor.document.block_entity_by_id(block_id).unwrap());
+    let (selected_range, reversed, editor_range, active) =
+        block.read_with(cx, |block, _| {
+            (
+                block.selected_range.clone(),
+                block.selection_reversed,
+                block.editor_selection_range.clone(),
+                block.cross_block_selection_active,
+            )
+        });
+    assert_eq!(
+        selected_range,
+        0..line_starts[1],
+        "the anchor block must keep a block-local selection from the anchor to the focus offset, lines {line_starts:?}"
+    );
+    assert!(
+        !reversed,
+        "the dissolved selection must stay forward from the anchor"
+    );
+    assert!(
+        editor_range.is_none(),
+        "no editor-owned projection may survive the dissolve"
+    );
+    assert!(
+        !active,
+        "the anchor block must release the editor-owned selection flag"
+    );
+
+    editor.read_with(cx, |editor, _| {
+        let focus_block = editor.document.block_entity_by_id(focus_id).unwrap();
+        focus_block.read_with(cx, |block, _| {
+            assert!(
+                !block.cross_block_selection_active,
+                "the focus block must also release the editor-owned selection flag"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+async fn rendered_heading_home_end_target_current_visual_row(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "# Alpha beta gamma delta\n\nSecond paragraph with enough words to be a separate block.\n".to_string(),
+            None,
+        )
+    });
+
+    let (heading_id, display_text) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 2, "the fixture must render two blocks");
+        let heading = &blocks[0].entity;
+        (
+            heading.entity_id(),
+            heading.read_with(cx, |block, _| {
+                assert!(
+                    matches!(block.kind(), BlockKind::Heading { level: 1 }),
+                    "the first block must be the level-1 heading"
+                );
+                block.display_text().to_string()
+            }),
+        )
+    });
+    assert_eq!(
+        display_text,
+        "Alpha beta gamma delta",
+        "the rendered heading must project its display text without the marker"
+    );
+
+    let heading = editor.read_with(cx, |editor, _| {
+        editor.document.block_entity_by_id(heading_id).unwrap()
+    });
+    editor.update(cx, |editor, _| editor.focus_block(heading_id));
+    heading.update(cx, |block, cx| block.move_to(6, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = heading.read_with(cx, |b, _| b.selected_range.clone());
+    assert_eq!(
+        selected,
+        0..0,
+        "Home in a rendered heading must target the current visual row start"
+    );
+
+    heading.update(cx, |block, cx| block.move_to(6, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = heading.read_with(cx, |b, _| b.selected_range.clone());
+    assert_eq!(
+        selected,
+        display_text.len()..display_text.len(),
+        "End in a rendered heading must target the current visual row end"
+    );
+}
+
+#[gpui::test]
+async fn source_mode_home_end_target_visible_row_not_block_bounds(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let source = format!("{}\n\nSecond line.", "word ".repeat(200));
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, source.clone(), None)
+    });
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    let block = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            !blocks.is_empty(),
+            "source mode must keep the document visible"
+        );
+        blocks[0].entity.clone()
+    });
+    let block_id = block.entity_id();
+    editor.update(cx, |editor, _| editor.focus_block(block_id));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // The discriminator: without a populated layout the visual-row path falls
+    // back to hard-line targets and this test cannot tell which path fired.
+    let row_offsets = block.read_with(cx, |b, _| {
+        let layout = b
+            .last_layout
+            .as_ref()
+            .expect("source mode populates last_layout");
+        assert!(
+            !layout.is_empty(),
+            "source mode must shape at least one layout line"
+        );
+        shaped_row_offsets(&layout[0])
+    });
+    assert!(
+        row_offsets.len() >= 4,
+        "the fixture must wrap into at least three visual rows, got {row_offsets:?}"
+    );
+
+    let caret = row_offsets[1] + 3;
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |b, _| b.selected_range.clone());
+    assert_eq!(
+        selected,
+        row_offsets[1]..row_offsets[1],
+        "Home inside a wrapped source row must target the visual row start, not the hard line or block start (got {selected:?}, rows {row_offsets:?})"
+    );
+
+    block.update(cx, |block, cx| block.move_to(caret, cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let selected = block.read_with(cx, |b, _| b.selected_range.clone());
+    assert_eq!(
+        selected,
+        row_offsets[2]..row_offsets[2],
+        "End inside a wrapped source row must target the visual row end, not the hard line end (got {selected:?}, rows {row_offsets:?})"
+    );
+}
+
+#[gpui::test]
+async fn shift_arrows_extend_cross_block_selection_instead_of_resetting(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "First paragraph text.\n\nSecond paragraph text.\n".to_string(),
+            None,
+        )
+    });
+
+    let (first_id, second_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 2, "the fixture must render two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(second_id);
+        let second = editor.document.block_entity_by_id(second_id).unwrap();
+        second.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-up from the block edge must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, second_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(cross.focus.entity_id, first_id);
+    assert_eq!(cross.focus.offset, 0);
+
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-right must extend the cross-block selection, not reset it (observed: cross_block_selection is None)");
+    assert_eq!(
+        cross.anchor.entity_id,
+        second_id,
+        "shift-right must not move the anchor"
+    );
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "shift-right must not move the anchor offset"
+    );
+    assert_eq!(
+        cross.focus.entity_id, first_id,
+        "shift-right must keep the head in the focus block"
+    );
+    assert_eq!(
+        cross.focus.offset, 1,
+        "shift-right must grow the head by exactly one grapheme"
+    );
+
+    cx.simulate_keystrokes("shift-left");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-left must shrink the cross-block selection, not reset it");
+    assert_eq!(
+        cross.anchor.entity_id,
+        second_id,
+        "shift-left must not move the anchor"
+    );
+    assert_eq!(
+        cross.focus.entity_id, first_id,
+        "shift-left must keep the head in the focus block"
+    );
+    assert_eq!(
+        cross.focus.offset, 0,
+        "shift-left must shrink the head back to the anchor edge"
+    );
+
+    cx.simulate_keystrokes("right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .is_none(),
+        "a plain right arrow must collapse the cross-block selection"
+    );
+}
+
+#[gpui::test]
+async fn shift_home_at_block_edge_extends_cross_block_selection(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "First paragraph text.\n\nSecond paragraph text.\n".to_string(),
+            None,
+        )
+    });
+
+    let (first_id, second_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 2, "the fixture must render two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(second_id);
+        let second = editor.document.block_entity_by_id(second_id).unwrap();
+        second.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-up from the block edge must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, second_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(cross.focus.entity_id, first_id);
+    assert_eq!(cross.focus.offset, 0);
+
+    // The head sits on the first visible block's start edge, so Shift+Home
+    // has nowhere further to travel: the cross-block selection must survive
+    // the keystroke untouched instead of being reset by the block-side
+    // handler. Pre-fix this relinquished the selection (observed: None).
+    cx.simulate_keystrokes("shift-home");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect(
+            "shift-home with the head on the first block's start edge must keep the cross-block selection (observed: None, the block handler reset it)",
+        );
+    assert_eq!(
+        cross.anchor.entity_id,
+        second_id,
+        "shift-home must not move the anchor"
+    );
+    assert_eq!(
+        cross.anchor.offset,
+        0,
+        "shift-home must not move the anchor offset"
+    );
+    assert_eq!(
+        cross.focus.entity_id, first_id,
+        "shift-home with no previous visible block must keep the head in the first block"
+    );
+    assert_eq!(
+        cross.focus.offset,
+        0,
+        "shift-home with the head already at the start edge must not move the head"
+    );
+}
+
+#[gpui::test]
+async fn shift_end_at_block_edge_extends_cross_block_selection(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "One.\n\nTwo.\n".to_string(), None)
+    });
+
+    let (first_id, second_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 2, "the fixture must render two blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+        )
+    });
+
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(second_id);
+        let second = editor.document.block_entity_by_id(second_id).unwrap();
+        second.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-up from the block edge must establish a cross-block selection");
+    assert_eq!(cross.anchor.entity_id, second_id);
+    assert_eq!(cross.anchor.offset, 0);
+    assert_eq!(cross.focus.entity_id, first_id);
+    assert_eq!(cross.focus.offset, 0);
+
+    let first_len = editor
+        .read_with(cx, |editor, cx| {
+            editor
+                .document
+                .block_entity_by_id(first_id)
+                .unwrap()
+                .read(cx)
+                .visible_len()
+        });
+
+    // Shift+End from the cross-selection head must extend to the first
+    // visual row's end instead of resetting the selection. Pre-fix the
+    // block-side handler relinquished the cross-block selection (observed:
+    // None); post-fix the head grows to the row edge inside the same block.
+    cx.simulate_keystrokes("shift-end");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect(
+            "shift-end must extend the cross-block selection, not reset it (observed: cross_block_selection is None)",
+        );
+    assert_eq!(
+        cross.anchor.entity_id,
+        second_id,
+        "shift-end must not move the anchor"
+    );
+    assert_eq!(
+        cross.anchor.offset,
+        0,
+        "shift-end must not move the anchor offset"
+    );
+    assert_eq!(
+        cross.focus.entity_id, first_id,
+        "shift-end must keep the head in the focus block"
+    );
+    assert_eq!(
+        cross.focus.offset,
+        first_len,
+        "shift-end must extend the head to the end of the first visual row (row length {first_len})"
+    );
+}
+
+#[gpui::test]
+async fn first_load_down_arrow_moves_one_visual_row(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "# Title\n\nBody second paragraph here\n\nThird paragraph here\n".to_string(),
+            None,
+        )
+    });
+
+    let (first_id, second_id, third_id) = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(blocks.len(), 3, "the fixture must render three blocks");
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+
+    // Real load path: no explicit focus_block or move_to. The first frames
+    // must apply the queued focus and shape the layout before any key lands.
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (active_id, heading_selected) = editor.read_with(cx, |editor, _| {
+        let heading = editor.document.block_entity_by_id(first_id).unwrap();
+        (
+            editor.active_entity_id,
+            heading.read_with(cx, |b, _| b.selected_range.clone()),
+        )
+    });
+    assert_eq!(
+        active_id,
+        Some(first_id),
+        "the load path must queue focus on the first block"
+    );
+    assert_eq!(
+        heading_selected,
+        0..0,
+        "the load path must place the caret at the start of the first block"
+    );
+
+    cx.simulate_keystrokes("down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (active_id, heading_selected, body_selected) = editor.read_with(cx, |editor, _| {
+        let heading = editor.document.block_entity_by_id(first_id).unwrap();
+        let body = editor.document.block_entity_by_id(second_id).unwrap();
+        (
+            editor.active_entity_id,
+            heading.read_with(cx, |b, _| b.selected_range.clone()),
+            body.read_with(cx, |b, _| b.selected_range.clone()),
+        )
+    });
+    assert_ne!(
+        heading_selected,
+        5..5,
+        "the first Down must not park the heading caret at the heading line end"
+    );
+    assert_eq!(
+        heading_selected,
+        0..0,
+        "the heading caret must stay put once the first Down leaves it"
+    );
+    assert_eq!(
+        active_id,
+        Some(second_id),
+        "the first Down must move one visual row down into the body paragraph"
+    );
+    assert_eq!(
+        body_selected,
+        0..0,
+        "the landing caret must be on the first visual row of the body paragraph"
+    );
+
+    cx.simulate_keystrokes("down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (active_id, _body_selected, third_selected) = editor.read_with(cx, |editor, _| {
+        let body = editor.document.block_entity_by_id(second_id).unwrap();
+        let third = editor.document.block_entity_by_id(third_id).unwrap();
+        (
+            editor.active_entity_id,
+            body.read_with(cx, |b, _| b.selected_range.clone()),
+            third.read_with(cx, |b, _| b.selected_range.clone()),
+        )
+    });
+    assert_eq!(
+        active_id,
+        Some(third_id),
+        "the second Down must move one visual row further into the third paragraph"
+    );
+    assert_eq!(
+        third_selected,
+        0..0,
+        "the landing caret must be on the first visual row of the third paragraph"
+    );
+}
+
+#[gpui::test]
+async fn source_mode_selection_over_markup_stays_selected_in_rendered(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let markdown = "```rust\nalpha one\nbeta two\n```".to_string();
+    // Content offsets derived from the fixture text, not hand arithmetic:
+    // `content_start` is where `alpha one` begins in the source, and
+    // `block_end` is past the closing fence.
+    let content_start = markdown.find("alpha one").expect("fixture content");
+    let content_end = content_start + "alpha one".len();
+    let block_end = markdown.len();
+    // A byte inside the opener fence's info string: markup the code-block
+    // content mapping drops, so a selection starting here is non-exact.
+    let info_inside = 2usize;
+
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Phase A: source selection from the opener fence through `alpha one`.
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+        let source = editor.document.first_root().expect("source root").clone();
+        source.update(cx, |block, _cx| {
+            block.selected_range = 0..content_end;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        let range = block.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the source selection over the opener fence must stay selected in rendered mode, \
+             but it collapsed to {range:?}"
+        );
+        let display = block.display_text();
+        assert_eq!(
+            &display[range.start..range.end],
+            "alpha one",
+            "the rendered selection for source span 0..{content_end} must cover exactly \
+             `alpha one` (measured slice: {:?}, range {range:?})",
+            &display[range.start.min(display.len())..range.end.min(display.len())]
+        );
+    });
+
+    // Phase B: source selection from inside the info string through the
+    // closing fence.
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+        let source = editor.document.first_root().expect("source root").clone();
+        source.update(cx, |block, _cx| {
+            block.selected_range = info_inside..block_end;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        let range = block.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the source selection starting inside the info string must stay selected in \
+             rendered mode, but it collapsed to {range:?}"
+        );
+        let display = block.display_text();
+        assert_eq!(
+            &display[range.start..range.end],
+            "alpha one\nbeta two",
+            "the rendered selection for source span {info_inside}..{block_end} must cover \
+             both content lines (measured slice: {:?}, range {range:?})",
+            &display[range.start.min(display.len())..range.end.min(display.len())]
+        );
+    });
+}
+
+#[gpui::test]
+async fn rendered_selection_round_trip_is_stable_across_markup(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = "```rust\nalpha one\nbeta two\n```".to_string();
+    let head_len = "alpha one".len();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let captured = editor.update(cx, |editor, cx| {
+        let target = editor.document.visible_blocks()[0].entity.clone();
+        target.update(cx, |block, _cx| {
+            block.selected_range = 0..head_len;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(target.entity_id());
+        let block = target.read(cx);
+        (block.selected_range.clone(), block.selection_reversed)
+    });
+    assert_eq!(captured.0, 0..head_len);
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    // Rendered -> Source -> Rendered round trip.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+
+    editor.read_with(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        assert_eq!(
+            block.selected_range,
+            captured.0,
+            "the rendered selection must survive the Source round trip byte-for-byte"
+        );
+        assert_eq!(
+            block.selection_reversed, captured.1,
+            "the selection direction must survive the Source round trip"
+        );
+        let range = block.selected_range.clone();
+        let display = block.display_text();
+        assert_eq!(
+            &display[range.start..range.end],
+            "alpha one",
+            "the restored selection must still cover `alpha one`"
+        );
+    });
+}
+
+#[gpui::test]
+async fn reversed_selection_direction_survives_both_directions(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = "```rust\nalpha one\nbeta two\n```".to_string();
+    let block_end = markdown.len();
+    // `alpha one` in rendered content coordinates: the code block's
+    // `display_text()` carries neither the opener fence nor the info string,
+    // so the phrase starts at content offset 0.
+    let alpha_one_end = "alpha one".len();
+
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // (a) Rendered -> Source with a reversed selection.
+    editor.update(cx, |editor, cx| {
+        let target = editor.document.visible_blocks()[0].entity.clone();
+        target.update(cx, |block, _cx| {
+            block.selected_range = 0..alpha_one_end;
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(target.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the reversed rendered selection must survive the toggle to Source, got {range:?}"
+        );
+        assert_eq!(
+            &source.display_text()[range.start..range.end],
+            "alpha one",
+            "the source selection must cover `alpha one`"
+        );
+        assert!(
+            source.selection_reversed,
+            "the reversed direction must survive Rendered -> Source"
+        );
+    });
+
+    // (b) Source -> Rendered with a reversed selection starting inside the
+    // info string: the discriminating direction.
+    editor.update(cx, |editor, cx| {
+        let source = editor.document.first_root().expect("source root").clone();
+        source.update(cx, |block, _cx| {
+            block.selected_range = 2..block_end;
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        let block = editor.document.visible_blocks()[0].entity.read(cx);
+        let range = block.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the reversed source selection over dropped markup must stay selected in \
+             rendered mode, but it collapsed to {range:?}"
+        );
+        let display = block.display_text();
+        assert_eq!(
+            &display[range.start..range.end],
+            "alpha one\nbeta two",
+            "the rendered selection must cover both content lines (measured slice: {:?}, \
+             range {range:?})",
+            &display[range.start.min(display.len())..range.end.min(display.len())]
+        );
+        assert!(
+            block.selection_reversed,
+            "the reversed direction must survive the discriminating Source -> Rendered toggle"
+        );
+    });
+}
+
+#[gpui::test]
+async fn caret_selection_and_scroll_sync_together(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    // Same fixture as `view_mode_switch_preserves_top_of_viewport_anchor`: long
+    // enough that rendered and source layouts have very different heights.
+    let markdown = (0..200)
+        .map(|index| format!("paragraph number {index}\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Scroll a mounted block below the fold up to the viewport top.
+    let target_id = editor.update(cx, |editor, cx| {
+        let viewport = editor.scroll_handle.bounds();
+        let target = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .find(|visible| {
+                visible
+                    .entity
+                    .read(cx)
+                    .last_bounds
+                    .is_some_and(|bounds| {
+                        bounds.top() > viewport.top() + viewport.size.height * 0.5
+                            && bounds.top() < viewport.top() + viewport.size.height
+                    })
+            })
+            .map(|visible| visible.entity.clone())
+            .expect("a mounted block below the fold");
+        let bounds = target.read(cx).last_bounds.expect("target is mounted");
+        let current_y = editor.scroll_handle.offset().y;
+        editor.scroll_handle.set_offset(gpui::point(
+            gpui::px(0.0),
+            current_y + (viewport.top() - bounds.top()),
+        ));
+        target.entity_id()
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let target_source_start = editor.update(cx, |editor, cx| {
+        editor
+            .build_source_target_mappings(cx)
+            .into_iter()
+            .find(|mapping| mapping.entity.entity_id() == target_id)
+            .expect("target block has a source mapping")
+            .full_source_range
+            .start
+    });
+    let rendered_anchor =
+        editor.update(cx, |editor, cx| editor.top_of_viewport_source_offset(cx));
+    assert_eq!(
+        rendered_anchor, target_source_start,
+        "precondition: the target paragraph starts at the viewport top"
+    );
+
+    // Caret at the end of the first three visible characters, then a reversed
+    // non-empty selection over those same characters ("par").
+    editor.update(cx, |editor, cx| {
+        let target = editor
+            .document
+            .block_entity_by_id(target_id)
+            .expect("target still mounted");
+        editor.focus_block(target.entity_id());
+        target.update(cx, |block, _cx| {
+            block.selected_range = 3..3;
+        });
+        target.update(cx, |block, _cx| {
+            block.selected_range = 0..3;
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(target.entity_id());
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // `focus_block` arms `pending_scroll_active_block_into_view`, so the
+    // caret-follow pass may legitimately reposition the viewport after the
+    // precondition assert. Capture the anchor as it actually stands at toggle
+    // time, together with the target block's bounds, and verify the target is
+    // really visible so the captured anchor is legitimate rather than
+    // off-screen.
+    let (anchor_at_toggle, target_bounds, viewport) = editor.update(cx, |editor, cx| {
+        let anchor_at_toggle = editor.top_of_viewport_source_offset(cx);
+        let target = editor
+            .document
+            .block_entity_by_id(target_id)
+            .expect("target still mounted at toggle time");
+        let target_bounds = target.read(cx).last_bounds.expect("target is mounted");
+        let viewport = editor.scroll_handle.bounds();
+        (anchor_at_toggle, target_bounds, viewport)
+    });
+    assert!(
+        viewport.top() <= target_bounds.top() && target_bounds.top() < viewport.bottom(),
+        "the target paragraph must be visible at toggle time for the captured anchor to \
+         be legitimate: target top {:?}, viewport {:?}",
+        target_bounds.top(),
+        viewport
+    );
+    assert!(
+        target_bounds.bottom() > viewport.top(),
+        "the target paragraph must not end above the viewport at toggle time: target \
+         bottom {:?}, viewport {:?}",
+        target_bounds.bottom(),
+        viewport
+    );
+
+    // Rendered -> Source: anchor, selection bytes, and direction must sync.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+        let anchor = editor.top_of_viewport_source_offset(cx);
+        assert_eq!(
+            anchor, anchor_at_toggle,
+            "the top-of-viewport anchor must survive Rendered -> Source \
+             (anchor_at_toggle: {anchor_at_toggle}, target_source_start: \
+             {target_source_start}, measured after toggle: {anchor})"
+        );
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the caret selection must survive the toggle to Source as a selection, got {range:?}"
+        );
+        assert_eq!(
+            &source.display_text()[range.start..range.end],
+            "par",
+            "the source selection must cover the canonical mapped bytes of the first three \
+             visible characters"
+        );
+        assert!(
+            source.selection_reversed,
+            "the reversed direction must survive the toggle to Source"
+        );
+    });
+
+    // Source -> Rendered: anchor, selection, and direction all restored.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.view_mode, ViewMode::Rendered));
+        let anchor = editor.top_of_viewport_source_offset(cx);
+        assert_eq!(
+            anchor, anchor_at_toggle,
+            "the round trip must land on the same top-of-viewport anchor \
+             (anchor_at_toggle: {anchor_at_toggle}, measured after round trip: {anchor})"
+        );
+        let active_id = editor.active_entity_id.expect("selection sets an active block");
+        let target = editor
+            .document
+            .block_entity_by_id(active_id)
+            .expect("active block exists");
+        let range = target.read(cx).selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the selection must be restored as a selection after the round trip, got {range:?}"
+        );
+        let display = target.read(cx).display_text();
+        assert_eq!(
+            &display[range.start..range.end],
+            "par",
+            "the restored selection must cover the same visible characters"
+        );
+        assert!(
+            target.read(cx).selection_reversed,
+            "the reversed direction must survive the round trip"
+        );
+    });
+}
+
+/// Long enough that a single page step lands well inside the document rather
+/// than clamping at either end.
+fn page_key_markdown() -> String {
+    (0..60)
+        .map(|index| format!("## Section {index}\n\nParagraph body for section {index}.\n"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn page_key_px(value: gpui::Pixels) -> f32 {
+    value.into()
+}
+
+/// Reads everything one page step has to move: the caret's block-local offset,
+/// the painted top of the row the caret sits on, the vertical scroll offset, and
+/// the measured viewport height.
+///
+/// The row is in window space (it comes from the block's own `last_bounds`), and
+/// the scroll offset goes negative once the document has been scrolled down, so
+/// the row's document-space position is `row - scroll_offset`.
+fn page_key_snapshot(editor: &Editor, cx: &gpui::App) -> (Option<usize>, Option<f32>, f32, f32) {
+    let scroll_y = page_key_px(editor.scroll_handle.offset().y);
+    let viewport_height = page_key_px(editor.scroll_handle.bounds().size.height);
+    let Some(block) = editor
+        .active_entity_id
+        .and_then(|entity_id| editor.focusable_entity_by_id(entity_id))
+    else {
+        return (None, None, scroll_y, viewport_height);
+    };
+    let block = block.read(cx);
+    let Some(bounds) = block.last_bounds else {
+        return (None, None, scroll_y, viewport_height);
+    };
+    let Some(layout) = block.last_layout.as_ref() else {
+        return (None, None, scroll_y, viewport_height);
+    };
+    let ranges = super::events::page_hard_line_ranges(&block.display_text());
+    let line_index =
+        super::events::page_line_index_for_offset(&ranges, block.cursor_offset());
+    let row_heights: f32 = layout
+        .iter()
+        .take(line_index)
+        .map(|line| page_key_px(line.size(block.last_line_height).height))
+        .sum();
+    (
+        Some(block.cursor_offset()),
+        Some(page_key_px(bounds.top() + gpui::px(row_heights))),
+        scroll_y,
+        viewport_height,
+    )
+}
+
+/// Parks the caret at the very start of the document so every page step in these
+/// tests shares one measured origin.
+fn focus_page_key_caret(editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext) {
+    editor.update(cx, |editor, cx| {
+        let first = editor.document.visible_blocks()[0].entity.clone();
+        first.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+        editor.focus_block(first.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+}
+
+#[gpui::test]
+async fn page_key_down_then_up_round_trips(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_markdown();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    focus_page_key_caret(&editor, cx);
+
+    let (start_offset, start_row, start_scroll, viewport) = editor.read_with(cx, page_key_snapshot);
+    assert!(
+        viewport > 0.0,
+        "a page step needs a measured viewport, got height {viewport}"
+    );
+    let start_row = start_row.expect("the caret must start on a measured row");
+    assert_eq!(
+        start_offset,
+        Some(0),
+        "the caret must start at the document start, offset {start_offset:?}"
+    );
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+    let (down_offset, down_row, down_scroll, _) = editor.read_with(cx, page_key_snapshot);
+
+    // A scroll-only page would leave the caret on the block it started on. The
+    // block-local offset is not comparable across blocks (a page lands on the
+    // start of a row, which is offset 0), so the travel is measured in document
+    // space: the window-space row minus the scroll offset.
+    assert!(
+        down_offset.is_some(),
+        "PageDown must land the caret on a measured offset, got {down_offset:?}"
+    );
+    let down_row = down_row.expect("PageDown left the caret without a measured row");
+    let scrolled = start_scroll - down_scroll;
+    // The upper bound carries the same slack as the lower one: the frame after
+    // the step also runs its caret-into-view pass, which settles the caret row
+    // fully inside the viewport a few pixels past the page itself.
+    assert!(
+        scrolled > viewport - 80.0 && scrolled <= viewport + 80.0,
+        "PageDown must scroll about one viewport, viewport {viewport} scrolled {scrolled}"
+    );
+    let travelled_row = (down_row - down_scroll) - (start_row - start_scroll);
+    assert!(
+        travelled_row > viewport - 80.0,
+        "PageDown must move the caret about a page, document row {start_row} -> {down_row} travelled {travelled_row} vs viewport {viewport}"
+    );
+    // The row is already window space, so containment is a direct check.
+    assert!(
+        (0.0..=viewport).contains(&down_row),
+        "the caret row must stay inside the viewport, row {down_row} vs viewport {viewport}"
+    );
+
+    editor.update(cx, |editor, cx| editor.page_step(-1, cx));
+    redraw(cx);
+    let (up_offset, up_row, up_scroll, _) = editor.read_with(cx, page_key_snapshot);
+
+    assert_eq!(
+        up_offset, start_offset,
+        "PageUp must restore the caret offset, {down_offset:?} -> {up_offset:?}"
+    );
+    assert!(
+        up_scroll.abs() <= 1.0,
+        "PageUp must restore the scroll offset, {up_scroll} left after {scrolled} of PageDown"
+    );
+    let up_row = up_row.expect("PageUp left the caret without a measured row");
+    assert!(
+        (up_row - start_row).abs() <= 1.0,
+        "the caret row must come back, {start_row} -> {up_row}"
+    );
+}
+
+/// PageUp pressed mid-document must move the caret roughly one viewport up
+/// instead of jumping to the document top. The block-local caret offset is not
+/// compared across the two landings because every page step lands on a hard-line
+/// start (offset 0), so the offset reads the same at the top and mid-document;
+/// the scroll clamp and document-space travel are what discriminate the cases.
+#[gpui::test]
+async fn page_up_from_mid_document_moves_one_page_up(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_markdown();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    focus_page_key_caret(&editor, cx);
+
+    // Walk the caret three pages down so the PageUp press below starts
+    // mid-document. Every existing page test steps from offset 0, where a clamped
+    // step and a real one-page step are indistinguishable. The tests expose no
+    // scroll setter, so the descent is built from three page_step(1) presses
+    // rather than a direct viewport jump.
+    for _ in 0..3 {
+        editor.update(cx, |editor, cx| editor.page_step(1, cx));
+        redraw(cx);
+    }
+
+    let (_mid_offset, mid_row, mid_scroll, viewport) = editor.read_with(cx, page_key_snapshot);
+    assert!(
+        viewport > 0.0,
+        "a page step needs a measured viewport, got height {viewport}"
+    );
+    let mid_row = mid_row.expect("the caret must sit on a measured row mid-document");
+    // The caret must be genuinely past the first page: the document is scrolled
+    // away from the top and the caret's document-space row is more than one
+    // viewport down.
+    assert!(
+        mid_scroll < 0.0,
+        "the document must be scrolled away from the top before PageUp, scroll {mid_scroll}"
+    );
+    let mid_doc_row = mid_row - mid_scroll;
+    assert!(
+        mid_doc_row > viewport,
+        "the caret must sit past the first page before PageUp, document row {mid_doc_row} vs viewport {viewport}"
+    );
+
+    editor.update(cx, |editor, cx| editor.page_step(-1, cx));
+    redraw(cx);
+    let (_up_offset, up_row, up_scroll, _) = editor.read_with(cx, page_key_snapshot);
+
+    // Document-space travel is the window-space row minus the scroll offset. One
+    // PageUp moves the caret toward the document start, but the travel band is
+    // asymmetric: the step snaps to a row painted in the previous frame, so a
+    // target above the painted window is bounded by the painted margin, and the
+    // caret-into-view pass then re-scrolls the caret into view (the same
+    // settling the round-trip test documents). The magnitude bound is therefore
+    // the overshoot discriminator, while the lower bound only requires the
+    // press to travel a substantial part of a page.
+    let up_row = up_row.expect("PageUp must leave the caret on a measured row");
+    let travelled = (up_row - up_scroll) - (mid_row - mid_scroll);
+    assert!(
+        travelled > -(viewport + 80.0),
+        "PageUp must not travel more than about one viewport up, travelled {travelled} vs viewport {viewport}"
+    );
+    assert!(
+        travelled < -0.5 * viewport,
+        "PageUp must travel a substantial part of a page, travelled {travelled} vs half-viewport {}",
+        -0.5 * viewport
+    );
+    // Overshoot guard: a press that jumps to the document top clamps the scroll
+    // back to zero, while a correct one-page-up from mid-document leaves it
+    // negative.
+    assert!(
+        up_scroll < 0.0,
+        "PageUp must not overshoot to the document top, scroll {up_scroll} after starting at {mid_scroll}"
+    );
+    assert!(
+        (0.0..=viewport).contains(&up_row),
+        "the caret row must stay inside the viewport, row {up_row} vs viewport {viewport}"
+    );
+}
+
+#[gpui::test]
+async fn page_key_collapses_selection(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_markdown();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    focus_page_key_caret(&editor, cx);
+
+    let head_index = editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks();
+        let anchor = visible[0].entity.clone();
+        let head = visible[1].entity.clone();
+        anchor.update(cx, |block, _cx| {
+            block.selected_range = 0..0;
+        });
+        head.update(cx, |block, _cx| {
+            block.selected_range = 0..4;
+        });
+        editor.cross_block_selection = Some(super::CrossBlockSelection {
+            anchor: super::CrossBlockSelectionEndpoint {
+                entity_id: anchor.entity_id(),
+                offset: 0,
+            },
+            focus: super::CrossBlockSelectionEndpoint {
+                entity_id: head.entity_id(),
+                offset: 4,
+            },
+        });
+        editor.active_entity_id = Some(head.entity_id());
+        visible
+            .iter()
+            .position(|block| block.entity.entity_id() == head.entity_id())
+            .expect("head block is visible")
+    });
+    redraw(cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let (after, _, _, _) = editor.read_with(cx, page_key_snapshot);
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            editor.cross_block_selection.is_none(),
+            "PageDown must drop the range, still {:#?}",
+            editor.cross_block_selection
+        );
+        let visible = editor.document.visible_blocks();
+        let head_range = visible[head_index].entity.read(cx).selected_range.clone();
+        assert_eq!(
+            head_range, 4..4,
+            "the old head's range must collapse, left as {head_range:?}"
+        );
+        let landed = editor
+            .active_entity_id
+            .and_then(|entity_id| editor.focusable_entity_by_id(entity_id))
+            .map(|block| {
+                visible
+                    .iter()
+                    .position(|candidate| candidate.entity.entity_id() == block.entity_id())
+                    .expect("landed block is visible")
+            });
+        assert!(
+            landed.is_some_and(|index| index > head_index),
+            "the caret must move past the selected block, landed at block {landed:?} vs head block {head_index}"
+        );
+    });
+    // A page lands on the start of a row, so offset 0 is a legal landing: the
+    // check is that the caret landed on a hard-line start inside the block it
+    // landed in, not on an arbitrary offset.
+    let landed_offset = after.expect("the caret must land on a measured offset");
+    editor.read_with(cx, |editor, cx| {
+        let landed = editor
+            .active_entity_id
+            .and_then(|entity_id| editor.focusable_entity_by_id(entity_id))
+            .expect("the landed block must resolve")
+            .read(cx);
+        let text = landed.display_text();
+        assert!(
+            landed_offset <= text.len(),
+            "the landed offset {landed_offset} must sit inside the block's text"
+        );
+        let ranges = super::events::page_hard_line_ranges(&text);
+        assert!(
+            ranges.iter().any(|range| range.start == landed_offset),
+            "a page lands on a row start, {landed_offset} is not one of {ranges:?}"
+        );
+    });
+}
+
+#[gpui::test]
+async fn page_key_at_document_end_is_inert(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_markdown();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Park the caret on the last row of the last block, which is where a
+    // downward page has nowhere left to go.
+    editor.update(cx, |editor, cx| {
+        let last = editor.document.visible_blocks().last().unwrap().entity.clone();
+        let end = last.read(cx).display_text().len();
+        last.update(cx, |block, block_cx| {
+            block.move_to(end, block_cx);
+        });
+        editor.focus_block(last.entity_id());
+    });
+    redraw(cx);
+    // Scroll to the very end. The offset setter clamps a positive value to the
+    // document top, so the push toward the end has to be negative.
+    editor.update(cx, |editor, cx| {
+        editor.set_vertical_scroll_offset(gpui::px(-1_000_000.0), cx);
+    });
+    redraw(cx);
+
+    let (start_offset, start_row, start_scroll, _) = editor.read_with(cx, page_key_snapshot);
+    let start_offset = start_offset.expect("the caret must be on the last block");
+    assert!(
+        start_scroll < 0.0,
+        "the document must be scrolled to its end before paging, offset {start_scroll}"
+    );
+    for _ in 0..3 {
+        editor.update(cx, |editor, cx| editor.page_step(1, cx));
+        redraw(cx);
+    }
+    let (end_offset, end_row, end_scroll, _) = editor.read_with(cx, page_key_snapshot);
+
+    assert_eq!(
+        end_offset,
+        Some(start_offset),
+        "repeated PageDown at the end must not move the caret, {start_offset} -> {end_offset:?}"
+    );
+    assert!(
+        (end_scroll - start_scroll).abs() <= 1.0,
+        "repeated PageDown at the end must not scroll, {start_scroll} -> {end_scroll}"
+    );
+    let start_row = start_row.expect("the caret must start on a measured row");
+    let end_row = end_row.expect("the caret must still have a measured row at the end");
+    assert!(
+        (end_row - start_row).abs() <= 1.0,
+        "the caret row must not drift at the end, {start_row} -> {end_row}"
+    );
+}
+
+/// Builds a document with a 2-row, 2-column table near the top and enough
+/// outro paragraphs after it that one viewport of travel from any cell in the
+/// table always lands on a measured row past the table.
+fn page_key_table_markdown() -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("Intro paragraph before the table.".to_string());
+    lines.push(
+        "A second intro paragraph so the table starts below the first two rows."
+            .to_string(),
+    );
+    lines.push(String::new());
+    lines.push("| Header | Column |".to_string());
+    lines.push("| --- | --- |".to_string());
+    lines.push("| one | two |".to_string());
+    lines.push("| three | four |".to_string());
+    lines.push(String::new());
+    for index in 0..40 {
+        lines.push(format!("Outro paragraph {index}."));
+        lines.push(String::new());
+    }
+    lines.join("\n")
+}
+
+/// PageDown pressed from inside a focused table cell must move the caret out
+/// of the cell: a cell is a painted row like any other block, and the decline
+/// paths exist for unmeasured viewports and rows the caret already occupies,
+/// not for the table itself.
+#[gpui::test]
+async fn page_key_from_table_cell_escapes_the_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Focus the first data cell of the table. At this scroll position the cell
+    // is already visible, so the paint pass leaves the viewport alone and the
+    // outro paragraphs below fill a full page underneath it.
+    let cell_id = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        let cell = runtime.rows[0][0].clone();
+        editor.focus_block(cell.entity_id());
+        cell.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+        cell.entity_id()
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    let (cell_row, cell_scroll) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let cell = editor
+            .focusable_entity_by_id(cell_id)
+            .expect("the focused cell must be focusable");
+        let bounds = cell
+            .read(cx)
+            .last_bounds
+            .expect("the focused cell must have painted bounds");
+        (page_key_px(bounds.top()), scroll)
+    });
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let active_id = editor.update(cx, |editor, _| editor.active_entity_id);
+    assert!(
+        active_id.is_some() && active_id != Some(cell_id),
+        "PageDown from a table cell must leave the cell, caret still in {active_id:?}"
+    );
+    let (active_row, active_scroll) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let active_id = active_id.expect("the editor must keep an active block");
+        let block = editor
+            .focusable_entity_by_id(active_id)
+            .expect("the landing block must be focusable");
+        let bounds = block
+            .read(cx)
+            .last_bounds
+            .expect("the landing block must have painted bounds");
+        (page_key_px(bounds.top()), scroll)
+    });
+    // Travel is measured in document space (window row minus scroll offset),
+    // the same convention `page_key_snapshot` uses, so the assertion holds
+    // regardless of where the viewport clamp settles the scroll.
+    let travelled = (active_row - active_scroll) - (cell_row - cell_scroll);
+    assert!(
+        travelled > 0.0,
+        "PageDown from a table cell must travel downward in document space, travelled {travelled}"
+    );
+}
+
+/// Focuses the first data cell of the table in [`page_key_table_markdown`],
+/// then records the cell's painted row together with the viewport scroll, so a
+/// page test can measure document-space travel from inside the cell.
+fn page_key_focus_table_cell(
+    editor: &Entity<Editor>,
+    cx: &mut gpui::VisualTestContext,
+) -> (EntityId, f32, f32) {
+    let cell_id = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        let cell = runtime.rows[0][0].clone();
+        editor.focus_block(cell.entity_id());
+        cell.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+        cell.entity_id()
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+    let (cell_row, cell_scroll) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let cell = editor
+            .focusable_entity_by_id(cell_id)
+            .expect("the focused cell must be focusable");
+        let bounds = cell
+            .read(cx)
+            .last_bounds
+            .expect("the focused cell must have painted bounds");
+        (page_key_px(bounds.top()), scroll)
+    });
+    (cell_id, cell_row, cell_scroll)
+}
+
+/// PageUp pressed from inside a focused table cell must move the caret out of
+/// the cell toward the document start, the same escape PageDown gets: the
+/// decline paths never single out the table.
+#[gpui::test]
+async fn page_key_from_table_cell_page_up_escapes_the_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let (cell_id, cell_row, cell_scroll) = page_key_focus_table_cell(&editor, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(-1, cx));
+    redraw(cx);
+
+    let active_id = editor.update(cx, |editor, _| editor.active_entity_id);
+    assert!(
+        active_id.is_some() && active_id != Some(cell_id),
+        "PageUp from a table cell must leave the cell, caret still in {active_id:?}"
+    );
+    let (active_row, active_scroll) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let active_id = active_id.expect("the editor must keep an active block");
+        let block = editor
+            .focusable_entity_by_id(active_id)
+            .expect("the landing block must be focusable");
+        let bounds = block
+            .read(cx)
+            .last_bounds
+            .expect("the landing block must have painted bounds");
+        (page_key_px(bounds.top()), scroll)
+    });
+    // Travel is measured in document space (window row minus scroll offset),
+    // upward for PageUp, so the assertion holds regardless of where the
+    // viewport clamp settles the scroll.
+    let travelled = (active_row - active_scroll) - (cell_row - cell_scroll);
+    assert!(
+        travelled < 0.0,
+        "PageUp from a table cell must travel upward in document space, travelled {travelled}"
+    );
+}
+
+/// Builds a document whose table is taller than one viewport: an intro
+/// paragraph, a header plus 40 body rows, then enough short outro paragraphs
+/// to fill a page below the table. Paging from inside the table must walk
+/// the cell rows, not stall on the caret's own row.
+fn page_key_tall_table_markdown() -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("Intro paragraph before the tall table.".to_string());
+    lines.push(String::new());
+    lines.push("| Header | Column |".to_string());
+    lines.push("| --- | --- |".to_string());
+    for index in 0..40 {
+        lines.push(format!("| cell {index} | data {index} |"));
+    }
+    lines.push(String::new());
+    for index in 0..10 {
+        lines.push(format!("Outro paragraph {index}."));
+        lines.push(String::new());
+    }
+    lines.join("\n")
+}
+
+/// Focuses the cell at `row`/`column` of the document's first table, redraws
+/// until it has painted bounds, and records its painted top together with the
+/// viewport scroll, the same document-space convention
+/// [`page_key_focus_table_cell`] uses.
+fn page_key_focus_table_cell_at(
+    editor: &Entity<Editor>,
+    row: usize,
+    column: usize,
+    cx: &mut gpui::VisualTestContext,
+) -> (EntityId, f32, f32) {
+    let cell_id = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        let cell = runtime.rows[row][column].clone();
+        editor.focus_block(cell.entity_id());
+        cell.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+        cell.entity_id()
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let (cell_row, cell_scroll) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let block = editor
+            .focusable_entity_by_id(cell_id)
+            .expect("the focused cell must be focusable");
+        let bounds = block
+            .read(cx)
+            .last_bounds
+            .expect("the focused cell must have painted bounds");
+        (page_key_px(bounds.top()), scroll)
+    });
+    (cell_id, cell_row, cell_scroll)
+}
+
+/// Records the current landing after a page step: the active entity, the
+/// `outer_index` of its selection row (`None` when it is not a selection row),
+/// its painted row top, and the viewport scroll.
+fn page_key_landing_after_step(
+    editor: &Entity<Editor>,
+    cx: &mut gpui::VisualTestContext,
+) -> (EntityId, Option<usize>, f32, f32) {
+    editor.read_with(cx, |editor, cx| {
+        let active_id = editor
+            .active_entity_id
+            .expect("the editor must keep an active block");
+        let rows = editor.selection_rows(cx);
+        let outer_index = editor
+            .selection_row_index_of(&rows, active_id)
+            .map(|index| rows[index].outer_index);
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let block = editor
+            .focusable_entity_by_id(active_id)
+            .expect("the landing block must be focusable");
+        let bounds = block
+            .read(cx)
+            .last_bounds
+            .expect("the landing block must have painted bounds");
+        (active_id, outer_index, page_key_px(bounds.top()), scroll)
+    })
+}
+
+/// Index of the table block in the visible block order, the `outer_index`
+/// every cell row of that table shares.
+fn page_key_table_outer_index(editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext) -> usize {
+    editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .visible_blocks()
+            .iter()
+            .position(|visible| visible.entity.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document")
+    })
+}
+
+/// PageDown inside a table taller than one viewport must land on a later cell
+/// of the same table, and a second press must keep walking instead of stalling
+/// on the row the caret already occupies.
+#[gpui::test]
+async fn page_key_down_inside_tall_table_lands_on_a_later_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_tall_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let table_outer_index = page_key_table_outer_index(&editor, cx);
+    let (cell_id, cell_row, cell_scroll) = page_key_focus_table_cell(&editor, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let (first_id, first_outer, first_row, first_scroll) =
+        page_key_landing_after_step(&editor, cx);
+    assert_ne!(
+        first_id, cell_id,
+        "PageDown from a table cell must move off the origin cell, still in {first_id:?}"
+    );
+    assert_eq!(
+        first_outer, Some(table_outer_index),
+        "the first PageDown must land on a cell of the same table, outer_index {first_outer:?}"
+    );
+    // Travel is measured in document space (row minus scroll offset), so the
+    // assertion holds regardless of where the viewport clamp settles the scroll.
+    let first_travelled = (first_row - first_scroll) - (cell_row - cell_scroll);
+    assert!(
+        first_travelled > 0.0,
+        "the first PageDown must travel downward in document space, travelled {first_travelled}"
+    );
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let (second_id, _second_outer, second_row, second_scroll) =
+        page_key_landing_after_step(&editor, cx);
+    assert_ne!(
+        second_id, first_id,
+        "a second PageDown inside a tall table must not stall on the first landing"
+    );
+    let second_travelled = (second_row - second_scroll) - (first_row - first_scroll);
+    assert!(
+        second_travelled > 0.0,
+        "the second PageDown must travel downward in document space, travelled {second_travelled}"
+    );
+}
+
+/// PageUp inside a table taller than one viewport must land on an earlier cell
+/// of the same table, mirroring the PageDown walk.
+#[gpui::test]
+async fn page_key_up_inside_tall_table_lands_on_an_earlier_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_tall_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let table_outer_index = page_key_table_outer_index(&editor, cx);
+    // Caret near the bottom of the table: one page up from there still lands
+    // on a cell of the same table.
+    let (cell_id, cell_row, cell_scroll) = page_key_focus_table_cell_at(&editor, 39, 0, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(-1, cx));
+    redraw(cx);
+
+    let (active_id, outer_index, active_row, active_scroll) =
+        page_key_landing_after_step(&editor, cx);
+    assert_ne!(
+        active_id, cell_id,
+        "PageUp from a lower table cell must move off the origin cell, still in {active_id:?}"
+    );
+    assert_eq!(
+        outer_index, Some(table_outer_index),
+        "the PageUp must land on a cell of the same table, outer_index {outer_index:?}"
+    );
+    let travelled = (active_row - active_scroll) - (cell_row - cell_scroll);
+    assert!(
+        travelled < 0.0,
+        "PageUp inside a tall table must travel upward in document space, travelled {travelled}"
+    );
+}
+
+/// Builds the fixture for the vertical-selection repros: a lead paragraph, a
+/// 2-column table with four body rows, and a trailing paragraph. Short real
+/// lines, matching the page_key table fixture style.
+fn vertical_selection_table_markdown() -> String {
+    concat!(
+        "Lead paragraph before the table.\n",
+        "\n",
+        "| Header | Column |\n",
+        "| --- | --- |\n",
+        "| alpha cell | alpha data |\n",
+        "| beta cell | beta data |\n",
+        "| gamma cell | gamma data |\n",
+        "| delta cell | delta data |\n",
+        "\n",
+        "Trailing paragraph after the table."
+    )
+    .to_string()
+}
+
+/// Returns the entity ids of every rendered table row, header row first, in
+/// visual order, so a test can check which table cell holds the caret.
+fn vertical_selection_table_cell_rows(
+    editor: &Entity<Editor>,
+    cx: &mut gpui::VisualTestContext,
+) -> Vec<Vec<EntityId>> {
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        runtime
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|cell| cell.entity_id()).collect())
+            .collect()
+    })
+}
+
+/// Fail-first reproduction: one Shift+Down from the first body cell of a table
+/// must extend the selection down inside the table instead of collapsing it.
+/// The cell-anchored cross-block span reads as empty because a table cell has
+/// no visible-index entry, so the selection is discarded and the caret never
+/// moves to the next row.
+#[gpui::test]
+async fn shift_down_from_table_cell_stays_in_table_and_extends(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = vertical_selection_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    assert!(
+        cell_rows.len() >= 4,
+        "the fixture must render a header plus at least three body rows, got {}",
+        cell_rows.len()
+    );
+    // Caret at offset 0 of the first body row, first column.
+    page_key_focus_table_cell_at(&editor, 1, 0, cx);
+
+    let ((line_before, _), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+
+    let ((line_after, _), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
+    assert!(
+        line_after > line_before,
+        "the status caret must move down a line, {line_before} -> {line_after}"
+    );
+
+    let text = editor
+        .update(cx, |editor, cx| editor.selected_markdown_text(cx))
+        .unwrap_or_else(|| {
+            panic!("extending a selection from a table cell must produce selected markdown text")
+        });
+    assert!(
+        !text.is_empty(),
+        "the selection must not collapse on the first Shift+Down"
+    );
+    assert!(
+        text.contains("alpha cell"),
+        "the selection must still contain the origin cell's text, got {text:?}"
+    );
+    assert!(
+        text.contains("beta cell"),
+        "the selection must reach the next body row of the same table, got {text:?}"
+    );
+}
+
+/// Fail-first reproduction: repeated Shift+Down from a table cell must carry
+/// the selection through every body row and out into the paragraph below the
+/// table instead of stopping at the table.
+#[gpui::test]
+async fn shift_down_through_table_reaches_following_paragraph(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = vertical_selection_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    assert!(
+        cell_rows.len() >= 4,
+        "the fixture must render a header plus at least three body rows, got {}",
+        cell_rows.len()
+    );
+    // Caret at offset 0 of the first body row, first column.
+    page_key_focus_table_cell_at(&editor, 1, 0, cx);
+
+    // Press until the caret leaves the table.
+    let mut presses = 0;
+    let mut left_table = false;
+    while presses < 20 && !left_table {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        presses += 1;
+        let in_table = editor.read_with(cx, |editor, _| {
+            let active = editor.active_entity_id;
+            cell_rows.iter().flatten().any(|id| Some(*id) == active)
+        });
+        left_table = !in_table;
+    }
+    let active_after_presses = editor.read_with(cx, |editor, _| editor.active_entity_id);
+    assert!(
+        left_table,
+        "repeated Shift+Down from a table cell must eventually leave the table, \
+         active block still {active_after_presses:?} after {presses} presses"
+    );
+
+    // Settle the head on the trailing paragraph line so the selection extent
+    // cannot hinge on a single press landing exactly at the paragraph edge.
+    for _ in 0..3 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+    }
+
+    let text = editor
+        .update(cx, |editor, cx| editor.selected_markdown_text(cx))
+        .unwrap_or_else(|| {
+            panic!("a selection extended through the table must produce selected markdown text")
+        });
+    assert!(
+        !text.is_empty(),
+        "the selection must not collapse while crossing the table"
+    );
+    assert!(
+        text.contains("alpha cell"),
+        "the selection must contain the first cell's text, got {text:?}"
+    );
+    assert!(
+        text.contains("delta cell"),
+        "the selection must reach the last body row, got {text:?}"
+    );
+    assert!(
+        text.contains("Trailing paragraph after the table."),
+        "the selection must reach the paragraph after the table, got {text:?}"
+    );
+}
+
+/// Fail-first reproduction: Shift+Up from the end of the paragraph below a
+/// table must land the selection head in the table's last row instead of
+/// collapsing the cross-block span back to nothing.
+#[gpui::test]
+async fn shift_up_from_paragraph_below_table_lands_in_last_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = vertical_selection_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    assert!(
+        cell_rows.len() >= 4,
+        "the fixture must render a header plus at least three body rows, got {}",
+        cell_rows.len()
+    );
+
+    // Focus the trailing paragraph and park the caret at its end.
+    let para_id = editor.update(cx, |editor, cx| {
+        let blocks = editor.document.visible_blocks();
+        let para = blocks.last().expect("the document renders blocks").entity.clone();
+        editor.focus_block(para.entity_id());
+        para.update(cx, |block, cx| {
+            let end = block.display_text().chars().count();
+            block.move_to(end, cx);
+        });
+        para.entity_id()
+    });
+    redraw(cx);
+    let caret = editor.read_with(cx, |editor, _| {
+        let block = editor.document.block_entity_by_id(para_id).unwrap();
+        block.read_with(cx, |block, _| block.cursor_offset())
+    });
+    assert!(
+        caret > 0,
+        "the caret must start at the end of the trailing paragraph, offset {caret}"
+    );
+
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+
+    let last_row_ids = cell_rows.last().cloned().expect("the table has rows");
+    let active = editor.read_with(cx, |editor, _| editor.active_entity_id);
+    assert!(
+        active.is_some() && last_row_ids.contains(&active.expect("asserted just above")),
+        "Shift+Up from the paragraph below the table must land the head in the \n         last table row, active {active:?}, last row cells {last_row_ids:?}"
+    );
+
+    let text = editor
+        .update(cx, |editor, cx| editor.selected_markdown_text(cx))
+        .unwrap_or_else(|| {
+            panic!("extending a selection up from the paragraph must produce selected markdown text")
+        });
+    assert!(
+        !text.is_empty(),
+        "the selection must not collapse on Shift+Up into the table"
+    );
+    assert!(
+        text.contains("delta cell"),
+        "the selection must contain the last body row's cell text, got {text:?}"
+    );
+}
+
+/// Shift+PageDown pressed from a focused table cell must move the head out of
+/// the cell: a cell pages like any other painted block, so the head lands on
+/// the next measured row past the table. The cell-anchored cross-block
+/// selection is kept as well: a table cell resolves to a real source span,
+/// so `cross_block_selection_is_empty` no longer reads the span empty and
+/// `extend_selection_to_page_landing` preserves it. This test pins both the
+/// head's travel and the kept highlight.
+#[gpui::test]
+async fn page_key_shift_page_down_from_table_cell_moves_head_out_of_cell(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let markdown = page_key_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let (cell_id, _cell_row, _cell_scroll) = page_key_focus_table_cell(&editor, cx);
+
+    // Record where the table ends in document space before the step scrolls it
+    // away: the bottom of the table's last body row is the lowest painted edge
+    // of the table, so a head that lands below it is past the table in
+    // document order.
+    let table_bottom_doc = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        let last_cell = runtime
+            .rows
+            .last()
+            .and_then(|row| row.last())
+            .expect("the table has body rows with cells");
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let bounds = last_cell
+            .read(cx)
+            .last_bounds
+            .expect("the table's last row must be painted before the step");
+        page_key_px(bounds.bottom()) - scroll
+    });
+
+    editor.update(cx, |editor, cx| editor.page_step_extending(1, cx));
+    redraw(cx);
+
+    let (selection, active_id, active_top_doc) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let active_id = editor.active_entity_id;
+        let top = active_id
+            .and_then(|id| editor.focusable_entity_by_id(id))
+            .and_then(|block| block.read(cx).last_bounds)
+            .map(|bounds| page_key_px(bounds.top()) - scroll);
+        (editor.cross_block_selection, active_id, top)
+    });
+
+    // (a) The head left the cell: paging works in the extending variant.
+    assert!(
+        active_id.is_some() && active_id != Some(cell_id),
+        "Shift+PageDown from a table cell must leave the cell active, still in {active_id:?}"
+    );
+    // (b) The head is past the table in document order, not merely off the cell.
+    let active_top_doc = active_top_doc.expect("the landing block must have painted bounds");
+    assert!(
+        active_top_doc > table_bottom_doc,
+        "the head must land past the table's last row, head {active_top_doc} vs table bottom {table_bottom_doc}"
+    );
+    // (c) The cell-anchored cross-block selection survives the step: a table
+    // cell resolves to a real source span, so the span no longer reads empty
+    // for `cross_block_selection_is_empty` and
+    // `extend_selection_to_page_landing` keeps it.
+    assert!(
+        selection.is_some(),
+        "a cell-anchored cross-block selection must survive the page step, got {selection:?}"
+    );
+}
+
+/// Two consecutive PageDowns from a table cell must both travel: the landing
+/// row of the first step becomes the origin of the second, so neither step may
+/// be declined by the row it leaves behind.
+#[gpui::test]
+async fn page_key_two_page_downs_from_table_cell_both_travel(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let (cell_id, cell_row, cell_scroll) = page_key_focus_table_cell(&editor, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+    let (first_row, first_scroll, first_active) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let active_id = editor.active_entity_id;
+        let row = active_id
+            .and_then(|id| editor.focusable_entity_by_id(id))
+            .and_then(|block| block.read(cx).last_bounds)
+            .map(|bounds| page_key_px(bounds.top()));
+        (row, scroll, active_id)
+    });
+    assert!(
+        first_active.is_some() && first_active != Some(cell_id),
+        "the first PageDown must leave the cell, still in {first_active:?}"
+    );
+    let first_row = first_row.expect("the first step must land the caret on a measured row");
+    let first_travelled = (first_row - first_scroll) - (cell_row - cell_scroll);
+    assert!(
+        first_travelled > 0.0,
+        "the first PageDown from a table cell must travel downward, travelled {first_travelled}"
+    );
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+    let (second_row, second_scroll, second_active) = editor.read_with(cx, |editor, cx| {
+        let scroll = page_key_px(editor.scroll_handle.offset().y);
+        let active_id = editor.active_entity_id;
+        let row = active_id
+            .and_then(|id| editor.focusable_entity_by_id(id))
+            .and_then(|block| block.read(cx).last_bounds)
+            .map(|bounds| page_key_px(bounds.top()));
+        (row, scroll, active_id)
+    });
+    assert!(
+        second_active.is_some() && second_active != Some(cell_id),
+        "the second PageDown must stay off the table cell, active {second_active:?}"
+    );
+    let second_row = second_row.expect("the second step must land the caret on a measured row");
+    let second_travelled = (second_row - second_scroll) - (first_row - first_scroll);
+    assert!(
+        second_travelled > 0.0,
+        "the second PageDown must travel downward from the first landing, travelled {second_travelled}"
+    );
+}
+
+#[gpui::test]
+async fn page_key_source_mode_moves_caret(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_markdown();
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+        let root = editor.document.first_root().expect("source root").clone();
+        root.update(cx, |block, block_cx| {
+            block.move_to(0, block_cx);
+        });
+        editor.focus_block(root.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    let (start_offset, start_row, start_scroll, viewport) = editor.read_with(cx, page_key_snapshot);
+    assert!(
+        viewport > 0.0,
+        "a page step needs a measured viewport, got height {viewport}"
+    );
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+    let (down_offset, down_row, down_scroll, _) = editor.read_with(cx, page_key_snapshot);
+
+    assert!(
+        down_offset > Some(start_offset.unwrap_or(0)),
+        "PageDown in Source mode must move the caret through the single root block, offset {start_offset:?} -> {down_offset:?}"
+    );
+    let scrolled = start_scroll - down_scroll;
+    // Same slack as the rendered-mode round trip: the frame's caret-into-view
+    // pass settles the caret row fully inside the viewport a few pixels past the
+    // page itself.
+    assert!(
+        scrolled > viewport - 80.0 && scrolled <= viewport + 80.0,
+        "Source mode must scroll about one viewport, viewport {viewport} scrolled {scrolled}"
+    );
+    let down_row = down_row.expect("PageDown left the caret without a measured row");
+    let start_row = start_row.expect("the caret must start on a measured row");
+    let travelled_row = (down_row - down_scroll) - (start_row - start_scroll);
+    assert!(
+        travelled_row > viewport - 80.0,
+        "Source mode must move the caret about a page, document row {start_row} -> {down_row} travelled {travelled_row} vs viewport {viewport}"
+    );
+    assert!(
+        (0.0..=viewport).contains(&down_row),
+        "the caret row must stay inside the viewport in Source mode, row {down_row} vs viewport {viewport}"
+    );
+
+    editor.update(cx, |editor, cx| editor.page_step(-1, cx));
+    redraw(cx);
+    let (up_offset, _, up_scroll, _) = editor.read_with(cx, page_key_snapshot);
+    assert_eq!(
+        up_offset,
+        Some(0),
+        "PageUp in Source mode must return the caret to the start, got {up_offset:?}"
+    );
+    assert!(
+        up_scroll.abs() <= 1.0,
+        "PageUp must restore the scroll offset, {up_scroll} left after {scrolled} of PageDown"
+    );
+}
+
+
+#[gpui::test]
+async fn page_key_into_quote_lands_on_visible_caret(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    // A tall document with one quote block that spans well over a page, so a
+    // PageDown from the plain-text region must land inside the quote.
+    let mut markdown = String::new();
+    for index in 0..10 {
+        markdown.push_str(&format!(
+            "Paragraph body number {index} with enough words to be measurable.\n"
+        ));
+    }
+    for line in 0..60 {
+        markdown.push_str(&format!(
+            "> Quoted line number {line} with enough words to be measurable.\n"
+        ));
+    }
+    for index in 0..10 {
+        markdown.push_str(&format!("Tail paragraph body number {index}.\n"));
+    }
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    focus_page_key_caret(&editor, cx);
+
+    // Step down until the caret is inside the quote block, bounded so a stuck
+    // step fails the test instead of looping forever.
+    let mut landed = None;
+    for step in 0..12 {
+        editor.update(cx, |editor, cx| editor.page_step(1, cx));
+        redraw(cx);
+        let active = editor.read_with(cx, |editor, _cx| {
+            editor
+                .active_entity_id
+                .and_then(|entity_id| editor.focusable_entity_by_id(entity_id))
+                .map(|block| (block.clone(), block.read(_cx).kind()))
+        });
+        let Some((block, kind)) = active else {
+            panic!("PageDown left the editor without an active block after step {step}");
+        };
+        if kind == BlockKind::Quote {
+            landed = Some((step, block));
+            break;
+        }
+    }
+    let (step, block) = landed.expect("a PageDown sequence from the top must land inside the quote block");
+
+    editor.read_with(cx, |editor, _cx| {
+        let block = block.read(_cx);
+        let Some(bounds) = block.last_bounds else {
+            panic!("the quote block on step {step} was never painted");
+        };
+        assert!(
+            block.cursor_offset() < block.visible_len(),
+            "the quote block caret offset {} must sit inside visible_len {} on step {step}",
+            block.cursor_offset(),
+            block.visible_len()
+        );
+        let caret = block
+            .active_range_or_cursor_bounds()
+            .unwrap_or_else(|| panic!(
+                "the quote block caret on step {step} must resolve a caret bounds (offset {} of {} in text {:?})",
+                block.cursor_offset(),
+                block.visible_len(),
+                block.display_text()
+            ));
+        assert!(
+            bounds.contains(&caret.center()),
+            "the caret at {caret:?} must sit inside the painted quote block {bounds:?} on step {step}"
+        );
+        let _ = editor;
+    });
+}
+
+#[gpui::test]
+async fn page_key_shift_page_down_extends_within_one_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    // One paragraph built from many short hard lines, far taller than the
+    // viewport. Pagination lands on hard line starts, so a block made of a
+    // single wrapped line could never page within itself (the landing offset
+    // would equal the origin and the step would be rejected). Short hard
+    // lines give the step real in-block landing targets. The blank line after
+    // the paragraph keeps sibling blocks below, so "stays inside the starting
+    // block" is a real assertion rather than a trivially single-block doc.
+    let mut markdown = String::new();
+    for index in 0..100 {
+        markdown.push_str(&format!(
+            "The quick brown fox jumps over the lazy dog, line {index}.\n"
+        ));
+    }
+    markdown.push('\n');
+    for index in 0..3 {
+        markdown.push_str(&format!("Tail paragraph number {index}.\n"));
+    }
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    focus_page_key_caret(&editor, cx);
+
+    let (start_offset, start_row, start_scroll, viewport) = editor.read_with(cx, page_key_snapshot);
+    assert!(
+        viewport > 0.0,
+        "a page step needs a measured viewport, got height {viewport}"
+    );
+    assert_eq!(
+        start_offset,
+        Some(0),
+        "the caret must start at offset 0 of the first block, got {start_offset:?}"
+    );
+    let start_row = start_row.expect("the caret must start on a measured row");
+
+    let start_block_id = editor.read_with(cx, |editor, _cx| editor.active_entity_id);
+    let start_block = editor.read_with(cx, |editor, _cx| {
+        start_block_id.and_then(|entity_id| editor.focusable_entity_by_id(entity_id))
+    });
+    let Some(start_block) = start_block else {
+        panic!("the editor must start with an active block after focusing the caret");
+    };
+
+    editor.update(cx, |editor, cx| editor.page_step_extending(1, cx));
+    redraw(cx);
+
+    let (down_offset, down_row, down_scroll, _) = editor.read_with(cx, page_key_snapshot);
+    let down_block_id = editor.read_with(cx, |editor, _cx| editor.active_entity_id);
+    let (selected_range, selection_reversed, has_cross_block) =
+        editor.read_with(cx, |editor, _cx| {
+            let block = start_block.read(_cx);
+            (
+                block.selected_range.clone(),
+                block.selection_reversed,
+                editor.cross_block_selection.is_some(),
+            )
+        });
+
+    assert_eq!(
+        down_block_id,
+        start_block_id,
+        "Shift+PageDown must stay inside the starting block, active block {start_block_id:?} -> {down_block_id:?}"
+    );
+    assert_eq!(
+        selected_range.start,
+        0,
+        "the selection must stay anchored at offset 0 of the block, got range {selected_range:?}"
+    );
+    assert!(
+        selected_range.end > 0,
+        "Shift+PageDown must extend the selection past offset 0, got range {selected_range:?} with caret offset {down_offset:?}"
+    );
+    assert!(
+        !selection_reversed,
+        "the selection must run forward from the anchor, selection_reversed {selection_reversed} for range {selected_range:?}"
+    );
+    assert!(
+        !has_cross_block,
+        "a same-block page step must not raise a cross-block selection, cross_block_selection present {has_cross_block}"
+    );
+
+    let down_row = down_row.expect("the caret must have a measured row after the step");
+    let travelled_row = (down_row - down_scroll) - (start_row - start_scroll);
+    assert!(
+        travelled_row > viewport - 80.0,
+        "Shift+PageDown must advance the caret about a page, document row {start_row} -> {down_row} travelled {travelled_row} vs viewport {viewport}"
+    );
+    assert!(
+        down_row >= -1.0 && down_row <= viewport + 1.0,
+        "the caret must stay visible after the step, row {down_row} vs viewport {viewport}"
+    );
+}
+
+#[gpui::test]
+async fn page_key_shift_page_up_shrinks_then_collapses(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    // The same fixture shape as the extend test: one paragraph built from
+    // many short hard lines, taller than the viewport, followed by a blank
+    // line and tail paragraphs. Pagination lands on hard line starts, so
+    // each Shift+PageUp step inside the block shrinks the selection by one
+    // page, and the last step collapses it back to the original caret at
+    // offset 0.
+    let mut markdown = String::new();
+    for index in 0..100 {
+        markdown.push_str(&format!(
+            "The quick brown fox jumps over the lazy dog, line {index}.\n"
+        ));
+    }
+    markdown.push('\n');
+    for index in 0..3 {
+        markdown.push_str(&format!("Tail paragraph number {index}.\n"));
+    }
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    focus_page_key_caret(&editor, cx);
+
+    let start_block_id = editor.read_with(cx, |editor, _cx| editor.active_entity_id);
+    let start_block = editor.read_with(cx, |editor, _cx| {
+        start_block_id.and_then(|entity_id| editor.focusable_entity_by_id(entity_id))
+    });
+    let Some(start_block) = start_block else {
+        panic!("the editor must start with an active block after focusing the caret");
+    };
+
+    editor.update(cx, |editor, cx| editor.page_step_extending(1, cx));
+    redraw(cx);
+
+    let (grown_range, _, grown_cross_block) = editor.read_with(cx, |editor, _cx| {
+        let block = start_block.read(_cx);
+        (
+            block.selected_range.clone(),
+            block.selection_reversed,
+            editor.cross_block_selection.is_some(),
+        )
+    });
+    assert!(
+        grown_range.end > grown_range.start,
+        "the extend step must produce a non-empty selection for the shrink loop to shrink, got range {grown_range:?}"
+    );
+    assert!(
+        !grown_cross_block,
+        "the extend step must stay block-local before shrinking, cross_block_selection present {grown_cross_block}"
+    );
+
+    // Shift+PageUp shrinks the selection one page per step. The loop is
+    // bounded so a stuck step fails with the observed state instead of
+    // hanging the test.
+    let mut last_range = grown_range;
+    let mut collapsed_at = None;
+    for iteration in 1..=12 {
+        editor.update(cx, |editor, cx| editor.page_step_extending(-1, cx));
+        redraw(cx);
+
+        let (selected_range, _, has_cross_block) = editor.read_with(cx, |editor, _cx| {
+            let block = start_block.read(_cx);
+            (
+                block.selected_range.clone(),
+                block.selection_reversed,
+                editor.cross_block_selection.is_some(),
+            )
+        });
+        assert_eq!(
+            selected_range.start,
+            0,
+            "step {iteration}: the anchor must stay at offset 0 of the block, got range {selected_range:?}"
+        );
+        assert!(
+            selected_range.end <= last_range.end,
+            "step {iteration}: Shift+PageUp must never grow the selection, previous end {} while the observed range is {selected_range:?}",
+            last_range.end
+        );
+        assert!(
+            !has_cross_block,
+            "step {iteration}: a same-block page step must not raise a cross-block selection, cross_block_selection present {has_cross_block}"
+        );
+        last_range = selected_range;
+        if last_range.end == 0 {
+            collapsed_at = Some(iteration);
+            break;
+        }
+    }
+    let Some(collapsed_at) = collapsed_at else {
+        panic!(
+            "Shift+PageUp must collapse the selection back to offset 0 within 12 steps, last observed range {last_range:?} after 12 steps"
+        );
+    };
+
+    let (final_offset, _, final_scroll, _) = editor.read_with(cx, page_key_snapshot);
+    let (final_range, final_cursor, final_reversed) = editor.read_with(cx, |_editor, _cx| {
+        let block = start_block.read(_cx);
+        (
+            block.selected_range.clone(),
+            block.cursor_offset(),
+            block.selection_reversed,
+        )
+    });
+    assert_eq!(
+        final_range, 0..0,
+        "the selection must collapse back to the original caret, got range {final_range:?} after collapsing at step {collapsed_at}"
+    );
+    assert_eq!(
+        final_cursor,
+        0,
+        "the caret must return to offset 0 of the block, got caret offset {final_cursor}"
+    );
+    assert_eq!(
+        final_offset,
+        Some(0),
+        "the caret must report offset 0 after the collapse, got {final_offset:?}"
+    );
+    assert!(
+        !final_reversed,
+        "the collapsed caret must not stay reversed, selection_reversed {final_reversed} for range {final_range:?}"
+    );
+    assert!(
+        final_scroll.abs() <= 1.0,
+        "the viewport must return to the top with the collapsed caret, scroll offset {final_scroll}"
+    );
+}
+
+#[gpui::test]
+async fn page_key_shift_page_down_extends_across_blocks(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    // The same tall fixture as `page_key_into_quote_lands_on_visible_caret`:
+    // a plain-text region above one quote block that spans well over a page,
+    // so a Shift+PageDown sequence from the caret must carry the selection
+    // across a block boundary into the quote.
+    let mut markdown = String::new();
+    for index in 0..10 {
+        markdown.push_str(&format!(
+            "Paragraph body number {index} with enough words to be measurable.\n"
+        ));
+    }
+    for line in 0..60 {
+        markdown.push_str(&format!(
+            "> Quoted line number {line} with enough words to be measurable.\n"
+        ));
+    }
+    for index in 0..10 {
+        markdown.push_str(&format!("Tail paragraph body number {index}.\n"));
+    }
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    focus_page_key_caret(&editor, cx);
+
+    let start_entity_id = editor
+        .read_with(cx, |editor, _cx| editor.active_entity_id)
+        .expect("the editor must focus an active block before the first step");
+
+    // Step down until the selection crosses into the quote block, bounded so a
+    // stuck step fails the test instead of looping forever.
+    let mut landed = None;
+    let mut last_selection = None;
+    let mut last_kind = None;
+    for step in 0..12 {
+        editor.update(cx, |editor, cx| editor.page_step_extending(1, cx));
+        redraw(cx);
+        let state = editor.read_with(cx, |editor, _cx| {
+            let kind = editor
+                .active_entity_id
+                .and_then(|entity_id| editor.focusable_entity_by_id(entity_id))
+                .map(|block| block.read(_cx).kind());
+            (editor.cross_block_selection, kind)
+        });
+        last_selection = state.0;
+        last_kind = state.1.clone();
+        if state.0.is_some() && state.1 == Some(BlockKind::Quote) {
+            landed = Some(step);
+            break;
+        }
+    }
+    let step = match landed {
+        Some(step) => step,
+        None => panic!(
+            "12 Shift+PageDown steps from the top never crossed into the quote block: last cross-block selection {last_selection:?}, last active block kind {last_kind:?}"
+        ),
+    };
+
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor.cross_block_selection.expect(
+            "the landing step must have established an editor-wide cross-block selection"
+        );
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        start_entity_id,
+        "the selection anchor must stay on the starting block {start_entity_id} on step {step}, got anchor {anchor:?}"
+    );
+    assert_eq!(
+        anchor.offset,
+        0,
+        "the selection anchor must sit at offset 0 of the starting block on step {step}, got {anchor:?}"
+    );
+    assert_ne!(
+        focus.entity_id,
+        anchor.entity_id,
+        "the landing step must have crossed a block boundary on step {step}, anchor {anchor:?} focus {focus:?}"
+    );
+
+    let head = editor
+        .read_with(cx, |editor, _cx| {
+            editor.focusable_entity_by_id(focus.entity_id)
+        })
+        .expect("the focus endpoint must resolve to a visible block");
+    let (kind, editor_range) = head.read_with(cx, |block, _cx| {
+        (block.kind(), block.editor_selection_range.clone())
+    });
+    assert_eq!(
+        kind,
+        BlockKind::Quote,
+        "the focus block on step {step} must be the quote block, got {kind:?}"
+    );
+    // For a cross-block selection the head block carries its highlight in
+    // `editor_selection_range` while its own `selected_range` stays a caret.
+    let range = editor_range.expect(
+        "the focus block must carry the cross-block highlight in editor_selection_range on step {step}"
+    );
+    assert_eq!(
+        range.start,
+        0,
+        "the head block highlight on step {step} must start at offset 0, got {range:?}"
+    );
+    assert!(
+        range.end > 0,
+        "the head block highlight on step {step} must be non-empty, got {range:?}"
+    );
+    assert_eq!(
+        focus.offset,
+        range.end,
+        "the focus endpoint offset must match the head block's highlight end on step {step}, focus {focus:?} range {range:?}"
+    );
+
+    let active_after = editor.read_with(cx, |editor, _cx| editor.active_entity_id);
+    assert_ne!(
+        active_after,
+        Some(anchor.entity_id),
+        "the anchor block must no longer be the active block after landing on step {step}, both are {}",
+        anchor.entity_id
+    );
+
+    head.read_with(cx, |block, _cx| {
+        let Some(bounds) = block.last_bounds else {
+            panic!("the quote block was never painted on step {step}");
+        };
+        let caret = block
+            .active_range_or_cursor_bounds()
+            .unwrap_or_else(|| panic!(
+                "the quote block caret on step {step} must resolve a caret bounds (offset {} of {} in text {:?})",
+                block.cursor_offset(),
+                block.visible_len(),
+                block.display_text()
+            ));
+        assert!(
+            bounds.contains(&caret.center()),
+            "the caret at {caret:?} must sit inside the painted quote block {bounds:?} on step {step}"
+        );
+    });
+}
+
+#[gpui::test]
+async fn shift_down_selection_crosses_rendered_separator(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\n---\n\nbeta".to_string(), None)
+    });
+
+    // Step 1: pin the visible-block layout. The thematic break must render as a
+    // `BlockKind::Separator` block with zero visible text between the two
+    // paragraphs. Every assertion message below prints this layout so a
+    // failure identifies the block order that produced it.
+    let (block0_id, separator_id, block2_id, layout) =
+        editor.read_with(cx, |editor, cx| {
+            let blocks = editor.document.visible_blocks();
+            let layout = blocks
+                .iter()
+                .map(|visible| {
+                    let id = visible.entity.entity_id();
+                    let block = visible.entity.read(cx);
+                    format!(
+                        "  id={id:?} kind={:?} display_text={:?} visible_len={}",
+                        block.kind(),
+                        block.display_text(),
+                        block.visible_len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                blocks.len(),
+                3,
+                "step 1: fixture must render exactly 3 visible blocks, got {}:\n{}",
+                blocks.len(),
+                layout
+            );
+            let kinds = blocks
+                .iter()
+                .map(|visible| visible.entity.read(cx).kind())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                kinds,
+                vec![
+                    BlockKind::Paragraph,
+                    BlockKind::Separator,
+                    BlockKind::Paragraph
+                ],
+                "step 1: the fixture must render paragraph, separator, paragraph; layout=\n{layout}"
+            );
+            let texts = blocks
+                .iter()
+                .map(|visible| visible.entity.read(cx).display_text().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                texts,
+                vec!["alpha".to_string(), String::new(), "beta".to_string()],
+                "step 1: the separator block must carry zero visible text between the two paragraphs; layout=\n{layout}"
+            );
+            (
+                blocks[0].entity.entity_id(),
+                blocks[1].entity.entity_id(),
+                blocks[2].entity.entity_id(),
+                layout,
+            )
+        });
+
+    // Step 2: focus the first paragraph and park the caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Step 3: first Shift+Down. The head must hop from "alpha" onto the
+    // separator, while the anchor side keeps the full "alpha" highlight.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the first Shift+Down:\n{states}\nlayout:\n{layout}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 3: the first Shift+Down must establish a cross-block selection off the first paragraph");
+    assert_eq!(
+        cross.anchor.entity_id, block0_id,
+        "step 3: the anchor must stay on the first paragraph; states:\n{states}"
+    );
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "step 3: the anchor offset must stay 0; states:\n{states}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (separator_id, 0),
+        "step 3: the head must hop onto the separator block itself; measured focus={:?}@{}, separator={separator_id:?}, states:\n{states}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let block0_editor_range = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.editor_selection_range.clone())
+    });
+    assert_eq!(
+        block0_editor_range,
+        Some(0..5),
+        "step 3: the anchor paragraph must keep its full 0..5 highlight while the head sits on the separator; measured={block0_editor_range:?}, states:\n{states}"
+    );
+
+    // Step 4: second Shift+Down, emitted from the separator. THE KEY
+    // DISCRIMINATOR: the head must advance past the zero-text separator onto
+    // the third block ("beta") at offset 0, and the handoff state must stay
+    // visible on the landing block: a caret collapsed at offset 0 is the head
+    // at beta's start, so its editor-owned range stays None: a collapsed head
+    // projects to an empty range, and the handoff is carried by
+    // cross_block_selection_active == true.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the second Shift+Down:\n{states}\nlayout:\n{layout}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 4: the cross-block selection must survive the Shift+Down emitted from the separator");
+    assert_eq!(
+        cross.anchor.entity_id, block0_id,
+        "step 4: the anchor must stay on the first paragraph; states:\n{states}"
+    );
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "step 4: the anchor offset must stay 0; states:\n{states}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block2_id, 0),
+        "step 4: the second Shift+Down must advance past the zero-text separator onto the third visible block; measured focus={:?}@{}, expected third block={block2_id:?}@0, states:\n{states}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let block0_editor_range = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.editor_selection_range.clone())
+    });
+    assert_eq!(
+        block0_editor_range,
+        Some(0..5),
+        "step 4: the anchor paragraph must keep its full 0..5 highlight; measured={block0_editor_range:?}, states:\n{states}"
+    );
+    let block2_editor_range = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.editor_selection_range.clone())
+    });
+    assert_eq!(
+        block2_editor_range,
+        None,
+        "step 4: the landing block reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={block2_editor_range:?}, states:\n{states}"
+    );
+
+    // Step 5: third Shift+Down. There is no fourth visible block, so the press
+    // must clamp the head onto the last block's final offset instead of
+    // dissolving the selection, and the caret must ride the clamped head.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the third Shift+Down:\n{states}\nlayout:\n{layout}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("step 5: stepping past the last block must clamp, not dissolve the selection");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 0),
+        "step 5: the anchor endpoint must not move during the clamp; states:\n{states}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block2_id, 4),
+        "step 5: the focus endpoint must clamp onto the last block's final offset (len of \"beta\" = 4); measured focus={:?}@{}, last block={block2_id:?}, states:\n{states}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let (block2_caret, block2_editor_range) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| (block.cursor_offset(), block.editor_selection_range.clone()))
+    });
+    assert_eq!(
+        block2_caret, 4,
+        "step 5: the caret must ride the clamped head at the last block's end; caret={block2_caret}, states:\n{states}"
+    );
+    assert_eq!(
+        block2_editor_range,
+        Some(0..4),
+        "step 5: the last block must paint its full 0..4 selection once the head clamps to its end; measured={block2_editor_range:?}, states:\n{states}"
+    );
+    let block0_editor_range = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.editor_selection_range.clone())
+    });
+    assert_eq!(
+        block0_editor_range,
+        Some(0..5),
+        "step 5: the anchor paragraph must keep its full 0..5 highlight; measured={block0_editor_range:?}, states:\n{states}"
+    );
+}
+
+#[gpui::test]
+async fn shift_down_from_end_of_paragraph_crosses_rendered_separator(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\n---\n\nbeta".to_string(), None)
+    });
+
+    let (block0_id, separator_id, block2_id) = editor.read_with(cx, |editor, _cx| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(
+            blocks.len(),
+            3,
+            "fixture must render exactly 3 visible blocks, got {}",
+            blocks.len()
+        );
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+
+    // Focus the first paragraph and park the caret at its END: offset 5 is the
+    // visible_len of "alpha". Shift+Down from here must still hop the head onto
+    // the zero-text separator first, not jump straight to "beta".
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(5, cx));
+    });
+    redraw(cx);
+
+    // Press 1: the head must land on the separator block itself at offset 0,
+    // with the origin paragraph reporting no editor-owned range: a collapsed
+    // head projects to an empty range, and the handoff is carried by
+    // cross_block_selection_active == true.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the first Shift+Down from the end of \"alpha\":\n{states}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 1: the first Shift+Down from the paragraph end must establish a cross-block selection");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 5),
+        "press 1: the anchor must stay at the caret's origin (block0 @ 5); measured anchor={:?}@{}, states:\n{states}",
+        cross.anchor.entity_id,
+        cross.anchor.offset
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (separator_id, 0),
+        "press 1: the head must hop from the paragraph end onto the separator block; measured focus={:?}@{}, separator={separator_id:?}, states:\n{states}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let (block0_range, block0_flag) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block0_range,
+        None,
+        "press 1: the origin paragraph reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={block0_range:?}, states:\n{states}"
+    );
+    assert!(
+        block0_flag,
+        "press 1: block0 must report cross_block_selection_active inside the selection span 0..=1; flag={block0_flag}, states:\n{states}"
+    );
+    let (separator_range, separator_flag) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(separator_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        separator_range,
+        None,
+        "press 1: the separator reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={separator_range:?}, states:\n{states}"
+    );
+    assert!(
+        separator_flag,
+        "press 1: the separator must report cross_block_selection_active as the head's block; flag={separator_flag}, states:\n{states}"
+    );
+    let (block2_range, block2_flag) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block2_range, None,
+        "press 1: the paragraph after the separator must not be highlighted while the head sits on the separator; measured={block2_range:?}, states:\n{states}"
+    );
+    assert!(
+        !block2_flag,
+        "press 1: the flag is strictly span-based (span is blocks 0..=1), so block2 must stay inactive here (intended, not a bug); flag={block2_flag}, states:\n{states}"
+    );
+
+    // Press 2: the press is emitted from the separator; preferred_x carried
+    // since the anchor is preserved, and a caret parked at "alpha"'s end clamps
+    // onto the shorter "beta" line end (offset 4), while the anchor stays put.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the second Shift+Down:\n{states}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 2: the cross-block selection must survive the Shift+Down emitted from the separator");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 5),
+        "press 2: the anchor must stay at the paragraph end (block0 @ 5); measured anchor={:?}@{}, states:\n{states}",
+        cross.anchor.entity_id,
+        cross.anchor.offset
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block2_id, 4),
+        "press 2: the second Shift+Down must advance past the zero-text separator onto the third visible block; the head lands on beta's END because the carried preferred_x from the end of \"alpha\" clamps to the shorter line, expectation beta@4; measured focus={:?}@{}, block2={block2_id:?}@4, states:\n{states}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let (block0_range2, block0_flag2) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    let (separator_range2, separator_flag2) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(separator_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    let (block2_range2, block2_flag2) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert!(
+        block0_flag2,
+        "press 2: block0 must report cross_block_selection_active while inside the selection span; flag={block0_flag2}, states:\n{states}"
+    );
+    assert!(
+        separator_flag2,
+        "press 2: the separator must report cross_block_selection_active while inside the selection span; flag={separator_flag2}, states:\n{states}"
+    );
+    assert!(
+        block2_flag2,
+        "press 2: the landing block must report cross_block_selection_active as the head's block; flag={block2_flag2}, states:\n{states}"
+    );
+    assert_eq!(
+        block0_range2,
+        None,
+        "press 2: the origin paragraph reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={block0_range2:?}, states:\n{states}"
+    );
+    assert_eq!(
+        separator_range2,
+        None,
+        "press 2: the separator reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={separator_range2:?}, states:\n{states}"
+    );
+    assert_eq!(
+        block2_range2,
+        Some(0..4),
+        "press 2: the landing block must carry the end-side projection Some(0..4) (0..focus.offset) for the clamped head, not None; measured={block2_range2:?}, states:\n{states}"
+    );
+    let block2_caret2 = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| block.cursor_offset())
+    });
+    assert_eq!(
+        block2_caret2, 4,
+        "press 2: caret rides the head at the clamped landing offset; caret={block2_caret2}, expected 4, states:\n{states}"
+    );
+}
+
+#[gpui::test]
+async fn shift_up_selection_crosses_rendered_separator_reverse(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\n---\n\nbeta".to_string(), None)
+    });
+
+    let (block0_id, separator_id, block2_id) = editor.read_with(cx, |editor, _cx| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(
+            blocks.len(),
+            3,
+            "fixture must render exactly 3 visible blocks, got {}",
+            blocks.len()
+        );
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            blocks[2].entity.entity_id(),
+        )
+    });
+
+    // Reverse direction: focus the last paragraph and park the caret at its END:
+    // offset 4 is the visible_len of "beta". Shift+Up from here must hop the
+    // head onto the zero-text separator first, not jump straight to "alpha".
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block2_id);
+        let block = editor.document.block_entity_by_id(block2_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(4, cx));
+    });
+    redraw(cx);
+
+    // Press 1: the head must land on the separator block at offset 0, with the
+    // origin paragraph keeping its end-side range Some(0..4); block0 is outside
+    // the span (blocks 1..=2) and must stay inactive.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the first Shift+Up from the end of \"beta\":\n{states}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 1: the first Shift+Up must establish a cross-block selection that survives the press");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block2_id, 4),
+        "press 1: the anchor must stay at the caret's origin (block2 @ 4); measured anchor={:?}@{}, states:\n{states}",
+        cross.anchor.entity_id,
+        cross.anchor.offset
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (separator_id, 0),
+        "press 1: the head must hop upward onto the zero-text separator; measured focus={:?}@{}, separator={separator_id:?}, states:\n{states}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let (separator_range, separator_flag) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(separator_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        separator_range,
+        None,
+        "press 1: the separator reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={separator_range:?}, states:\n{states}"
+    );
+    assert!(
+        separator_flag,
+        "press 1: the separator must report cross_block_selection_active as the head's block; flag={separator_flag}, states:\n{states}"
+    );
+    let (block2_range, block2_flag) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block2_range,
+        Some(0..4),
+        "press 1: the origin paragraph must carry its end-side projection Some(0..4) while the head sits on the separator; measured={block2_range:?}, states:\n{states}"
+    );
+    assert!(
+        block2_flag,
+        "press 1: block2 must report cross_block_selection_active inside the selection span; flag={block2_flag}, states:\n{states}"
+    );
+    let (block0_range, block0_flag) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block0_range, None,
+        "press 1: the paragraph before the separator must not be highlighted while the head sits on the separator; measured={block0_range:?}, states:\n{states}"
+    );
+    assert!(
+        !block0_flag,
+        "press 1: the flag is strictly span-based (span is blocks 1..=2), so block0 must stay inactive here (intended, not a bug); flag={block0_flag}, states:\n{states}"
+    );
+
+    // Press 2: the head crosses the zero-text separator upward onto "alpha".
+    // The start-side projection is `focus.offset..len` and the caret rides that
+    // head, so the landing offset stays derived from the carried preferred_x
+    // and must not be a hardcoded guess.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the second Shift+Up:\n{states}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 2: the cross-block selection must survive the second Shift+Up");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block2_id, 4),
+        "press 2: the anchor must stay at block2 @ 4; measured anchor={:?}@{}, states:\n{states}",
+        cross.anchor.entity_id,
+        cross.anchor.offset
+    );
+    assert_eq!(
+        cross.focus.entity_id, block0_id,
+        "press 2: the head must cross the zero-text separator upward onto block0; measured focus={:?}, states:\n{states}",
+        cross.focus.entity_id
+    );
+    let focus_offset = cross.focus.offset;
+    println!("TEST B press 2: measured focus_offset={focus_offset}");
+    let (block0_range2, block0_caret2, block0_flag2) = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cursor_offset(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block0_range2,
+        Some(focus_offset..5),
+        "press 2: the start-side projection must be focus.offset..len, i.e. Some({focus_offset}..5); measured={block0_range2:?}, states:\n{states}"
+    );
+    assert_eq!(
+        block0_caret2, focus_offset,
+        "press 2: the caret rides the head at the landing offset; caret={block0_caret2}, expected={focus_offset}, states:\n{states}"
+    );
+    assert!(
+        block0_flag2,
+        "press 2: block0 must report cross_block_selection_active as the head's block; flag={block0_flag2}, states:\n{states}"
+    );
+    let (separator_range2, separator_flag2) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(separator_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        separator_range2,
+        None,
+        "press 2: the separator reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={separator_range2:?}, states:\n{states}"
+    );
+    assert!(
+        separator_flag2,
+        "press 2: the separator must report cross_block_selection_active inside the selection span; flag={separator_flag2}, states:\n{states}"
+    );
+    let (block2_range2, block2_flag2) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block2_range2,
+        Some(0..4),
+        "press 2: the origin paragraph must keep its end-side projection Some(0..4); measured={block2_range2:?}, states:\n{states}"
+    );
+    assert!(
+        block2_flag2,
+        "press 2: block2 must report cross_block_selection_active inside the selection span; flag={block2_flag2}, states:\n{states}"
+    );
+
+    // Press 3: if press 2 already landed block0 at offset 0 this press is an
+    // inert clamp no-op, so assert the STATE (head at block0 @ 0 with the full
+    // 0..5 highlight), not that anything moved.
+    cx.simulate_keystrokes("shift-up");
+    redraw(cx);
+    let states = editor.read_with(cx, |editor, cx| {
+        let cross_desc = match editor.cross_block_selection {
+            Some(c) => format!(
+                "Some(anchor={:?}@{}, focus={:?}@{})",
+                c.anchor.entity_id, c.anchor.offset, c.focus.entity_id, c.focus.offset
+            ),
+            None => "None".to_string(),
+        };
+        let mut lines = vec![format!("cross={cross_desc}")];
+        for (label, id) in [
+            ("block0", block0_id),
+            ("separator", separator_id),
+            ("block2", block2_id),
+        ] {
+            let Some(entity) = editor.document.block_entity_by_id(id) else {
+                lines.push(format!("  {label}({id:?}): <missing>"));
+                continue;
+            };
+            let block = entity.read(cx);
+            lines.push(format!(
+                "  {label}({id:?}): caret={} selected_range={:?} editor_selection_range={:?} cross_block_selection_active={}",
+                block.cursor_offset(),
+                block.selected_range,
+                block.editor_selection_range,
+                block.cross_block_selection_active,
+            ));
+        }
+        lines.join("\n")
+    });
+    println!("after the third Shift+Up:\n{states}");
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 3: the cross-block selection must survive the third Shift+Up");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block2_id, 4),
+        "press 3: the anchor must stay at block2 @ 4; measured anchor={:?}@{}, states:\n{states}",
+        cross.anchor.entity_id,
+        cross.anchor.offset
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block0_id, 0),
+        "press 3: the head must sit at the start of block0 (clamp no-op if press 2 already landed there); measured focus={:?}@{}, states:\n{states}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let (block0_range3, block0_caret3, block0_flag3) = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(block0_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cursor_offset(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block0_range3,
+        Some(0..5),
+        "press 3: block0 must carry the full 0..5 highlight for a head at its start; measured={block0_range3:?}, states:\n{states}"
+    );
+    assert_eq!(
+        block0_caret3, 0,
+        "press 3: the caret rides the head at block0's start; caret={block0_caret3}, expected 0, states:\n{states}"
+    );
+    assert!(
+        block0_flag3,
+        "press 3: block0 must report cross_block_selection_active; flag={block0_flag3}, states:\n{states}"
+    );
+    let (separator_range3, separator_flag3) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(separator_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        separator_range3,
+        None,
+        "press 3: the separator reports no editor-owned range because a collapsed head projects to an empty range; the handoff is carried by cross_block_selection_active == true; measured={separator_range3:?}, states:\n{states}"
+    );
+    assert!(
+        separator_flag3,
+        "press 3: the separator must report cross_block_selection_active inside the selection span; flag={separator_flag3}, states:\n{states}"
+    );
+    let (block2_range3, block2_flag3) = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .block_entity_by_id(block2_id)
+            .unwrap()
+            .read_with(cx, |block, _| {
+                (
+                    block.editor_selection_range.clone(),
+                    block.cross_block_selection_active,
+                )
+            })
+    });
+    assert_eq!(
+        block2_range3,
+        Some(0..4),
+        "press 3: the origin paragraph must keep its end-side projection Some(0..4); measured={block2_range3:?}, states:\n{states}"
+    );
+    assert!(
+        block2_flag3,
+        "press 3: block2 must report cross_block_selection_active inside the selection span; flag={block2_flag3}, states:\n{states}"
+    );
+}
+
+#[gpui::test]
+async fn shift_down_to_document_end_does_not_panic(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "one two\n\nthree four\n\nfive six\n\nseven eight\n\n",
+        "nine ten\n\neleven twelve\n\nthirteen fourteen\n\nfifteen sixteen\n\n",
+        "# Heading\n\n",
+        "```\ncode line one\ncode line two\n```\n\n",
+        "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n",
+        "trailing paragraph"
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            !blocks.is_empty(),
+            "the fixture must render at least one visible block"
+        );
+        blocks[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for _ in 0..60 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+    }
+}
+
+/// Fail-first reproduction: caret parked at the document end (the final block
+/// is an ordinary paragraph, no table anywhere near the tail) with Shift held
+/// and Down pressed must stay inert past the end instead of crashing. The
+/// presses deliberately overshoot the document end so the walk cannot dodge
+/// the failure by declining early.
+#[gpui::test]
+async fn shift_down_at_document_end_does_not_panic(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "first paragraph\n\n",
+        "second paragraph\n\n",
+        "third paragraph\n\n",
+        "fourth paragraph\n\n",
+        "fifth paragraph\n\n",
+        "sixth paragraph\n\n",
+        "omega final paragraph tail line"
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let last_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            blocks.len() >= 2,
+            "the fixture must render several blocks before the tail, got {}",
+            blocks.len()
+        );
+        blocks[blocks.len() - 1].entity.entity_id()
+    });
+    let end_offset = editor.read_with(cx, |editor, _| {
+        let block = editor.document.block_entity_by_id(last_id).unwrap();
+        block.read_with(cx, |block, _| block.display_text().len())
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(last_id);
+        let block = editor.document.block_entity_by_id(last_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(end_offset, cx));
+    });
+    redraw(cx);
+
+    for press in 1..=3 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let active = editor.read_with(cx, |editor, _| editor.active_entity_id);
+        assert_eq!(
+            active,
+            Some(last_id),
+            "press {press}: the caret must stay on the document's final block when Shift+Down overshoots the end"
+        );
+        let block = editor.read_with(cx, |editor, _| {
+            editor.document.block_entity_by_id(last_id).unwrap()
+        });
+        let (caret, selected_range) = block.read_with(cx, |block, _| {
+            (block.cursor_offset(), block.selected_range.clone())
+        });
+        assert_eq!(
+            caret, end_offset,
+            "press {press}: the caret must remain parked at the end of the document, display length is {end_offset}"
+        );
+        assert!(
+            selected_range.start <= selected_range.end
+                && selected_range.end <= end_offset,
+            "press {press}: the selection must stay inside the final block's text, got {selected_range:?} against display length {end_offset}"
+        );
+    }
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the overshooting presses must not destroy the document view"
+        );
+    });
+}
+
+/// Fail-first reproduction: a LOOSE list (two list items separated by a blank
+/// root paragraph) followed by a final paragraph, with a cross-block selection
+/// extended to the document end. The offset walk in
+/// `build_source_target_mappings_with_block_ranges` advances `pending_empty_roots + 1`
+/// bytes across a list-item-to-list-item gap while `collect_root_markdown_lines`
+/// emits only `pending_empty_roots` blank lines, so every mapping past the gap
+/// is one byte too large. `markdown_chunk_for_block` then slices
+/// `markdown_text()` with those drifted offsets and no clamp, which must not
+/// panic and must extract unshifted text.
+#[gpui::test]
+async fn repro_loose_list_gap_shift_down_to_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!("- one\n\n- two\n\ntail é → end").to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            !blocks.is_empty(),
+            "the loose-list fixture must render at least one visible block"
+        );
+        blocks[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for press in 1..=20 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let _ = press;
+    }
+
+    // The status-bar path runs the same slices as rendering.
+    let ((line, col), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
+    println!("repro loose-list: status caret at line {line}, col {col}");
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    println!("repro loose-list: selected_markdown_text = {text:?}");
+    assert!(
+        text.is_some(),
+        "a selection spanning multiple blocks must extract selected markdown text"
+    );
+    let text = text.unwrap();
+    assert_eq!(
+        text,
+        "- one\n\n- two\n\ntail é → end",
+        "the selection from the first block to the document end must recover exactly the source it covers"
+    );
+}
+
+/// Regression guard for tight lists: no blank-line gaps at all, so the
+/// list-item separator advance must be zero and every mapping past the list
+/// must stay byte-exact. Shift+Down to the document end must recover the
+/// source verbatim.
+#[gpui::test]
+async fn repro_tight_list_shift_down_to_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    // `tail` is indented so it parses as a lazy continuation of the "- two"
+    // list item; the mapping fix must keep the recovered selection aligned
+    // with this canonical list-continuation form.
+    let markdown = concat!("- one\n- two\n  tail").to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    let canonical = editor.read_with(cx, |editor, cx| editor.document.markdown_text(cx));
+    assert_eq!(
+        canonical,
+        "- one\n- two\n  tail",
+        "from_markdown must round-trip the fixture to its canonical form"
+    );
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            !blocks.is_empty(),
+            "the tight-list fixture must render at least one visible block"
+        );
+        blocks[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for press in 1..=20 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let _ = press;
+    }
+
+    let ((line, col), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
+    println!("repro tight-list: status caret at line {line}, col {col}");
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    println!("repro tight-list: selected_markdown_text = {text:?}");
+    assert!(
+        text.is_some(),
+        "a selection spanning multiple blocks must extract selected markdown text"
+    );
+    let text = text.unwrap();
+    assert_eq!(
+        text,
+        "- one\n- two\n  tail",
+        "the selection from the first block to the document end must recover exactly the source it covers"
+    );
+}
+
+/// Fail-first reproduction, control shape for the loose-list gap: the gap sits
+/// mid-document (three paragraphs after it) and the tail carries a multibyte
+/// char, so a one-byte walk over-advance either panics on the drifted end
+/// slice or silently shifts every recovered chunk.
+#[gpui::test]
+async fn repro_loose_list_gap_mid_document_selection(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "- one\n\n- two\n\nthree\n\nfour\n\nfive é"
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        assert!(
+            !blocks.is_empty(),
+            "the mid-document loose-list fixture must render visible blocks"
+        );
+        blocks[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for _ in 1..=20 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+    }
+
+    let ((line, col), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
+    println!("repro mid-document: status caret at line {line}, col {col}");
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    println!("repro mid-document: selected_markdown_text = {text:?}");
+    let text = text.expect("a cross-block selection must extract selected markdown text");
+    assert_eq!(
+        text,
+        "- one\n\n- two\n\nthree\n\nfour\n\nfive é",
+        "the selection from the first block to the document end must recover exactly the source it covers"
+    );
+}
+
+/// Fail-first reproduction: a table nested inside a list item with a trailing
+/// paragraph. The serializer emits table lines with NO list indentation while
+/// the walk charges indentation bytes per table line, so mappings past the
+/// table over-advance and the recovered text is shifted or the end slice
+/// panics.
+#[gpui::test]
+async fn repro_table_in_list_item_selection(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "- item\n\n",
+        "  | h1 | h2 |\n",
+        "  | --- | --- |\n",
+        "  | a | b |\n\n",
+        "tail paragraph é"
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let layout = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|v| {
+                let block = v.entity.read_with(cx, |b, _| b.kind());
+                format!("{block:?}")
+            })
+            .collect::<Vec<_>>()
+    });
+    println!("repro table-in-list: layout = {layout:?}");
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        editor.document.visible_blocks()[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for _ in 1..=20 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+    }
+
+    let ((line, col), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
+    println!("repro table-in-list: status caret at line {line}, col {col}");
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    println!("repro table-in-list: selected_markdown_text = {text:?}");
+    let text = text.expect("a cross-block selection must extract selected markdown text");
+    assert_eq!(
+        text,
+        "- item\n\n| h1 | h2 |\n| --- | --- |\n| a | b |\n\ntail paragraph é",
+        "the selection must recover the list item, the unindented table, and the tail paragraph"
+    );
+}
+
+/// Fail-first reproduction: a quote nested inside a list item with a paragraph
+/// child, followed by a trailing paragraph. The serializer prefixes every quote
+/// line with the list indentation plus `> ` while the walk never adds the list
+/// indentation, so mappings past the quote under-advance and recover shifted
+/// text.
+#[gpui::test]
+async fn repro_quote_in_list_item_selection(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "- item\n\n",
+        "  > quoted title\n",
+        "  >\n",
+        "  > child paragraph\n\n",
+        "tail paragraph é"
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let layout = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|v| {
+                let block = v.entity.read_with(cx, |b, _| b.kind());
+                format!("{block:?}")
+            })
+            .collect::<Vec<_>>()
+    });
+    println!("repro quote-in-list: layout = {layout:?}");
+
+    // Canonical mapping assertion: the Quote block's mapping must slice the
+    // document source in the serializer's `{indentation}> {line}` form.
+    let quote_slice = editor.read_with(cx, |editor, cx| {
+        let source = editor.current_document_source(cx);
+        let (mappings, _block_ranges) = editor.build_source_target_mappings_with_block_ranges(cx);
+        let quote = mappings
+            .iter()
+            .find(|m| m.entity.read(cx).kind() == BlockKind::Quote)
+            .expect("a Quote block mapping must exist");
+        source[quote.full_source_range.clone()].to_string()
+    });
+    assert_eq!(
+        quote_slice,
+        "  > quoted title\n  > \n  > child paragraph",
+        "the quote mapping must cover the indented canonical quote lines"
+    );
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        editor.document.visible_blocks()[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for _ in 1..=20 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+    }
+
+    let ((line, col), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
+    println!("repro quote-in-list: status caret at line {line}, col {col}");
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    println!("repro quote-in-list: selected_markdown_text = {text:?}");
+    let text = text.expect("a cross-block selection must extract selected markdown text");
+    assert_eq!(
+        text,
+        "- item\n\n  > quoted title\n  > \n  > child paragraph\n\ntail paragraph é",
+        "the selection must recover the list item, the indented quote block, and the tail paragraph"
+    );
+}
+
+/// Diagnostic probe: walk a caret with held Shift+Down/Up across a tail that
+/// ends on a native table (no trailing paragraph), logging per-step state so a
+/// panic localizes to the exact press and block transition.
+#[gpui::test]
+async fn probe_walk_tail_table_last(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "first paragraph line one\nsecond paragraph line two\n\n",
+        "```rust\nfn main() {\n    println!(\"probe\");\n}\n```\n\n",
+        "| h1 | h2 |\n| --- | --- |\n| r1c1 | r1c2 |\n| r2c1 | r2c2 |"
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let layout = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|v| {
+                let block = v.entity.read_with(cx, |b, _| b.kind());
+                (v.entity.entity_id(), format!("{block:?}"))
+            })
+            .collect::<Vec<_>>()
+    });
+    println!("probe layout: {layout:?}");
+
+    let block0_id = layout.first().map(|(id, _)| *id).expect("fixture blocks");
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for step in 0..40 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            (active, active_desc, xbs)
+        });
+        println!("probe tail-table down {step}: {state:?}");
+    }
+
+    for step in 0..40 {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            (active, active_desc, xbs)
+        });
+        println!("probe tail-table up {step}: {state:?}");
+    }
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the walk must not destroy the document view"
+        );
+    });
+}
+
+/// Diagnostic probe: tail ends on a soft-wrapped code block (long lines);
+/// exercises visual-row vs hard-line divergence in the vertical walk.
+#[gpui::test]
+async fn probe_walk_tail_wrapped_code_last(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let long_line = "x".repeat(240);
+    let markdown = concat!(
+        "paragraph before code\n\n",
+        "```\n",
+    )
+    .to_string()
+        + &long_line
+        + "\nshort tail line\n```";
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        let blocks = editor.document.visible_blocks();
+        blocks[0].entity.entity_id()
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for step in 0..40 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            (active, active_desc, xbs)
+        });
+        println!("probe wrapped-code down {step}: {state:?}");
+    }
+
+    for step in 0..40 {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            (active, active_desc, xbs)
+        });
+        println!("probe wrapped-code up {step}: {state:?}");
+    }
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the walk must not destroy the document view"
+        );
+    });
+}
+
+/// Diagnostic probe: tail ends on a table whose cells wrap over multiple
+/// visual lines, starting the walk inside the preceding code block.
+#[gpui::test]
+async fn probe_walk_starts_in_code_into_wrapped_table(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let wide_cell = "word ".repeat(30);
+    let markdown = concat!(
+        "lead paragraph\n\n",
+        "```\ncode one\ncode two\n```\n\n",
+        "| h1 | h2 |\n| --- | --- |\n|"
+    )
+    .to_string()
+        + &wide_cell
+        + " | short |\n| c3 | c4 |";
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let layout = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|v| {
+                let kind = v.entity.read_with(cx, |b, _| b.kind());
+                (v.entity.entity_id(), format!("{kind:?}"))
+            })
+            .collect::<Vec<_>>()
+    });
+    println!("probe code-into-table layout: {layout:?}");
+    let code_id = layout
+        .iter()
+        .rev()
+        .find(|(_, kind)| kind.contains("Code"))
+        .map(|(id, _)| *id)
+        .expect("fixture must contain a code block");
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(code_id);
+        let block = editor.document.block_entity_by_id(code_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for step in 0..40 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            (active, active_desc, xbs)
+        });
+        println!("probe code-into-table down {step}: {state:?}");
+    }
+
+    for step in 0..40 {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            (active, active_desc, xbs)
+        });
+        println!("probe code-into-table up {step}: {state:?}");
+    }
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the walk must not destroy the document view"
+        );
+    });
+}
+
+/// Diagnostic probe (step 2a): multi-byte characters INSIDE a fenced code
+/// block, so the block's `display_text()` diverges from its raw source
+/// mapping. The caret starts in the paragraph above the block and is walked
+/// down through the block and back up with Shift held. Every step recomputes
+/// the status bar and logs per-step block state so any panic localizes to the
+/// exact press and block transition.
+#[gpui::test]
+async fn probe_walk_multibyte_inside_code_block(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "intro paragraph with é and 🎉\n",
+        "\n",
+        "```rust\n",
+        "let café = \"naïve — ok 🚀\";\n",
+        "let tête = \"première\"; // 🎉\n",
+        "```\n",
+        "\n",
+        "trailing paragraph with naïve and —\n",
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let layout = editor.read_with(cx, |editor, _cx| {
+        editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|v| {
+                let block = v.entity.read_with(cx, |b, _| b.kind());
+                (v.entity.entity_id(), format!("{block:?}"))
+            })
+            .collect::<Vec<_>>()
+    });
+    println!("probe code-multibyte layout: {layout:?}");
+
+    let block0_id = layout.first().map(|(id, _)| *id).expect("fixture blocks");
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for step in 0..24 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                        block.display_text().len(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (active, active_desc, xbs, (line, col))
+        });
+        println!("probe code-multibyte down {step}: {state:?}");
+    }
+
+    for step in 0..24 {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                        block.display_text().len(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (active, active_desc, xbs, (line, col))
+        });
+        println!("probe code-multibyte up {step}: {state:?}");
+    }
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the walk must not destroy the document view"
+        );
+    });
+}
+
+/// Diagnostic probe (step 2b): multi-byte characters inside native table
+/// cells, with the caret STARTING inside a cell entity. Shift+Down must hand
+/// off from the cell to the next block; the cross-block hop goes through the
+/// table container, whose `visible_len()` is 0, so this probe localizes any
+/// offset-space confusion or char-boundary panic in that transition.
+#[gpui::test]
+async fn probe_walk_multibyte_in_table_cell_starting_in_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "leading paragraph\n",
+        "\n",
+        "| tête | café |\n",
+        "| --- | --- |\n",
+        "| naïve | 🚀 |\n",
+        "| premier | — ok |\n",
+        "\n",
+        "trailing paragraph with é\n",
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    // Find the first table cell entity and focus the caret inside it.
+    let cell_id = editor.read_with(cx, |editor, _cx| {
+        editor
+            .table_cells
+            .keys()
+            .copied()
+            .next()
+            .expect("fixture must bind table cells")
+    });
+    editor.update(cx, |editor, cx| {
+        editor.active_entity_id = Some(cell_id);
+        if let Some(cell) = editor.document.block_entity_by_id(cell_id) {
+            cell.update(cx, |block, cx| {
+                block.move_to(0, cx);
+            });
+        }
+    });
+    redraw(cx);
+
+    for step in 0..24 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.map(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                        block.display_text().len(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (active, active_desc, xbs, (line, col))
+        });
+        println!("probe cell-multibyte down {step}: {state:?}");
+    }
+
+    for step in 0..24 {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.map(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                        block.display_text().len(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (active, active_desc, xbs, (line, col))
+        });
+        println!("probe cell-multibyte up {step}: {state:?}");
+    }
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the walk must not destroy the document view"
+        );
+    });
+}
+
+/// Diagnostic probe (step 2c): multi-byte tail whose LAST block is a native
+/// table, with the caret starting in the paragraph above and walked down
+/// across the table to the document end and back up. Walking past the final
+/// block is where selection clamping and container offset spaces meet.
+#[gpui::test]
+async fn probe_walk_multibyte_table_last_past_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = concat!(
+        "leading paragraph with é\n",
+        "\n",
+        "| tête | café |\n",
+        "| --- | --- |\n",
+        "| naïve | 🚀 |\n",
+        "| premier | — ok 🎉 |"
+    )
+    .to_string();
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown, None)
+    });
+    redraw(cx);
+    redraw(cx);
+    redraw(cx);
+
+    let block0_id = editor.read_with(cx, |editor, _| {
+        editor
+            .document
+            .visible_blocks()
+            .first()
+            .map(|v| v.entity.entity_id())
+            .expect("fixture blocks")
+    });
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    for step in 0..24 {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                        block.display_text().len(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (active, active_desc, xbs, (line, col))
+        });
+        println!("probe table-last down {step}: {state:?}");
+    }
+
+    for step in 0..24 {
+        cx.simulate_keystrokes("shift-up");
+        redraw(cx);
+        let state = editor.update(cx, |editor, cx| {
+            let active = editor.active_entity_id;
+            let active_desc = active.and_then(|id| {
+                editor.document.block_entity_by_id(id).map(|block| {
+                    let block = block.read(cx);
+                    (
+                        format!("{:?}", block.kind()),
+                        block.cursor_offset(),
+                        block.selected_range.clone(),
+                        block.display_text().len(),
+                    )
+                })
+            });
+            let xbs = editor.cross_block_selection.map(|s| {
+                (
+                    s.anchor.entity_id,
+                    s.anchor.offset,
+                    s.focus.entity_id,
+                    s.focus.offset,
+                )
+            });
+            let ((line, col), _, _) = editor.status_bar_metrics(cx);
+            (active, active_desc, xbs, (line, col))
+        });
+        println!("probe table-last up {step}: {state:?}");
+    }
+
+    editor.read_with(cx, |editor, _| {
+        assert!(
+            !editor.document.visible_blocks().is_empty(),
+            "the walk must not destroy the document view"
+        );
+    });
 }

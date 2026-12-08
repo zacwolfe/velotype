@@ -37,6 +37,7 @@ mod history;
 mod persistence;
 pub(crate) mod picgo;
 mod render;
+mod rows;
 mod runtime_context;
 mod search;
 pub(crate) mod search_match;

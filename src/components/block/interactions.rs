@@ -7,16 +7,17 @@ use std::time::Duration;
 
 use gpui::*;
 
-use super::CollapsedCaretAffinity;
+use super::{CaretWrapAffinity, CollapsedCaretAffinity};
 use super::{
     Block, BlockEvent, BlockKind, InlineFormat, InlineTextTree, PastedImageSource, UndoCaptureKind,
 };
 use crate::components::markdown::paste::should_split_plain_multiline_paste;
 use crate::components::{
     BlockDown, BlockUp, BoldSelection, CodeSelection, Copy, Cut, Delete, DeleteBack,
-    DismissTransientUi, End, ExitCodeBlock, FocusNext, FocusPrev, Home, IndentBlock,
-    ItalicSelection, MoveLeft, MoveRight, Newline, OutdentBlock, Paste, SelectAll, SelectEnd,
-    SelectHome, SelectLeft, SelectRight, UnderlineSelection, WordDeleteBack, WordDeleteForward,
+    DeleteToLineEnd, DeleteToLineStart, DismissTransientUi, End, ExitCodeBlock, FocusNext,
+    FocusPrev, Home, IndentBlock, ItalicSelection, MoveLeft, MoveRight, Newline, OutdentBlock,
+    Paste, SelectAll, SelectBlockDown, SelectBlockUp, SelectDown, SelectEnd, SelectHome,
+    SelectLeft, SelectRight, SelectUp, UnderlineSelection, WordDeleteBack, WordDeleteForward,
     WordMoveLeft, WordMoveRight, WordSelectLeft, WordSelectRight,
 };
 
@@ -329,7 +330,10 @@ impl Block {
         // table/source/code/quote-like blocks keep local newline semantics,
         // while normal rendered blocks emit an editor-level split request.
         if self.is_table_cell() {
-            cx.emit(BlockEvent::RequestTableCellMoveVertical { delta: 1 });
+            cx.emit(BlockEvent::RequestTableCellMoveVertical {
+                delta: 1,
+                extend: false,
+            });
             return;
         }
 
@@ -603,6 +607,15 @@ impl Block {
             return;
         }
 
+        if self.selected_range.is_empty() && self.cursor_offset() == self.visible_len() {
+            // Nothing left to delete in this block; ask the editor to merge
+            // the next block's content in. The editor guards the no-next and
+            // atomic-structural cases because a block cannot inspect its
+            // neighbours.
+            cx.emit(BlockEvent::RequestMergeIntoNext);
+            return;
+        }
+
         if self.selected_range.is_empty() {
             self.select_to(self.next_boundary(self.cursor_offset()), cx);
         }
@@ -643,6 +656,59 @@ impl Block {
                 return;
             }
             self.select_to(self.next_word_start(self.cursor_offset()), cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    /// Deletes from the caret back to the start of the current visual line,
+    /// deferring start-of-line cases to grapheme backspace.
+    pub(crate) fn on_delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            let row_start = self
+                .current_visual_row_range()
+                .map(|range| range.start)
+                .unwrap_or(0);
+            if row_start == self.cursor_offset() {
+                // Nothing to the left on this row; defer to grapheme
+                // backspace, which handles block merge and downgrades.
+                self.on_delete_back(&DeleteBack, window, cx);
+                return;
+            }
+            self.select_to(row_start, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    /// Deletes from the caret forward to the end of the current visual line,
+    /// deferring end-of-line cases to grapheme delete.
+    pub(crate) fn on_delete_to_line_end(
+        &mut self,
+        _: &DeleteToLineEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            let row_end = self
+                .current_visual_row_range()
+                .map(|range| range.end)
+                .unwrap_or_else(|| self.visible_len());
+            if row_end == self.cursor_offset() {
+                // Nothing to the right on this row. An interior soft-wrap
+                // boundary is a true no-op: the following visual row still
+                // holds text. Only the final visual row of a hard line
+                // defers to grapheme delete, which merges with the next
+                // block when at end of line.
+                if self.caret_on_last_visual_row() {
+                    self.on_delete(&Delete, window, cx);
+                }
+                return;
+            }
+            self.select_to(row_end, cx);
         }
         self.replace_text_in_range(None, "", window, cx);
     }
@@ -718,10 +784,14 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.relinquish_cross_block_selection(cx);
         let preferred_x = self.vertical_anchor_x();
         if !self.move_cursor_vertically(-1, preferred_x, cx) {
             if self.is_table_cell() {
-                cx.emit(BlockEvent::RequestTableCellMoveVertical { delta: -1 });
+                cx.emit(BlockEvent::RequestTableCellMoveVertical {
+                    delta: -1,
+                    extend: false,
+                });
                 return;
             }
             cx.emit(BlockEvent::RequestFocusPrev {
@@ -737,10 +807,14 @@ impl Block {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.relinquish_cross_block_selection(cx);
         let preferred_x = self.vertical_anchor_x();
         if !self.move_cursor_vertically(1, preferred_x, cx) {
             if self.is_table_cell() {
-                cx.emit(BlockEvent::RequestTableCellMoveVertical { delta: 1 });
+                cx.emit(BlockEvent::RequestTableCellMoveVertical {
+                    delta: 1,
+                    extend: false,
+                });
                 return;
             }
             // In a code block, Down from the last content line steps into the
@@ -757,6 +831,126 @@ impl Block {
         }
     }
 
+    /// Extends the selection upward one visual line via `SelectUp`.
+    pub(crate) fn on_select_up(&mut self, _: &SelectUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.on_select_vertical(-1, cx);
+    }
+
+    /// Extends the selection downward one visual line via `SelectDown`.
+    pub(crate) fn on_select_down(&mut self, _: &SelectDown, _window: &mut Window, cx: &mut Context<Self>) {
+        self.on_select_vertical(1, cx);
+    }
+
+    /// Extends the selection to the start of the paragraph (this block).
+    /// With a collapsed caret at the block start, asks the editor to select
+    /// the whole previous paragraph instead; at the document start the
+    /// request finds no neighbour and is a no-op.
+    pub(crate) fn on_select_block_up(
+        &mut self,
+        _: &SelectBlockUp,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() && self.selected_range.start == 0 {
+            cx.emit(BlockEvent::RequestSelectBlockUp);
+            return;
+        }
+        let end = self.selected_range.end.max(self.cursor_offset());
+        self.selected_range = 0..end;
+        self.selection_reversed = true;
+        self.marked_range = None;
+        self.vertical_motion_x = None;
+        self.cursor_blink_epoch = std::time::Instant::now();
+        cx.notify();
+    }
+
+    /// Extends the selection to the end of the paragraph (this block).
+    /// With a collapsed caret at the block end, asks the editor to select
+    /// the whole next paragraph instead; at the document end the request
+    /// finds no neighbour and is a no-op.
+    pub(crate) fn on_select_block_down(
+        &mut self,
+        _: &SelectBlockDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() && self.cursor_offset() == self.visible_len() {
+            cx.emit(BlockEvent::RequestSelectBlockDown);
+            return;
+        }
+        let start = self.selected_range.start.min(self.cursor_offset());
+        self.selected_range = start..self.visible_len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.vertical_motion_x = None;
+        self.cursor_blink_epoch = std::time::Instant::now();
+        cx.notify();
+    }
+
+    /// Extends the selection one visual line vertically, handing off to the
+    /// editor at a block boundary.
+    fn on_select_vertical(&mut self, direction: i32, cx: &mut Context<Self>) {
+        if self.is_table_cell() {
+            cx.emit(BlockEvent::RequestTableCellMoveVertical {
+                delta: direction,
+                extend: true,
+            });
+            return;
+        }
+        let preferred_x = self.vertical_anchor_x();
+        if !self.cross_block_selection_active
+            && self.extend_selection_vertically(direction, preferred_x, cx)
+        {
+            return;
+        }
+        let (anchor, _) = if self.selected_range.is_empty() {
+            (self.cursor_offset(), self.cursor_offset())
+        } else if self.selection_reversed {
+            (self.selected_range.end, self.selected_range.start)
+        } else {
+            (self.selected_range.start, self.selected_range.end)
+        };
+        cx.emit(BlockEvent::RequestSelectVertical {
+            direction,
+            preferred_x: f32::from(preferred_x),
+            anchor,
+        });
+    }
+
+    /// Drops this block's editor-owned selection state before a local caret
+    /// or selection mutation, so stale cross-block highlights can never
+    /// outlive the mutation, and asks the editor to dissolve its side in the
+    /// same dispatch. The block-local state then becomes the single source of
+    /// truth. `Block` has no editor handle, so the editor-side clear travels
+    /// as a `BlockEvent`.
+    fn relinquish_cross_block_selection(&mut self, cx: &mut Context<Self>) {
+        if self.editor_selection_range.is_some() || self.cross_block_selection_active {
+            self.editor_selection_range = None;
+            self.set_cross_block_selection_active(false);
+            cx.emit(BlockEvent::RequestClearCrossBlockSelection);
+        }
+    }
+
+    /// Whether this block currently owns editor-wide selection state that a
+    /// caret motion must hand back to the editor instead of resetting.
+    fn owns_cross_block_selection(&self) -> bool {
+        !self.is_table_cell()
+            && (self.editor_selection_range.is_some() || self.cross_block_selection_active)
+    }
+
+    /// Anchor offset used when handing an active cross-block selection to the
+    /// editor: the caret when the local range is empty, otherwise the
+    /// focus-side end of the local range (the block-local head).
+    fn cross_block_handoff_anchor(&self) -> usize {
+        if self.selected_range.is_empty() {
+            self.cursor_offset()
+        } else if self.selection_reversed {
+            self.selected_range.end
+        } else {
+            self.selected_range.start
+        }
+    }
+
     /// Moves left through projected syntax or grapheme boundaries.
     pub(crate) fn on_move_left(
         &mut self,
@@ -764,10 +958,12 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.relinquish_cross_block_selection(cx);
         if self.selected_range.is_empty() {
             if let Some((target, affinity)) = self.projected_move_left_target(self.cursor_offset())
             {
                 self.assign_collapsed_selection_offset(target, affinity, None);
+                self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
                 self.cursor_blink_epoch = std::time::Instant::now();
                 cx.notify();
             } else {
@@ -779,9 +975,12 @@ impl Block {
                     return;
                 }
                 self.move_to(previous, cx);
+                self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(previous);
             }
         } else {
-            self.move_to(self.selected_range.start, cx);
+            let anchor = self.selected_range.start;
+            self.move_to(anchor, cx);
+            self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(anchor);
         }
     }
 
@@ -792,11 +991,13 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.relinquish_cross_block_selection(cx);
         if self.selected_range.is_empty() {
             if let Some((target, affinity)) =
                 self.projected_move_right_target(self.selected_range.end)
             {
                 self.assign_collapsed_selection_offset(target, affinity, None);
+                self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
                 self.cursor_blink_epoch = std::time::Instant::now();
                 cx.notify();
             } else {
@@ -808,20 +1009,52 @@ impl Block {
                     return;
                 }
                 self.move_to(next, cx);
+                self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(next);
             }
         } else {
-            self.move_to(self.selected_range.end, cx);
+            let anchor = self.selected_range.end;
+            self.move_to(anchor, cx);
+            self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(anchor);
         }
     }
 
-    /// Moves the caret to the start of visible block text.
+    /// Moves the caret to the start of the visual line.
     pub(crate) fn on_home(&mut self, _: &Home, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, cx);
+        self.relinquish_cross_block_selection(cx);
+        let target = self.home_line_target();
+        self.move_to(target, cx);
+        // A caret that lands on an interior wrap boundary by retreating to a
+        // row start paints at the start of the FOLLOWING row, so the next
+        // Home stays on that row instead of crossing the boundary again.
+        self.caret_wrap_affinity = CaretWrapAffinity::Downstream;
     }
 
-    /// Moves the caret to the end of visible block text.
+    /// Moves the caret to the end of the visual line.
     pub(crate) fn on_end(&mut self, _: &End, _window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.visible_len(), cx);
+        self.relinquish_cross_block_selection(cx);
+        let target = self.end_line_target();
+        self.move_to(target, cx);
+        // End always leaves the caret on the row it visually ended, so a
+        // subsequent Home retreats to that row's start.
+        self.caret_wrap_affinity = CaretWrapAffinity::Upstream;
+    }
+
+    /// Line-start target for Home/SelectHome.
+    ///
+    /// Targets the current soft-wrapped visual row, falling back to the hard
+    /// line when no current shaped layout exists. Source mode wraps its raw
+    /// text like Rendered mode, so the visual-row target applies there too;
+    /// the fallback still guarantees a hard-line answer for unshaped or
+    /// stale-layout blocks.
+    fn home_line_target(&self) -> usize {
+        self.current_visual_row_range()
+            .map(|range| range.start)
+            .unwrap_or_else(|| self.current_hard_line_range().start)
+    }
+
+    /// Line-end target for End/SelectEnd, mirroring [`Self::home_line_target`].
+    fn end_line_target(&self) -> usize {
+        self.visual_line_end_target()
     }
 
     /// Extends selection left through projection or grapheme boundaries.
@@ -831,11 +1064,23 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((target, _)) = self.projected_move_left_target(self.cursor_offset()) {
-            self.select_to(target, cx);
-        } else {
-            self.select_to(self.previous_boundary(self.cursor_offset()), cx);
+        if self.owns_cross_block_selection() {
+            cx.emit(BlockEvent::RequestSelectHorizontal {
+                direction: -1,
+                anchor: self.cross_block_handoff_anchor(),
+                row_target: None,
+            });
+            return;
         }
+        self.relinquish_cross_block_selection(cx);
+        let target = if let Some((target, _)) = self.projected_move_left_target(self.cursor_offset())
+        {
+            target
+        } else {
+            self.previous_boundary(self.cursor_offset())
+        };
+        self.select_to(target, cx);
+        self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
     }
 
     /// Extends selection right through projection or grapheme boundaries.
@@ -845,11 +1090,23 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((target, _)) = self.projected_move_right_target(self.cursor_offset()) {
-            self.select_to(target, cx);
-        } else {
-            self.select_to(self.next_boundary(self.cursor_offset()), cx);
+        if self.owns_cross_block_selection() {
+            cx.emit(BlockEvent::RequestSelectHorizontal {
+                direction: 1,
+                anchor: self.cross_block_handoff_anchor(),
+                row_target: None,
+            });
+            return;
         }
+        self.relinquish_cross_block_selection(cx);
+        let target = if let Some((target, _)) = self.projected_move_right_target(self.cursor_offset())
+        {
+            target
+        } else {
+            self.next_boundary(self.cursor_offset())
+        };
+        self.select_to(target, cx);
+        self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
     }
 
     /// Moves the caret to the preceding word start.
@@ -859,7 +1116,10 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.move_to(self.previous_word_start(self.cursor_offset()), cx);
+        self.relinquish_cross_block_selection(cx);
+        let target = self.previous_word_start(self.cursor_offset());
+        self.move_to(target, cx);
+        self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
     }
 
     /// Moves the caret to the next word start.
@@ -869,7 +1129,10 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.move_to(self.next_word_start(self.cursor_offset()), cx);
+        self.relinquish_cross_block_selection(cx);
+        let target = self.next_word_start(self.cursor_offset());
+        self.move_to(target, cx);
+        self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
     }
 
     /// Extends selection to the preceding word start.
@@ -879,7 +1142,10 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_to(self.previous_word_start(self.cursor_offset()), cx);
+        self.relinquish_cross_block_selection(cx);
+        let target = self.previous_word_start(self.cursor_offset());
+        self.select_to(target, cx);
+        self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
     }
 
     /// Extends selection to the next word start.
@@ -889,26 +1155,44 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_to(self.next_word_start(self.cursor_offset()), cx);
+        self.relinquish_cross_block_selection(cx);
+        let target = self.next_word_start(self.cursor_offset());
+        self.select_to(target, cx);
+        self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
     }
 
-    /// Requests focus at the start of the previous visible block.
+    /// Moves the caret to the start of the current paragraph; when already
+    /// there, requests focus at the start of the previous visible block.
     pub(crate) fn on_block_up(
         &mut self,
         _: &BlockUp,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.relinquish_cross_block_selection(cx);
+        if self.cursor_offset() > 0 {
+            self.move_to(0, cx);
+            self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(0);
+            return;
+        }
         cx.emit(BlockEvent::RequestBlockUp);
     }
 
-    /// Requests focus at the start of the next visible block.
+    /// Moves the caret to the end of the current paragraph; when already
+    /// there, requests focus at the start of the next visible block.
     pub(crate) fn on_block_down(
         &mut self,
         _: &BlockDown,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.relinquish_cross_block_selection(cx);
+        if self.cursor_offset() < self.visible_len() {
+            let target = self.visible_len();
+            self.move_to(target, cx);
+            self.caret_wrap_affinity = self.caret_wrap_affinity_for_offset(target);
+            return;
+        }
         cx.emit(BlockEvent::RequestBlockDown);
     }
 
@@ -932,24 +1216,51 @@ impl Block {
         }
     }
 
-    /// Extends selection to the start of visible text.
+    /// Extends selection to the start of the visual line.
     pub(crate) fn on_select_home(
         &mut self,
         _: &SelectHome,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_to(0, cx);
+        if self.owns_cross_block_selection() {
+            cx.emit(BlockEvent::RequestSelectHorizontal {
+                direction: -1,
+                anchor: self.cross_block_handoff_anchor(),
+                row_target: Some(self.home_line_target()),
+            });
+            return;
+        }
+        self.relinquish_cross_block_selection(cx);
+        let target = self.home_line_target();
+        self.select_to(target, cx);
+        // The selection focus lands on a row start, so it paints at the
+        // start of the FOLLOWING row; a repeated SelectHome stays on that
+        // row instead of crossing the boundary again.
+        self.caret_wrap_affinity = CaretWrapAffinity::Downstream;
     }
 
-    /// Extends selection to the end of visible text.
+    /// Extends selection to the end of the visual line.
     pub(crate) fn on_select_end(
         &mut self,
         _: &SelectEnd,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_to(self.visible_len(), cx);
+        if self.owns_cross_block_selection() {
+            cx.emit(BlockEvent::RequestSelectHorizontal {
+                direction: 1,
+                anchor: self.cross_block_handoff_anchor(),
+                row_target: Some(self.end_line_target()),
+            });
+            return;
+        }
+        self.relinquish_cross_block_selection(cx);
+        let target = self.end_line_target();
+        self.select_to(target, cx);
+        // The selection focus lands on the row it visually ended, so a
+        // subsequent SelectHome retreats to that row's start.
+        self.caret_wrap_affinity = CaretWrapAffinity::Upstream;
     }
 
     /// Copies the selected visible text to the clipboard.

@@ -841,6 +841,12 @@ pub enum BlockEvent {
         /// Inline content to append to the previous block.
         content: InlineTextTree,
     },
+    /// The user pressed Delete at the end of this block with an empty
+    /// selection; the next block's inline content should be appended to
+    /// this block. Payload-free because a block cannot see its neighbour's
+    /// content (unlike Prev, which ships its title). No-op when there is no
+    /// next block or either neighbour is atomic structural.
+    RequestMergeIntoNext,
     /// A multi-line paste was detected; the editor must split the pasted
     /// lines into separate blocks and re-attach the leading/trailing text
     /// to the correct positions.
@@ -882,6 +888,9 @@ pub enum BlockEvent {
         /// Coalescing policy for the replacement.
         undo_kind: UndoCaptureKind,
     },
+    /// A block-local caret or selection mutation superseded the editor-wide
+    /// selection; the editor should dissolve it and every stale block highlight.
+    RequestClearCrossBlockSelection,
     /// Ctrl/Cmd+A was pressed in rendered editing. The editor decides whether
     /// this press selects the focused block or upgrades to all rendered blocks.
     RequestRenderedSelectAll,
@@ -924,6 +933,8 @@ pub enum BlockEvent {
     RequestTableCellMoveVertical {
         /// Signed row step.
         delta: i32,
+        /// Extend the editor-wide selection instead of moving the caret alone.
+        extend: bool,
     },
     /// Append one empty column to a native table.
     RequestAppendTableColumn,
@@ -968,10 +979,41 @@ pub enum BlockEvent {
         /// Horizontal caret position to preserve when available.
         preferred_x: Option<f32>,
     },
+    /// The user pressed Shift+Up/Down and the selection must continue
+    /// vertically, possibly into an adjacent block.
+    RequestSelectVertical {
+        /// -1 to extend up, 1 to extend down.
+        direction: i32,
+        /// Horizontal caret position to preserve, in device pixels.
+        preferred_x: f32,
+        /// Block-local visible byte offset of the fixed selection anchor.
+        anchor: usize,
+    },
+    /// The user pressed Shift+Left/Right or Shift+Home/End and an active
+    /// cross-block selection must move its head horizontally instead of
+    /// resetting. When the head already sits at the emitting block's edge in
+    /// the direction of travel, the editor hops into the adjacent visible
+    /// block instead.
+    RequestSelectHorizontal {
+        /// Direction of travel: -1 toward the row start / previous block,
+        /// +1 toward the row end / next block.
+        direction: i32,
+        /// Block-local visible byte offset of the fixed selection anchor.
+        anchor: usize,
+        /// Precomputed block-local visible byte offset for the Shift+Home/End
+        /// visual row edge; None steps one grapheme in `direction`.
+        row_target: Option<usize>,
+    },
     /// Move focus to the start of the previous visible block.
     RequestBlockUp,
     /// Move focus to the start of the next visible block.
     RequestBlockDown,
+    /// The user pressed the paragraph-select shortcut with the caret at the
+    /// start of this block; select the whole previous paragraph instead.
+    RequestSelectBlockUp,
+    /// The user pressed the paragraph-select shortcut with the caret at the
+    /// end of this block; select the whole next paragraph instead.
+    RequestSelectBlockDown,
     /// This block should be deleted (empty and backspace/delete pressed).
     RequestDelete,
     /// The user clicked this block; notify siblings so they re-render

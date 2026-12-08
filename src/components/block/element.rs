@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gpui::*;
 
+use super::runtime::CaretWrapAffinity;
 use super::{Block, InlineFootnoteHit, InlineLinkHit, code_highlight_color};
 use crate::components::HtmlCssColor;
 use crate::theme::{ThemeColors, ThemeManager};
@@ -341,7 +342,7 @@ fn wrap_boundary_offset(line: &WrappedLine, wrap_idx: usize) -> Option<usize> {
 }
 
 /// Lists byte offsets that delimit the line's soft-wrapped rows.
-fn wrapped_row_offsets(line: &WrappedLine) -> Vec<usize> {
+pub(super) fn wrapped_row_offsets(line: &WrappedLine) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(line.wrap_boundaries().len() + 2);
     offsets.push(0);
     for wrap_idx in 0..line.wrap_boundaries().len() {
@@ -352,6 +353,51 @@ fn wrapped_row_offsets(line: &WrappedLine) -> Vec<usize> {
     offsets.push(line.len());
     offsets.dedup();
     offsets
+}
+
+/// Returns the byte range of the soft-wrapped visual row containing `offset`,
+/// with an explicit wrap-boundary affinity.
+///
+/// `Upstream` (the default): an offset exactly on an interior soft-wrap
+/// boundary belongs to the PRECEDING row, so every row owns offsets up to and
+/// including its end. `Downstream`: interior boundaries belong to the
+/// FOLLOWING row, matching a caret that arrives from the row below. The final
+/// row keeps end-of-line ownership under both affinities, so End never crosses
+/// a hard line.
+pub(super) fn wrapped_row_bounds_for_offset_with_affinity(
+    line: &WrappedLine,
+    offset: usize,
+    affinity: CaretWrapAffinity,
+) -> Option<Range<usize>> {
+    let offsets = wrapped_row_offsets(line);
+    let clamped = offset.min(line.len());
+    let row_count = offsets.len().saturating_sub(1);
+    for row_idx in 0..row_count {
+        let (row_start, row_end) = (offsets[row_idx], offsets[row_idx + 1]);
+        // Row offsets are strictly increasing, so the first row that owns the
+        // offset wins. Upstream resolves interior boundaries to the preceding
+        // row (`clamped <= row_end`); Downstream skips a row when the offset
+        // sits on its end boundary and hands it to the following row, except
+        // on the final row, which keeps end-of-line ownership.
+        let owns = match affinity {
+            CaretWrapAffinity::Upstream => clamped <= row_end,
+            CaretWrapAffinity::Downstream => clamped < row_end || row_end == line.len(),
+        };
+        if owns {
+            return Some(row_start..row_end);
+        }
+    }
+    None
+}
+
+/// Returns the byte offset ending the soft-wrapped row that starts at
+/// `row_end`, or `None` when `row_end` is already the end of the hard line.
+/// End uses this to advance through successive visual rows.
+pub(super) fn next_wrapped_row_end(line: &WrappedLine, row_end: usize) -> Option<usize> {
+    wrapped_row_offsets(line)
+        .windows(2)
+        .find(|window| window[0] == row_end)
+        .map(|window| window[1])
 }
 
 /// Computes the aligned x origin of one soft-wrapped row.
@@ -374,20 +420,35 @@ fn wrapped_row_origin_x(
     }
 }
 
-/// Locates a byte offset within a shaped line, choosing the next row when
-/// requested at a soft-wrap boundary.
-pub(super) fn position_for_offset(
+/// Locates a byte offset within a shaped line, with an explicit
+/// wrap-boundary affinity.
+///
+/// `Upstream` (the default): an offset exactly on an interior soft-wrap
+/// boundary belongs to the PRECEDING row, matching
+/// [`wrapped_row_bounds_for_offset_with_affinity`] and GPUI's own
+/// [`WrappedLine::position_for_index`]. `Downstream`: interior boundaries
+/// belong to the FOLLOWING row, painting the caret at x=0 on that row. The
+/// end-of-line offset falls through to GPUI's lookup unchanged.
+pub(super) fn position_for_offset_with_affinity(
     line: &WrappedLine,
     offset: usize,
     line_height: Pixels,
-    prefer_next_wrap_start: bool,
+    affinity: CaretWrapAffinity,
 ) -> Option<Point<Pixels>> {
     let offsets = wrapped_row_offsets(line);
     for row_idx in 0..offsets.len().saturating_sub(1) {
         let row_start = offsets[row_idx];
         let row_end = offsets[row_idx + 1];
-        let is_start_of_wrapped_row = prefer_next_wrap_start && row_idx > 0 && offset == row_start;
-        if is_start_of_wrapped_row || (offset >= row_start && offset < row_end) {
+        let owns_offset = match affinity {
+            CaretWrapAffinity::Upstream => {
+                (offset >= row_start && offset < row_end)
+                    || (offset == row_end && row_end < line.len())
+            }
+            CaretWrapAffinity::Downstream => {
+                (offset >= row_start && offset < row_end) || (offset == row_start)
+            }
+        };
+        if owns_offset {
             let row_start_x = line.unwrapped_layout.x_for_index(row_start);
             let x = line.unwrapped_layout.x_for_index(offset) - row_start_x;
             return Some(point(x, line_height * row_idx as f32));
@@ -397,7 +458,33 @@ pub(super) fn position_for_offset(
     line.position_for_index(offset, line_height)
 }
 
-/// Returns the cursor rectangle for a flat visible-text byte offset.
+/// Returns the cursor rectangle for a flat visible-text byte offset, with an
+/// explicit wrap-boundary affinity.
+pub(super) fn cursor_bounds_for_offset_with_affinity(
+    lines: &[WrappedLine],
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    text: &str,
+    offset: usize,
+    align: TextAlign,
+    cursor_width: Pixels,
+    affinity: CaretWrapAffinity,
+) -> Option<Bounds<Pixels>> {
+    let ranges = hard_line_ranges(text);
+    let (line_idx, offset_in_line) = line_index_for_offset(&ranges, offset);
+    let layout = lines.get(line_idx)?;
+    let origin_x = aligned_line_left(layout, bounds, align);
+    let cursor_pos =
+        position_for_offset_with_affinity(layout, offset_in_line, line_height, affinity)?;
+    let y_offset = bounds.top() + wrapped_line_top(lines, line_height, line_idx);
+    Some(Bounds::new(
+        point(origin_x + cursor_pos.x, y_offset + cursor_pos.y),
+        size(cursor_width, line_height),
+    ))
+}
+
+/// Returns the cursor rectangle for a flat visible-text byte offset under the
+/// default `Upstream` affinity.
 pub(super) fn cursor_bounds_for_offset(
     lines: &[WrappedLine],
     bounds: Bounds<Pixels>,
@@ -407,16 +494,16 @@ pub(super) fn cursor_bounds_for_offset(
     align: TextAlign,
     cursor_width: Pixels,
 ) -> Option<Bounds<Pixels>> {
-    let ranges = hard_line_ranges(text);
-    let (line_idx, offset_in_line) = line_index_for_offset(&ranges, offset);
-    let layout = lines.get(line_idx)?;
-    let origin_x = aligned_line_left(layout, bounds, align);
-    let cursor_pos = position_for_offset(layout, offset_in_line, line_height, true)?;
-    let y_offset = bounds.top() + wrapped_line_top(lines, line_height, line_idx);
-    Some(Bounds::new(
-        point(origin_x + cursor_pos.x, y_offset + cursor_pos.y),
-        size(cursor_width, line_height),
-    ))
+    cursor_bounds_for_offset_with_affinity(
+        lines,
+        bounds,
+        line_height,
+        text,
+        offset,
+        align,
+        cursor_width,
+        CaretWrapAffinity::Upstream,
+    )
 }
 
 /// Returns the union of visible rectangles for a byte range, or a cursor
@@ -795,7 +882,7 @@ impl Element for CodeLanguageInputElement {
                     point(bounds.left() + start, bounds.top()),
                     point(bounds.left() + end, bounds.bottom()),
                 ),
-                theme.colors.selection,
+                theme.text_selection_color(theme.colors.code_language_input_bg, run_color),
             ))
         } else {
             None
@@ -1133,7 +1220,12 @@ impl Element for BlockTextElement {
             c
         };
         let cursor_width = theme.dimensions.cursor_width;
-        let selection_color = theme.colors.selection;
+        let selection_bg = if input.is_source_raw_mode() {
+            theme.colors.source_mode_block_bg
+        } else {
+            theme.colors.editor_background
+        };
+        let selection_color = theme.text_selection_color(selection_bg, style.color);
         let text_align = input.text_align();
 
         let (selection_quads, cursor_quad) =
@@ -1160,7 +1252,7 @@ impl Element for BlockTextElement {
                     let text = input.display_text();
                     (
                         vec![],
-                        cursor_bounds_for_offset(
+                        cursor_bounds_for_offset_with_affinity(
                             &lines,
                             text_bounds,
                             line_height,
@@ -1168,6 +1260,7 @@ impl Element for BlockTextElement {
                             cursor,
                             text_align,
                             px(cursor_width),
+                            input.caret_wrap_affinity,
                         )
                         .map(|bounds| fill(bounds, cursor_color)),
                     )
@@ -1365,6 +1458,7 @@ impl Element for BlockTextElement {
 
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(lines);
+            input.last_layout_source_len = Some(input.display_text().len());
             input.last_bounds = Some(text_bounds);
             input.last_line_height = line_height;
         });
@@ -1377,9 +1471,13 @@ mod tests {
         link_at_position, source_line_number_gutter_width, source_line_number_tops,
         source_text_bounds, wrapped_line_height,
     };
-    use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, TableCellPosition};
+    use super::super::runtime::CaretWrapAffinity;
+    use crate::components::{
+        Block, BlockKind, BlockRecord, DeleteToLineEnd, End, Home, InlineTextTree, SelectEnd,
+        SelectHome, TableCellPosition,
+    };
     use gpui::{
-        AppContext, Bounds, Hsla, Modifiers, MouseButton, MouseDownEvent, SharedString,
+        AppContext, Bounds, Entity, Hsla, Modifiers, MouseButton, MouseDownEvent, SharedString,
         TestAppContext, TextAlign, TextRun, VisualTestContext, font, point, px, rgba, size,
     };
 
@@ -1408,6 +1506,257 @@ mod tests {
                 .expect("text should shape")
                 .into_vec()
         })
+    }
+
+    /// Builds a paragraph block whose narrow shaped layout is installed and
+    /// returns the block, its display text, and the soft-wrap row offsets of
+    /// its single hard line.
+    fn wrapped_paragraph_block(
+        cx: &mut VisualTestContext,
+    ) -> (Entity<Block>, String, Vec<usize>) {
+        let paragraph = "the quick brown fox jumps over the lazy dog while the sun sets slowly \
+                        behind distant hills and quiet rivers wind through the sleeping \
+                        valley below the misty mountains that guard the sleeping town \
+                        from the cold northern winds this evening";
+        let block = cx.new(|cx| {
+            Block::with_record(
+                cx,
+                BlockRecord::new(
+                    BlockKind::Paragraph,
+                    InlineTextTree::from_markdown(paragraph),
+                ),
+            )
+        });
+        let display_text = block.read_with(cx, |block, _| block.display_text().to_string());
+        let width = px(160.0);
+        let lines = shaped_lines(&display_text, width, cx);
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(width, px(320.0)));
+        let row_offsets = super::wrapped_row_offsets(&lines[0]);
+        assert!(
+            row_offsets.len() >= 4,
+            "expected at least three visual rows, got {}",
+            row_offsets.len().saturating_sub(1)
+        );
+        block.update(cx, |block, _| {
+            block.install_test_layout(lines);
+            block.last_bounds = Some(bounds);
+            block.last_line_height = px(20.0);
+        });
+        (block, display_text, row_offsets)
+    }
+
+    #[gpui::test]
+    async fn end_moves_to_visual_row_end_and_paints_caret_on_same_row(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (block, _display_text, row_offsets) = wrapped_paragraph_block(cx);
+        let first_row_end = row_offsets[1];
+        let second_row_end = row_offsets[2];
+
+        // Start mid-row on the first visual row.
+        block.update(cx, |block, _| block.selected_range = 5..5);
+
+        // End lands on the end of the current visual row, not the next row.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_end(&End, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, first_row_end..first_row_end);
+        });
+
+        // The caret paints on that same visual row, at its right edge.
+        block.read_with(cx, |block, _| {
+            let lines = block.last_layout.as_ref().expect("layout");
+            let bounds = block.last_bounds.expect("bounds");
+            let caret = super::cursor_bounds_for_offset(
+                lines,
+                bounds,
+                block.last_line_height,
+                block.display_text(),
+                first_row_end,
+                block.text_align(),
+                px(2.0),
+            )
+            .expect("caret bounds");
+            let origin_x = super::aligned_line_left(&lines[0], bounds, block.text_align());
+            let row_right_edge = origin_x + lines[0].unwrapped_layout.x_for_index(first_row_end);
+            assert_eq!(caret.top(), bounds.top());
+            assert_eq!(caret.left(), row_right_edge);
+        });
+
+        // A second End advances to the end of the next visual row.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_end(&End, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, second_row_end..second_row_end);
+        });
+    }
+
+    #[gpui::test]
+    async fn home_at_interior_wrap_boundary_lands_once_and_stays(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let (block, _display_text, row_offsets) = wrapped_paragraph_block(cx);
+        let first_row_end = row_offsets[1];
+
+        // Start mid-row on the second visual row.
+        block.update(
+            cx,
+            |block, _| block.selected_range = (first_row_end + 5)..(first_row_end + 5),
+        );
+
+        // Home lands on the interior boundary that opens the row.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_home(&Home, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, first_row_end..first_row_end);
+        });
+
+        // A second Home stays there: the caret landed on the row start with
+        // Downstream affinity, so it keeps painting at the start of the
+        // following row instead of crossing the boundary again.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_home(&Home, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, first_row_end..first_row_end);
+            assert_eq!(block.caret_wrap_affinity, CaretWrapAffinity::Downstream);
+        });
+    }
+
+    #[gpui::test]
+    async fn home_after_end_at_wrap_boundary_retreats_to_preceding_row_start(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let (block, _display_text, row_offsets) = wrapped_paragraph_block(cx);
+        let first_row_end = row_offsets[1];
+
+        // End lands on the interior wrap boundary with Upstream affinity: the
+        // caret owns the row it visually ended.
+        block.update(cx, |block, _| block.selected_range = 5..5);
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_end(&End, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, first_row_end..first_row_end);
+        });
+
+        // Home then retreats through the boundary to the start of the
+        // preceding visual row.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_home(&Home, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, row_offsets[0]..row_offsets[0]);
+        });
+    }
+
+    #[gpui::test]
+    async fn select_end_and_select_home_track_the_same_row_targets(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (block, _display_text, row_offsets) = wrapped_paragraph_block(cx);
+        let first_row_end = row_offsets[1];
+        let second_row_end = row_offsets[2];
+
+        block.update(cx, |block, _| block.selected_range = 5..5);
+
+        // SelectEnd extends to the end of the current visual row.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_select_end(&SelectEnd, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, 5..first_row_end);
+        });
+
+        // A second SelectEnd advances to the end of the next visual row.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_select_end(&SelectEnd, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, 5..second_row_end);
+        });
+
+        // SelectHome retreats to the start of the row owning the caret.
+        cx.update(|window, app| {
+            block.update(app, |block, cx| block.on_select_home(&SelectHome, window, cx));
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, 5..first_row_end);
+        });
+    }
+
+    #[gpui::test]
+    async fn delete_to_line_end_at_interior_wrap_boundary_is_a_noop(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (block, display_text, row_offsets) = wrapped_paragraph_block(cx);
+        let first_row_end = row_offsets[1];
+
+        // The caret sits exactly on an interior soft-wrap boundary, owned by
+        // the first visual row under the default Upstream affinity. Deleting
+        // to the line end must not delete the following row's text or merge
+        // blocks.
+        block.update(cx, |block, _| block.selected_range = first_row_end..first_row_end);
+
+        // Direct ownership: Upstream resolves the boundary to the FIRST row,
+        // which is not the last visual row, so DeleteToLineEnd has nothing
+        // to delete.
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.current_visual_row_range(), Some(0..first_row_end));
+            assert!(!block.caret_on_last_visual_row());
+        });
+
+        cx.update(|window, app| {
+            block.update(app, |block, cx| {
+                block.on_delete_to_line_end(&DeleteToLineEnd, window, cx)
+            });
+        });
+        block.read_with(cx, |block, _| {
+            assert_eq!(block.selected_range, first_row_end..first_row_end);
+            assert_eq!(block.display_text(), display_text.as_str());
+        });
+
+        // Paint ownership flips with affinity: Upstream paints the caret at
+        // the right edge of the first row, while Downstream (a caret that
+        // arrived from the row below) paints it at the start of the second
+        // row.
+        block.read_with(cx, |block, _| {
+            let lines = block.last_layout.as_ref().expect("layout");
+            let bounds = block.last_bounds.expect("bounds");
+            let origin_x = super::aligned_line_left(&lines[0], bounds, block.text_align());
+
+            let upstream = super::cursor_bounds_for_offset_with_affinity(
+                lines,
+                bounds,
+                block.last_line_height,
+                block.display_text(),
+                first_row_end,
+                block.text_align(),
+                px(2.0),
+                CaretWrapAffinity::Upstream,
+            )
+            .expect("upstream caret");
+            let row_one_right_edge =
+                origin_x + lines[0].unwrapped_layout.x_for_index(first_row_end);
+            assert_eq!(upstream.top(), bounds.top());
+            assert_eq!(upstream.left(), row_one_right_edge);
+
+            let downstream = super::cursor_bounds_for_offset_with_affinity(
+                lines,
+                bounds,
+                block.last_line_height,
+                block.display_text(),
+                first_row_end,
+                block.text_align(),
+                px(2.0),
+                CaretWrapAffinity::Downstream,
+            )
+            .expect("downstream caret");
+            assert_eq!(downstream.top(), bounds.top() + block.last_line_height);
+            assert_eq!(downstream.left(), origin_x);
+        });
     }
 
     #[test]
@@ -1526,7 +1875,7 @@ mod tests {
         });
 
         block.update(cx, |block, _cx| {
-            block.last_layout = Some(lines);
+            block.install_test_layout(lines);
             block.last_bounds = Some(bounds);
             block.last_line_height = px(20.0);
             block.selected_range = 0..0;

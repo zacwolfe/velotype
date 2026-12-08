@@ -16,11 +16,60 @@ use gpui::*;
 
 use super::{Editor, ImagePastePrompt};
 use crate::components::{
-    BlockEvent, BlockKind, BlockRecord, CollapsedCaretAffinity, IndentBlock, InlineTextTree,
-    OutdentBlock, PastedImageSource, TableCellPosition, is_table_row_candidate,
+    BlockEvent, BlockKind, BlockRecord, CaretWrapAffinity, CollapsedCaretAffinity, IndentBlock,
+    InlineTextTree, OutdentBlock, PastedImageSource, TableCellPosition, is_table_row_candidate,
     parse_root_table_region, parse_table_body_row,
 };
 use crate::config::{ImagePasteBehavior, read_app_preferences};
+
+/// Byte ranges of each hard-line (`\n`-separated) segment of a block's display
+/// text. Duplicated from the viewport-sync copy, which is private to that module.
+pub(super) fn page_hard_line_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (index, _) in text.match_indices('\n') {
+        ranges.push(start..index);
+        start = index + 1;
+    }
+    ranges.push(start..text.len());
+    ranges
+}
+
+/// Index of the hard line that owns `offset`.
+pub(super) fn page_line_index_for_offset(ranges: &[std::ops::Range<usize>], offset: usize) -> usize {
+    let clamped = offset.min(ranges.last().map(|range| range.end).unwrap_or(0));
+    for (index, range) in ranges.iter().enumerate() {
+        if clamped <= range.end {
+            return index;
+        }
+    }
+    ranges.len().saturating_sub(1)
+}
+
+/// The caret's painted row, measured before a page step mutates anything.
+struct PaintedCaretRow {
+    /// Top of the caret's wrapped row in viewport-content space.
+    row_y: Pixels,
+    /// The column anchor the previous vertical step carried, if any.
+    preferred_x: Option<Pixels>,
+}
+
+/// A page step's computed landing, before any mutation: where the caret
+/// walks to, the column anchor it carries, and how far it travels. Shared by
+/// the plain step, which collapses the span it leaves behind into a caret,
+/// and the extending step, which turns that span into the selection.
+pub(super) struct PageLanding {
+    /// The block the step starts from: the selection head.
+    pub(super) head_id: EntityId,
+    /// The block the step lands on.
+    pub(super) target_id: EntityId,
+    /// The offset the landing row starts at inside the target block.
+    pub(super) target_offset: usize,
+    /// The column anchor to carry across the step, if any.
+    pub(super) preferred_x: Option<Pixels>,
+    /// Document-space distance the caret travels from origin to landing.
+    pub(super) travelled: Pixels,
+}
 
 impl Editor {
     /// Finds the focused block or table cell for unmodified Tab handling.
@@ -195,6 +244,7 @@ impl Editor {
                 | BlockEvent::RequestQuoteBreak
                 | BlockEvent::RequestCalloutBreak
                 | BlockEvent::RequestMergeIntoPrev { .. }
+                | BlockEvent::RequestMergeIntoNext
                 | BlockEvent::RequestPasteMultiline { .. }
                 | BlockEvent::RequestPasteImage { .. }
                 | BlockEvent::RequestIndent
@@ -204,6 +254,7 @@ impl Editor {
                 | BlockEvent::RequestAppendTableColumn
                 | BlockEvent::RequestAppendTableRow
                 | BlockEvent::RequestDelete
+                | BlockEvent::RequestClearCrossBlockSelection
         )
     }
 
@@ -219,7 +270,7 @@ impl Editor {
     }
 
     /// Collapses a block selection at the supplied visible offset.
-    fn reset_block_cursor(block: &Entity<super::Block>, cursor: usize, cx: &mut Context<Self>) {
+    pub(super) fn reset_block_cursor(block: &Entity<super::Block>, cursor: usize, cx: &mut Context<Self>) {
         block.update(cx, move |block, cx| {
             block.selected_range = cursor..cursor;
             block.selection_reversed = false;
@@ -1234,47 +1285,430 @@ impl Editor {
         self.bump_scrollbar_visibility(cx);
     }
 
-    /// Scrolls upward by one viewport height.
+    /// Scrolls upward by one viewport height, walking the caret up with it.
     pub(crate) fn on_page_up(
         &mut self,
         _: &crate::components::PageUp,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let page = self.scroll_handle.bounds().size.height;
-        self.scroll_viewport_by(page, cx);
+        self.page_step(-1, cx);
     }
 
-    /// Scrolls downward by one viewport height.
+    /// Scrolls downward by one viewport height, walking the caret down with it.
     pub(crate) fn on_page_down(
         &mut self,
         _: &crate::components::PageDown,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let page = self.scroll_handle.bounds().size.height;
-        self.scroll_viewport_by(-page, cx);
+        self.page_step(1, cx);
     }
 
-    /// Scrolls the viewport to its top without moving the caret.
+    /// Scrolls upward by one viewport height, extending the selection up with
+    /// it: the anchor endpoint stays put while the head walks the page.
+    pub(crate) fn on_select_page_up(
+        &mut self,
+        _: &crate::components::SelectPageUp,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_step_extending(-1, cx);
+    }
+
+    /// Scrolls downward by one viewport height, extending the selection down
+    /// with it: the anchor endpoint stays put while the head walks the page.
+    pub(crate) fn on_select_page_down(
+        &mut self,
+        _: &crate::components::SelectPageDown,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_step_extending(1, cx);
+    }
+
+    /// Steps one viewport height, caret included. `direction` is -1 toward the
+    /// document start and 1 toward the end; the step height is the viewport
+    /// height the scroll step already uses, so a resized window pages by what is
+    /// actually on screen.
+    ///
+    /// A press the caret cannot take part in leaves the legacy scroll-only step
+    /// in charge; see [`Self::move_caret_by_page`] for what declines it.
+    pub(super) fn page_step(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let page = self.scroll_handle.bounds().size.height;
+        if !self.move_caret_by_page(direction, page, cx) {
+            self.scroll_viewport_by(page * if direction > 0 { -1.0 } else { 1.0 }, cx);
+        }
+    }
+
+    /// Steps one viewport height while extending the selection to the landing
+    /// row: caret and viewport travel exactly like [`Self::page_step`], but
+    /// the span the head leaves behind becomes the selection instead of
+    /// collapsing to a caret. A step the caret declines leaves the viewport to
+    /// scroll alone with the selection untouched.
+    pub(super) fn page_step_extending(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let page = self.scroll_handle.bounds().size.height;
+        let Some(landing) = self.page_landing(direction, page, cx) else {
+            self.scroll_viewport_by(page * if direction > 0 { -1.0 } else { 1.0 }, cx);
+            return;
+        };
+        self.extend_selection_to_page_landing(&landing, cx);
+        // Caret first, viewport second: focusing queues a scroll-into-view
+        // pass and the explicit offset below cancels it so the page step wins,
+        // the same ordering the plain step uses.
+        self.set_vertical_scroll_offset(self.scroll_handle.offset().y - landing.travelled, cx);
+    }
+
+    /// Moves the caret one page height in document layout space and scrolls by
+    /// exactly the distance the caret travelled, so the caret keeps its relative
+    /// position in the viewport and stays visible.
+    ///
+    /// Returns `false` when the caret declines the step, leaving the caller to
+    /// fall back to a plain viewport scroll. It declines when the viewport is
+    /// unmeasured, when the caret's block has no painted bounds to page from,
+    /// or when the landing row is one the caret already occupies. A table cell
+    /// pages like any other painted block: its painted row is a measured
+    /// extent, so the step leaves the cell and lands on the next measured row
+    /// past it. None of those paths panics or scrolls out of range.
+    fn move_caret_by_page(
+        &mut self,
+        direction: i32,
+        page: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(landing) = self.page_landing(direction, page, cx) else {
+            return false;
+        };
+        let Some(head) = self.focusable_entity_by_id(landing.head_id) else {
+            return false;
+        };
+        let Some(target) = self.focusable_entity_by_id(landing.target_id) else {
+            return false;
+        };
+        // The head owns the range this step dissolves, so collapse that block to
+        // a caret first: `clear_cross_block_selection` only drops the
+        // editor-owned highlight, and a block left holding a non-empty local
+        // range would paint it again as soon as focus returned to it.
+        if !head.read(cx).selected_range.is_empty() {
+            Self::reset_block_cursor(&head, head.read(cx).cursor_offset(), cx);
+        }
+
+        // Caret first, viewport second: focusing queues a scroll-into-view pass
+        // and the explicit offset below cancels it so the page step wins, the
+        // same ordering the jump handlers use.
+        self.clear_cross_block_selection(cx);
+        self.focus_block(landing.target_id);
+        let preferred_x = landing.preferred_x;
+        target.update(cx, |block, cx| {
+            block.move_to_with_preferred_x(landing.target_offset, preferred_x, cx);
+            // Keep the anchor alive for the next vertical step even when the
+            // landing row was too short and the offset clamped to its end.
+            block.vertical_motion_x = preferred_x;
+        });
+        self.set_vertical_scroll_offset(self.scroll_handle.offset().y - landing.travelled, cx);
+        true
+    }
+
+    /// Computes where a page step in `direction` lands without mutating
+    /// anything: the head it starts from, the block and offset it lands on,
+    /// the column anchor to carry, and the document-space travel. Returns
+    /// `None` when the caret declines the step, for the same reasons
+    /// [`Self::move_caret_by_page`] declines: an unmeasured viewport, a block
+    /// with no painted bounds, or a landing row the caret already occupies.
+    fn page_landing(
+        &self,
+        direction: i32,
+        page: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<PageLanding> {
+        if page <= px(0.0) {
+            return None;
+        }
+        // The selection head owns the origin of the move, not whichever block
+        // last emitted an event.
+        let head_id = self
+            .cross_block_selection
+            .map(|selection| selection.focus.entity_id)
+            .or(self.active_entity_id)?;
+        let Some(head) = self.focusable_entity_by_id(head_id) else {
+            return None;
+        };
+        // The origin has to be a row painted in the previous frame as well: its
+        // `last_bounds` are the only thing the travel is measured against.
+        if !self.row_painted_in_previous_frame(head.entity_id()) {
+            return None;
+        }
+        // Snapshot the caret's painted row and its column anchor before any
+        // mutation: the target search measures against the current scroll
+        // offset, and the anchor is what carries the column across blocks.
+        let Some(origin) = Self::painted_caret_row(&head, cx) else {
+            return None;
+        };
+        let signed_page = if direction > 0 { page } else { -page };
+        let Some((target_id, target_offset, target_row_y)) =
+            self.caret_row_at_painted_y(origin.row_y + signed_page, direction, cx)
+        else {
+            return None;
+        };
+        // A step that lands back on the row the caret already occupies has
+        // nowhere to go: at either end of the document the nearest row on the
+        // travel side is the caret's own row, and stepping onto that row's start
+        // would drag the caret backwards. Decline so the caller's scroll-only
+        // step takes over and clamps against the viewport it cannot leave.
+        if target_id == head.entity_id() && target_row_y == origin.row_y {
+            return None;
+        }
+        if self.focusable_entity_by_id(target_id).is_none() {
+            return None;
+        }
+        let travelled = target_row_y - origin.row_y;
+        Some(PageLanding {
+            head_id: head.entity_id(),
+            target_id,
+            target_offset,
+            preferred_x: origin.preferred_x,
+            travelled,
+        })
+    }
+
+    /// The caret's painted row and column anchor, or `None` when the block has
+    /// no painted bounds to page from. A block with painted bounds but no
+    /// resolved text layout (an image cell, or a cell still showing inline
+    /// visuals) has no rows to index into, so its origin is the top of the
+    /// bounds and the column anchor carries over unchanged.
+    fn painted_caret_row(block: &Entity<super::Block>, cx: &App) -> Option<PaintedCaretRow> {
+        let block = block.read(cx);
+        let bounds = block.last_bounds?;
+        let Some(lines) = block.last_layout.as_ref() else {
+            return Some(PaintedCaretRow {
+                row_y: bounds.top(),
+                preferred_x: block.vertical_motion_x,
+            });
+        };
+        let text = block.display_text();
+        if text.is_empty() || lines.is_empty() {
+            return None;
+        }
+        let ranges = page_hard_line_ranges(text);
+        let line_index = page_line_index_for_offset(&ranges, block.cursor_offset());
+        let row_y = lines
+            .iter()
+            .take(line_index)
+            .fold(px(0.0), |height, line| {
+                height + line.size(block.last_line_height).height
+            });
+        Some(PaintedCaretRow {
+            row_y: bounds.top() + row_y,
+            preferred_x: block.vertical_motion_x,
+        })
+    }
+
+    /// Whether `entity_id` was inside a painted window in the previous frame.
+    /// A windowed row that was culled keeps the `last_bounds` of the frame that
+    /// last painted it, which can belong to a completely different scroll
+    /// offset; a row that is not windowed is never culled, so its bounds are as
+    /// fresh as its last paint.
+    fn row_painted_in_previous_frame(&self, entity_id: EntityId) -> bool {
+        let Some(visible_index) = self.document.visible_index_for_entity_id(entity_id) else {
+            return true;
+        };
+        self.prev_painted_visible
+            .iter()
+            .any(|&(start, end)| visible_index >= start && visible_index < end)
+    }
+
+    /// Whether the block at `outer_index` in the visible order was inside a
+    /// painted window in the previous frame. Table cell rows share their
+    /// container's `outer_index`, and a container's visible index is its
+    /// position in the visible block order, so the container's paint window is
+    /// the check every row of the table inherits.
+    fn outer_index_painted_in_previous_frame(&self, outer_index: usize) -> bool {
+        self.prev_painted_visible
+            .iter()
+            .any(|&(start, end)| outer_index >= start && outer_index < end)
+    }
+
+    /// The caret row a page step lands on for `target_y` in viewport-content
+    /// space: the closest measured row whose top has not passed the target in
+    /// the direction of travel, its block, and the offset that row starts at.
+    ///
+    /// Staying on the travel side bounds a step to at most the page it covers,
+    /// which is what keeps the next step's origin where this one left it. A
+    /// target past the last measurable row settles on that row, so a press at
+    /// the document end is inert instead of overshooting.
+    ///
+    /// Rows come from the selection-row projection so a table pages through
+    /// its cells: the container is one painted box, but each cell is a row
+    /// with its own measured top, and a table taller than a page must offer
+    /// cells one page down as landing targets instead of stalling on the
+    /// caret's own row.
+    fn caret_row_at_painted_y(
+        &self,
+        target_y: Pixels,
+        direction: i32,
+        cx: &mut Context<Self>,
+    ) -> Option<(EntityId, usize, Pixels)> {
+        let rows = self.selection_rows(cx);
+        let mut best: Option<(Pixels, EntityId, usize, Pixels)> = None;
+        for row in &rows {
+            let entity_id = row.entity.entity_id();
+            // Only a row painted in the previous frame sits in the current
+            // coordinate space; a culled row keeps the bounds of the frame that
+            // last painted it, which may be a different scroll offset entirely.
+            // Cell rows inherit their table container's paint window through
+            // the shared outer index.
+            if !self.outer_index_painted_in_previous_frame(row.outer_index) {
+                continue;
+            }
+            let block = row.entity.read(cx);
+            let Some((row_y, offset)) = Self::page_row_near(block, target_y, direction) else {
+                continue;
+            };
+            let distance = if direction > 0 {
+                (target_y - row_y).max(px(0.0))
+            } else {
+                (row_y - target_y).max(px(0.0))
+            };
+            let better = match best {
+                Some((best_distance, ..)) => distance < best_distance,
+                None => true,
+            };
+            if better {
+                best = Some((distance, entity_id, offset, row_y));
+            }
+        }
+        if direction < 0 {
+            // The document start is a page up only when the step reaches past
+            // the top of the document content; otherwise the nearest measured
+            // row at or below the target must win so a step travels at most one
+            // page. Without this gate the clamped distance below is 0 whenever
+            // the target sits under the document top, and the start always wins.
+            let document_start_y =
+                self.scroll_handle.bounds().top() + self.scroll_handle.offset().y;
+            if target_y <= document_start_y {
+                if let Some(first) = rows.first() {
+                    let distance = document_start_y - target_y;
+                    let better = match best {
+                        Some((best_distance, ..)) => distance < best_distance,
+                        None => true,
+                    };
+                    if better {
+                        best =
+                            Some((distance, first.entity.entity_id(), 0, document_start_y));
+                    }
+                }
+            }
+        }
+        best.map(|(_, entity_id, offset, row_y)| (entity_id, offset, row_y))
+    }
+
+    /// The nearest measurable row on the travel side of `target_y`: travelling
+    /// down, the last row whose top has not passed the target yet; travelling up,
+    /// the first row at or below it. The row's painted top and the offset its
+    /// hard line starts at, so a step never lands past the page it covers.
+    fn page_row_near(
+        block: &super::Block,
+        target_y: Pixels,
+        direction: i32,
+    ) -> Option<(Pixels, usize)> {
+        let bounds = block.last_bounds?;
+        let lines = block.last_layout.as_ref()?;
+        if lines.is_empty() {
+            return None;
+        }
+        let text = block.display_text();
+        if text.is_empty() {
+            return None;
+        }
+        let ranges = page_hard_line_ranges(text);
+        let line_height = block.last_line_height;
+        let mut best: Option<(Pixels, usize)> = None;
+        let mut top = px(0.0);
+        for (line_index, line) in lines.iter().enumerate() {
+            let row_top = bounds.top() + top;
+            if direction > 0 {
+                // Past the target: every later row overshot it as well.
+                if row_top > target_y {
+                    return best;
+                }
+                best = Some((row_top, ranges.get(line_index)?.start));
+            } else if row_top >= target_y {
+                return Some((row_top, ranges.get(line_index)?.start));
+            }
+            top += line.size(line_height).height;
+        }
+        best
+    }
+
+    /// Scrolls the viewport to its top and moves the caret to the document
+    /// start.
     pub(crate) fn on_jump_to_top(
         &mut self,
         _: &crate::components::JumpToTop,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Establish the caret and focus first: focusing a block queues a
+        // scroll-into-view pass, and the explicit viewport scroll below clears
+        // that pass so the document top wins.
+        let boundary = self
+            .document
+            .visible_blocks()
+            .first()
+            .map(|visible| visible.entity.clone());
+        if let Some(entity) = boundary {
+            self.clear_cross_block_selection(cx);
+            self.focus_block(entity.entity_id());
+            Self::reset_block_cursor(&entity, 0, cx);
+        }
         self.set_vertical_scroll_offset(px(0.0), cx);
     }
 
-    /// Scrolls the viewport to its bottom without moving the caret.
+    /// Scrolls the viewport to its bottom and moves the caret to the document
+    /// end.
     pub(crate) fn on_jump_to_bottom(
         &mut self,
         _: &crate::components::JumpToBottom,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Same caret-first ordering as on_jump_to_top: the explicit scroll
+        // below clears the queued scroll-into-view pass.
+        let boundary = self
+            .document
+            .visible_blocks()
+            .last()
+            .map(|visible| visible.entity.clone());
+        if let Some(entity) = boundary {
+            // Read the length before the focus/caret updates so the block can
+            // never be read while a nested update holds it mutably.
+            let len = entity.read(cx).visible_len();
+            self.clear_cross_block_selection(cx);
+            self.focus_block(entity.entity_id());
+            Self::reset_block_cursor(&entity, len, cx);
+        }
         let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
         self.set_vertical_scroll_offset(-max_offset_y, cx);
+    }
+
+    /// Extends the selection to the start of the document.
+    pub(crate) fn on_select_document_start(
+        &mut self,
+        _: &crate::components::SelectDocumentStart,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_cross_block_selection_to_document_boundary(true, cx);
+    }
+
+    /// Extends the selection to the end of the document.
+    pub(crate) fn on_select_document_end(
+        &mut self,
+        _: &crate::components::SelectDocumentEnd,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_cross_block_selection_to_document_boundary(false, cx);
     }
 
     /// Scrolls the viewport vertically by `delta`. A positive `delta` moves
@@ -1576,13 +2010,22 @@ impl Editor {
                     cx,
                 );
             }
-            BlockEvent::RequestTableCellMoveVertical { delta } => {
-                self.focus_table_cell_vertical_neighbor(
-                    &binding.table_block,
-                    binding.position,
-                    *delta,
-                    cx,
-                );
+            BlockEvent::RequestTableCellMoveVertical { delta, extend } => {
+                if *extend {
+                    self.extend_cell_selection_vertically(
+                        &binding.table_block,
+                        binding.position,
+                        *delta,
+                        cx,
+                    );
+                } else {
+                    self.focus_table_cell_vertical_neighbor(
+                        &binding.table_block,
+                        binding.position,
+                        *delta,
+                        cx,
+                    );
+                }
             }
             BlockEvent::RequestNewline { .. } => {
                 let Some(location) = self
@@ -2089,6 +2532,61 @@ impl Editor {
                 self.finalize_pending_undo_capture(cx);
                 cx.notify();
             }
+            BlockEvent::RequestMergeIntoNext => {
+                let next_index = current_visible_index + 1;
+                if next_index >= visible_before.len() {
+                    // Last block: nothing to merge; caret already at end.
+                    return;
+                }
+                let next = visible_before[next_index].entity.clone();
+                if block.read(cx).kind().is_atomic_structural()
+                    || next.read(cx).kind().is_atomic_structural()
+                {
+                    // Never swallow tables, code fences, separators, rules,
+                    // or other self-contained structures. Table cells return
+                    // earlier through their own binding path.
+                    return;
+                }
+                let quote_related = self.block_is_quote_structure_related(&block, cx)
+                    || self.block_is_quote_structure_related(&next, cx);
+                self.prepare_undo_capture(crate::components::UndoCaptureKind::NonCoalescible, cx);
+
+                let content = next.read(cx).record.title.clone();
+                let cursor_pos = block.read(cx).display_text().len();
+                let adopted_children = super::tree::DocumentTree::take_children(&next, cx);
+                let removed_entity_id = next.entity_id();
+
+                self.document.with_structure_mutation(cx, |document, cx| {
+                    block.update(cx, {
+                        let content = content.clone();
+                        let adopted_children = adopted_children.clone();
+                        move |block, cx| {
+                            let mut next_title = block.record.title.clone();
+                            next_title.append_tree(content.clone());
+                            block.record.set_title(next_title);
+                            block.sync_render_cache();
+                            block.children.extend(adopted_children.clone());
+                            block.selected_range = cursor_pos..cursor_pos;
+                            block.selection_reversed = false;
+                            block.marked_range = None;
+                            block.vertical_motion_x = None;
+                            block.cursor_blink_epoch = Instant::now();
+                            cx.notify();
+                        }
+                    });
+                    let _ = document.remove_block_by_id_raw(removed_entity_id, cx);
+                });
+
+                self.focus_block(block.entity_id());
+                if quote_related {
+                    self.normalize_rendered_quote_structure(cx);
+                } else {
+                    self.rebuild_image_runtimes(cx);
+                }
+                self.mark_dirty(cx);
+                self.finalize_pending_undo_capture(cx);
+                cx.notify();
+            }
             BlockEvent::RequestPasteMultiline {
                 leading,
                 lines,
@@ -2475,7 +2973,10 @@ impl Editor {
                             .map(|v| v.entity.clone())
                         {
                             self.focus_block(landing.entity_id());
-                            landing.update(cx, |landing, cx| landing.move_to(0, cx));
+                            landing.update(cx, |landing, cx| {
+                                landing.move_to(0, cx);
+                                landing.caret_wrap_affinity = CaretWrapAffinity::Downstream;
+                            });
                             cx.notify();
                         }
                     }
@@ -2497,8 +2998,39 @@ impl Editor {
                 self.focus_block(target.entity_id());
                 target.update(cx, move |target, cx| {
                     target.move_to_with_preferred_x(offset, target_x, cx);
+                    // Moving DOWN into a block lands on the start of its
+                    // first visual row; Downstream ownership keeps the caret
+                    // there (not on the previous row's end) and the first
+                    // Home retreats to the row start.
+                    target.caret_wrap_affinity = CaretWrapAffinity::Downstream;
                 });
                 cx.notify();
+            }
+            BlockEvent::RequestSelectVertical {
+                direction,
+                preferred_x,
+                anchor,
+            } => {
+                self.extend_cross_block_selection_vertically(
+                    block.entity_id(),
+                    *direction,
+                    *preferred_x,
+                    *anchor,
+                    cx,
+                );
+            }
+            BlockEvent::RequestSelectHorizontal {
+                direction,
+                anchor,
+                row_target,
+            } => {
+                self.extend_cross_block_selection_horizontally(
+                    block.entity_id(),
+                    *direction,
+                    *anchor,
+                    *row_target,
+                    cx,
+                );
             }
             BlockEvent::RequestBlockUp => {
                 if current_visible_index == 0 {
@@ -2529,6 +3061,12 @@ impl Editor {
                 self.focus_block(target.entity_id());
                 target.update(cx, |target, cx| target.move_to(0, cx));
                 cx.notify();
+            }
+            BlockEvent::RequestSelectBlockUp => {
+                self.extend_cross_block_selection_to_neighbor_block(true, cx);
+            }
+            BlockEvent::RequestSelectBlockDown => {
+                self.extend_cross_block_selection_to_neighbor_block(false, cx);
             }
             BlockEvent::RequestDelete => {
                 if self.downgrade_empty_callout_body_to_quote(&block, cx) {
@@ -2599,6 +3137,12 @@ impl Editor {
                     visible.entity.update(cx, |_, cx| cx.notify());
                 }
                 cx.notify();
+            }
+            BlockEvent::RequestClearCrossBlockSelection => {
+                // The emitting block already dropped its own projection; dissolve
+                // the editor-wide selection and any stale highlights left on the
+                // blocks it spanned.
+                self.clear_cross_block_selection(cx);
             }
             BlockEvent::RequestRenderedSelectAll => {}
             BlockEvent::RequestExpandDiagram { .. } => {}
@@ -3790,7 +4334,10 @@ mod tests {
                 .expect("last row cell");
             editor.on_block_event(
                 cell,
-                &BlockEvent::RequestTableCellMoveVertical { delta: 1 },
+                &BlockEvent::RequestTableCellMoveVertical {
+                    delta: 1,
+                    extend: false,
+                },
                 cx,
             );
 
@@ -3818,7 +4365,10 @@ mod tests {
                 .expect("header cell");
             editor.on_block_event(
                 cell,
-                &BlockEvent::RequestTableCellMoveVertical { delta: -1 },
+                &BlockEvent::RequestTableCellMoveVertical {
+                    delta: -1,
+                    extend: false,
+                },
                 cx,
             );
 

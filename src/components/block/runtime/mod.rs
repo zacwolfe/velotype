@@ -173,6 +173,12 @@ pub struct Block {
     pub marked_range: Option<Range<usize>>,
     /// Last wrapped body layout, used for hit testing and caret geometry.
     pub last_layout: Option<Vec<WrappedLine>>,
+    /// Display-text length the current `last_layout` was shaped from. Paint
+    /// stamps this together with the layout; navigation resolvers consult the
+    /// layout only when [`Self::shaped_layout_is_current`] accepts it, so a
+    /// foreign or pre-edit layout degrades to hard-line targets instead of
+    /// silently steering the caret.
+    pub last_layout_source_len: Option<usize>,
     /// Last painted body text bounds.
     pub last_bounds: Option<Bounds<Pixels>>,
     /// Line height used with `last_layout`.
@@ -205,6 +211,9 @@ pub struct Block {
     pub cursor_blink_epoch: Instant,
     /// Preferred horizontal position for vertical cursor movement.
     pub vertical_motion_x: Option<Pixels>,
+    /// True while the editor owns an editor-wide selection that spans
+    /// blocks; this block then defers Shift+Up/Down to the editor.
+    pub(crate) cross_block_selection_active: bool,
     /// Running cursor repaint loop, cancelled when dropped.
     pub(super) cursor_blink_task: Option<Task<()>>,
     /// Cached projection used to show editable inline delimiters for the
@@ -220,6 +229,11 @@ pub struct Block {
     cached_display_text: SharedString,
     /// Which side of a projected delimiter owns a collapsed caret.
     collapsed_caret_affinity: CollapsedCaretAffinity,
+    /// Wrap-boundary affinity of the collapsed caret: which soft-wrapped
+    /// visual row a caret sitting exactly on an interior wrap boundary paints
+    /// on. Horizontal moves record the arrival side so Home/End targeting and
+    /// the caret rectangle agree on the row the user sees the caret on.
+    pub(crate) caret_wrap_affinity: CaretWrapAffinity,
     /// Active rich, source-raw, or code-raw editing semantics.
     pub(crate) edit_mode: EditMode,
     /// Whether source editing displays line numbers.
@@ -312,16 +326,28 @@ pub(crate) enum CollapsedCaretAffinity {
     OuterEnd,
 }
 
+/// Which soft-wrapped visual row a collapsed caret paints on when it sits
+/// exactly on an interior wrap boundary.
+///
+/// A caret between two wrapped rows is geometrically ambiguous: it can paint
+/// at the end of the preceding row (`Upstream`) or at the start of the
+/// following row (`Downstream`). Horizontal moves record the arrival side so
+/// that Home/End targeting and the caret rectangle agree on the row the user
+/// sees the caret on; unrelated movements reset to the `Upstream` default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CaretWrapAffinity {
+    /// Paint at the end of the preceding visual row (default).
+    #[default]
+    Upstream,
+    /// Paint at the start of the following visual row.
+    Downstream,
+}
+
 impl Block {
     pub(crate) fn render_cache(&self) -> &InlineRenderCache {
         self.render_cache
             .get_or_init(|| self.record.title.render_cache())
     }
-
-    pub(crate) fn cache_mut(&mut self) -> Option<&mut InlineRenderCache> {
-        self.render_cache.get_mut()
-    }
-
 
     pub fn with_record(cx: &mut Context<Self>, record: BlockRecord) -> Self {
         let edit_mode = EditMode::for_kind(&record.kind);
@@ -350,6 +376,7 @@ impl Block {
             editor_selection_settled: false,
             marked_range: None,
             last_layout: None,
+            last_layout_source_len: None,
             last_bounds: None,
             last_line_height: px(20.0),
             render_depth: 0,
@@ -366,11 +393,13 @@ impl Block {
             is_selecting: false,
             cursor_blink_epoch: Instant::now(),
             vertical_motion_x: None,
+            cross_block_selection_active: false,
             cursor_blink_task: None,
             projection: None,
             projection_cache_key: None,
             cached_display_text: SharedString::default(),
             collapsed_caret_affinity: CollapsedCaretAffinity::Default,
+            caret_wrap_affinity: CaretWrapAffinity::default(),
             edit_mode,
             show_source_line_numbers: false,
             table_runtime: None,
@@ -1143,6 +1172,13 @@ impl Block {
         affinity: CollapsedCaretAffinity,
         preferred_x: Option<Pixels>,
     ) {
+        // A collapsed caret supersedes any editor-owned cross-block highlight
+        // this block still projects. The editor dissolves its side through the
+        // BlockEvent path of the emitting handler; `Block` has no editor handle.
+        if self.editor_selection_range.take().is_some() || self.cross_block_selection_active {
+            self.editor_selection_range = None;
+            self.set_cross_block_selection_active(false);
+        }
         let clamped_offset = crate::text_offsets::floor_char_boundary(self.display_text(), offset);
         self.selected_range = clamped_offset..clamped_offset;
         self.selection_reversed = false;
@@ -2136,8 +2172,50 @@ impl Block {
         );
     }
 
+    /// True when `last_layout` was shaped from the block's current display
+    /// text. Paint stamps `last_layout` together with
+    /// `last_layout_source_len`; navigation resolvers consult the layout only
+    /// when both agree with `display_text()` and every shaped line matches its
+    /// hard-line length.
+    ///
+    /// The per-line shape check is the authoritative guard: a foreign fixture
+    /// can carry the same line COUNT as this block's hard lines while the
+    /// per-line lengths differ (`source_mode_home_and_end_ignore_stale_layout`
+    /// installs a 3-line layout over a 3-hard-line document), and the
+    /// source-length prefilter alone would wave that through. A stale or absent
+    /// layout therefore degrades navigation to hard-line targets, never to a
+    /// silent no-op.
+    fn shaped_layout_is_current(&self) -> bool {
+        let Some(lines) = self.last_layout.as_ref() else {
+            return false;
+        };
+        let text = self.display_text();
+        if self.last_layout_source_len != Some(text.len()) {
+            return false;
+        }
+        let ranges = super::element::hard_line_ranges(text);
+        lines.len() == ranges.len()
+            && lines
+                .iter()
+                .zip(ranges.iter())
+                .all(|(line, range)| line.len() == range.len())
+    }
+
+    /// Installs a layout the same way paint does, stamping the source-length
+    /// marker so test fixtures cannot drift out of sync with
+    /// [`Self::shaped_layout_is_current`]. The deliberate stale-layout test
+    /// bypasses this by assigning `last_layout` directly.
+    #[cfg(test)]
+    pub(crate) fn install_test_layout(&mut self, lines: Vec<WrappedLine>) {
+        self.last_layout = Some(lines);
+        self.last_layout_source_len = Some(self.display_text().len());
+    }
+
     /// Returns the laid-out hard line containing the display caret.
     fn current_line_layout_and_offset(&self) -> Option<(&WrappedLine, usize)> {
+        if !self.shaped_layout_is_current() {
+            return None;
+        }
         let lines = self.last_layout.as_ref()?;
         let text = self.display_text();
         let ranges = super::element::hard_line_ranges(text);
@@ -2146,17 +2224,86 @@ impl Block {
         Some((lines.get(line_idx)?, offset_in_line))
     }
 
+    /// Returns the absolute byte range of the soft-wrapped visual row
+    /// containing the display caret.
+    pub(super) fn current_visual_row_range(&self) -> Option<Range<usize>> {
+        if !self.shaped_layout_is_current() {
+            return None;
+        }
+        let lines = self.last_layout.as_ref()?;
+        let text = self.display_text();
+        let ranges = super::element::hard_line_ranges(text);
+        let (line_idx, offset_in_line) =
+            super::element::line_index_for_offset(&ranges, self.cursor_offset());
+        let line = lines.get(line_idx)?;
+        let row = super::element::wrapped_row_bounds_for_offset_with_affinity(
+            line,
+            offset_in_line,
+            self.caret_wrap_affinity,
+        )?;
+        let line_start = ranges.get(line_idx)?.start;
+        Some(line_start + row.start..line_start + row.end)
+    }
+
+    /// Returns the absolute byte range of the hard (markdown) line containing
+    /// the display caret, used as a fallback when the block has no shaped
+    /// layout.
+    pub(super) fn current_hard_line_range(&self) -> Range<usize> {
+        let text = self.display_text();
+        let ranges = super::element::hard_line_ranges(text);
+        let (line_idx, _) = super::element::line_index_for_offset(&ranges, self.cursor_offset());
+        ranges[line_idx].clone()
+    }
+
+    /// Returns true when the display caret sits on the final soft-wrapped row
+    /// of its hard line. An interior soft-wrap boundary is not the last row:
+    /// the following visual row still holds text there.
+    pub(super) fn caret_on_last_visual_row(&self) -> bool {
+        let Some((line, offset_in_line)) = self.current_line_layout_and_offset() else {
+            return true;
+        };
+        match super::element::wrapped_row_bounds_for_offset_with_affinity(
+            line,
+            offset_in_line,
+            self.caret_wrap_affinity,
+        ) {
+            Some(row) => row.end >= line.len(),
+            None => true,
+        }
+    }
+
+    /// Target offset for End and SelectEnd: the end of the visual row owning
+    /// the caret. When the caret already sits at that row's end, the target
+    /// advances to the end of the next soft-wrapped row; on the final visual
+    /// row the hard line's end is returned, so End never crosses into the
+    /// next block.
+    pub(super) fn visual_line_end_target(&self) -> usize {
+        let Some(row) = self.current_visual_row_range() else {
+            return self.current_hard_line_range().end;
+        };
+        if self.cursor_offset() < row.end {
+            return row.end;
+        }
+        let Some((line, _)) = self.current_line_layout_and_offset() else {
+            return row.end;
+        };
+        let line_start = self.current_hard_line_range().start;
+        super::element::next_wrapped_row_end(line, row.end - line_start)
+            .map(|end| line_start + end)
+            .unwrap_or(row.end)
+    }
+
     /// Returns the stored or measured x position for vertical caret movement.
     pub(super) fn vertical_anchor_x(&self) -> Pixels {
         self.vertical_motion_x
             .or_else(|| {
                 self.current_line_layout_and_offset()
                     .and_then(|(layout, offset_in_line)| {
-                        super::element::position_for_offset(
+                        super::element::position_for_offset_with_affinity(
                             layout,
                             offset_in_line,
                             self.last_line_height,
-                            true,
+                            self.caret_wrap_affinity,
                         )
                         .map(|position| position.x)
                     })
@@ -2164,33 +2311,57 @@ impl Block {
             .unwrap_or(px(0.0))
     }
 
-    /// Attempt to move the cursor up (direction < 0) or down one visual line
-    /// within the current block.  Returns false if the cursor is already at
-    /// the first or last line, so the editor can transfer focus instead.
-    pub(super) fn move_cursor_vertically(
-        &mut self,
+    /// Compute the flat character offset the cursor would land on when moving
+    /// `direction` (< 0 up, > 0 down) one visual line from `preferred_x`.
+    /// Returns `None` when the block has no hard line in that direction.
+    ///
+    /// A stale or absent shaped layout degrades to [`Self::hard_line_vertical_target`]
+    /// instead of a silent no-op; see [`Self::vertical_target`] for the shaped path.
+    /// Test-only: its callers are unit tests, so the binary build elides it.
+    #[cfg(test)]
+    pub(crate) fn vertical_target_offset(
+        &self,
         direction: i32,
         preferred_x: Pixels,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(lines) = self.last_layout.as_ref() else {
-            return false;
-        };
+    ) -> Option<usize> {
+        self.vertical_target(direction, preferred_x)
+            .map(|(offset, _)| offset)
+    }
+
+    /// Same lookup as `Self::vertical_target_offset`, additionally reporting
+    /// the wrap-boundary affinity the caret must carry on arrival.
+    ///
+    /// A hit test that clamps reports the target row's end boundary, which the
+    /// following row also claims. Owning that offset as `Upstream` keeps the
+    /// caret painted on the row the move aimed at; the generic
+    /// [`Self::caret_wrap_affinity_for_offset`] rule would hand the boundary to
+    /// the row below and repaint the caret where it already was.
+    pub(crate) fn vertical_target(
+        &self,
+        direction: i32,
+        preferred_x: Pixels,
+    ) -> Option<(usize, CaretWrapAffinity)> {
+        if !self.shaped_layout_is_current() {
+            let offset = self.hard_line_vertical_target(direction, preferred_x)?;
+            let affinity = self.caret_wrap_affinity_for_offset(offset);
+            return Some((offset, affinity));
+        }
+        let lines = self.last_layout.as_ref()?;
 
         let text = self.display_text();
         let ranges = super::element::hard_line_ranges(text);
         let (current_line_idx, offset_in_line) =
             super::element::line_index_for_offset(&ranges, self.cursor_offset());
         let Some(current_layout) = lines.get(current_line_idx) else {
-            return false;
+            return None;
         };
-        let Some(current_position) = super::element::position_for_offset(
+        let Some(current_position) = super::element::position_for_offset_with_affinity(
             current_layout,
             offset_in_line,
             self.last_line_height,
-            true,
+            self.caret_wrap_affinity,
         ) else {
-            return false;
+            return None;
         };
 
         let current_y =
@@ -2202,31 +2373,106 @@ impl Block {
             current_y + self.last_line_height + self.last_line_height / 2.0
         };
         if target_y < px(0.0) {
-            return false;
+            return None;
         }
 
         let total_height = lines.iter().fold(px(0.0), |height, line| {
             height + super::element::wrapped_line_height(line, self.last_line_height)
         });
         if target_y >= total_height {
-            return false;
+            return None;
         }
 
         let Some((target_line_idx, target_y_in_line)) =
             super::element::wrapped_line_for_y(lines, self.last_line_height, target_y)
         else {
-            return false;
+            return None;
         };
         let target_layout = &lines[target_line_idx];
         let target_point = point(preferred_x, target_y_in_line);
-        let target_offset_in_line =
+        let (target_offset_in_line, clamped) =
             match target_layout.closest_index_for_position(target_point, self.last_line_height) {
-                Ok(idx) | Err(idx) => idx,
+                Ok(idx) => (idx, false),
+                Err(idx) => (idx, true),
             };
+        let offset = ranges[target_line_idx].start + target_offset_in_line;
+        let affinity = if clamped {
+            CaretWrapAffinity::Upstream
+        } else {
+            self.caret_wrap_affinity_for_offset(offset)
+        };
+        Some((offset, affinity))
+    }
 
-        let flat_offset = ranges[target_line_idx].start + target_offset_in_line;
+    /// Hard-line fallback for `Self::vertical_target_offset` used when no
+    /// shaped layout can be trusted: stepping one hard line up/down lands on
+    /// the neighbouring hard line's start. Returns `None` at the document's
+    /// first/last hard line so the editor's block handoff still runs.
+    /// `preferred_x` is deliberately unused: the degraded target is a line
+    /// start, independent of the anchor column.
+    fn hard_line_vertical_target(&self, direction: i32, _preferred_x: Pixels) -> Option<usize> {
+        let ranges = super::element::hard_line_ranges(&self.display_text());
+        let (line_idx, _) = super::element::line_index_for_offset(&ranges, self.cursor_offset());
+        let target_idx = if direction < 0 {
+            line_idx.checked_sub(1)?
+        } else {
+            line_idx + 1
+        };
+        Some(ranges.get(target_idx)?.start)
+    }
+
+    /// Attempt to move the cursor up (direction < 0) or down one visual line
+    /// within the current block.  Returns false if the cursor is already at
+    /// the first or last line, so the editor can transfer focus instead.
+    pub(super) fn move_cursor_vertically(
+        &mut self,
+        direction: i32,
+        preferred_x: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let before = self.cursor_offset();
+        let Some((flat_offset, affinity)) = self.vertical_target(direction, preferred_x) else {
+            return false;
+        };
+        // A clamped hit test can land back on the boundary the caret already
+        // occupies. That is movement only if the affinity changes, in which case
+        // the caret paints one row away; claiming the key with neither change
+        // would strand it, because the editor hands focus off only on `false`.
+        if flat_offset == before && affinity == self.caret_wrap_affinity {
+            return false;
+        }
         self.move_to_with_preferred_x(flat_offset, Some(preferred_x), cx);
+        self.caret_wrap_affinity = affinity;
         true
+    }
+
+    /// Extend the selection up (direction < 0) or down one visual line within
+    /// the current block.  Returns false without mutating anything when the
+    /// block has no visual line in that direction.
+    pub(crate) fn extend_selection_vertically(
+        &mut self,
+        direction: i32,
+        preferred_x: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let before = self.cursor_offset();
+        let Some((target, affinity)) = self.vertical_target(direction, preferred_x) else {
+            return false;
+        };
+        // Same progress guarantee as `move_cursor_vertically`: report a move
+        // only when the offset or the painted row actually changes.
+        if target == before && affinity == self.caret_wrap_affinity {
+            return false;
+        }
+        self.select_to(target, cx);
+        self.caret_wrap_affinity = affinity;
+        self.vertical_motion_x = Some(preferred_x);
+        true
+    }
+
+    /// Records whether the editor currently owns a cross-block selection.
+    pub(crate) fn set_cross_block_selection_active(&mut self, active: bool) {
+        self.cross_block_selection_active = active;
     }
 
     /// Compute the character offset where the cursor should land when focus
@@ -2237,7 +2483,11 @@ impl Block {
         prefer_last_line: bool,
         preferred_x: Option<Pixels>,
     ) -> usize {
-        let Some(lines) = self.last_layout.as_ref() else {
+        let Some(lines) = self
+            .last_layout
+            .as_ref()
+            .filter(|_| self.shaped_layout_is_current())
+        else {
             return if prefer_last_line {
                 self.visible_len()
             } else {
@@ -2265,6 +2515,36 @@ impl Block {
         ranges[target_line_idx].start + offset_in_line
     }
 
+    /// Wrap-boundary affinity the collapsed caret should carry when it lands
+    /// on `offset`: a caret starting a soft-wrapped row paints at that row's
+    /// x=0 (`Downstream`), any other offset paints inside its row's text
+    /// (`Upstream`). Requires a current shaped layout; without one the
+    /// `Upstream` default is the only defensible answer.
+    pub(crate) fn caret_wrap_affinity_for_offset(&self, offset: usize) -> CaretWrapAffinity {
+        if !self.shaped_layout_is_current() {
+            return CaretWrapAffinity::Upstream;
+        }
+        let Some(lines) = self.last_layout.as_ref() else {
+            return CaretWrapAffinity::Upstream;
+        };
+        let text = self.display_text();
+        let ranges = super::element::hard_line_ranges(text);
+        let (line_idx, offset_in_line) = super::element::line_index_for_offset(&ranges, offset);
+        let Some(line) = lines.get(line_idx) else {
+            return CaretWrapAffinity::Upstream;
+        };
+        let row_offsets = super::element::wrapped_row_offsets(line);
+        let is_row_start = offset_in_line == 0
+            || row_offsets
+                .get(1..row_offsets.len().saturating_sub(1))
+                .is_some_and(|interior| interior.contains(&offset_in_line));
+        if is_row_start {
+            CaretWrapAffinity::Downstream
+        } else {
+            CaretWrapAffinity::Upstream
+        }
+    }
+
     /// Collapses the display selection and retains an optional vertical x anchor.
     pub fn move_to_with_preferred_x(
         &mut self,
@@ -2277,6 +2557,10 @@ impl Block {
             CollapsedCaretAffinity::Default,
             preferred_x,
         );
+        // A fresh move carries no recorded arrival side; handlers that care
+        // (horizontal moves, vertical moves, Home) set `caret_wrap_affinity`
+        // from the landing offset afterwards.
+        self.caret_wrap_affinity = CaretWrapAffinity::Upstream;
         self.cursor_blink_epoch = Instant::now();
         cx.notify();
     }
@@ -2414,6 +2698,13 @@ impl Block {
 
     /// Extends the body selection to a scalar-aligned display byte offset.
     pub fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        // A local extension supersedes any editor-owned cross-block highlight
+        // this block still projects; otherwise the paint path would keep
+        // rendering the stale editor range over the new local selection.
+        if self.editor_selection_range.take().is_some() || self.cross_block_selection_active {
+            self.editor_selection_range = None;
+            self.set_cross_block_selection_active(false);
+        }
         let clamped_offset = crate::text_offsets::floor_char_boundary(self.display_text(), offset);
         if self.selection_reversed {
             self.selected_range.start = clamped_offset;
@@ -2607,7 +2898,7 @@ impl Block {
             }
         }
 
-        super::element::cursor_bounds_for_offset(
+        super::element::cursor_bounds_for_offset_with_affinity(
             lines,
             bounds,
             line_height,
@@ -2615,6 +2906,7 @@ impl Block {
             self.cursor_offset(),
             self.text_align(),
             px(1.0),
+            self.caret_wrap_affinity,
         )
     }
 }

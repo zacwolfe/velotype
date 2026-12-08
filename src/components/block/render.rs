@@ -2058,8 +2058,14 @@ impl Block {
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_word_delete_back))
             .on_action(cx.listener(Self::on_word_delete_forward))
+            .on_action(cx.listener(Self::on_delete_to_line_start))
+            .on_action(cx.listener(Self::on_delete_to_line_end))
             .on_action(cx.listener(Self::on_focus_prev))
             .on_action(cx.listener(Self::on_focus_next))
+            .on_action(cx.listener(Self::on_select_up))
+            .on_action(cx.listener(Self::on_select_down))
+            .on_action(cx.listener(Self::on_select_block_up))
+            .on_action(cx.listener(Self::on_select_block_down))
             .on_action(cx.listener(Self::on_move_left))
             .on_action(cx.listener(Self::on_move_right))
             .on_action(cx.listener(Self::on_word_move_left))
@@ -2144,10 +2150,11 @@ impl Render for Block {
         // same way script spans already behave. This focus reveal is opt-in via
         // `reveal_source_on_focus` (default off): a focused block stays rendered
         // unless the user enables the preference.
-        // A settled cross-block selection still reveals delimiters, so what is
-        // highlighted matches the Markdown that copying will produce.
-        let reveal_for_selection = self.editor_selection_settled;
+        // Both the focus reveal and the settled-selection reveal are opt-in
+        // through `reveal_source_on_focus`, so a stale `editor_selection_settled`
+        // flag can never reveal delimiters on its own.
         let reveal_source_on_focus = crate::config::EditorSettings::reveal_source_on_focus(cx);
+        let reveal_for_selection = self.editor_selection_settled && reveal_source_on_focus;
         self.sync_inline_projection_for_focus(
             ((focused && reveal_source_on_focus) || reveal_for_selection)
                 && !showing_rendered_image,
@@ -2360,16 +2367,25 @@ impl Render for Block {
         }
 
         let content = match self.kind() {
-            BlockKind::Separator => focused_base
-                .py(px(d.separator_margin_y))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(d.separator_thickness))
-                        .bg(c.separator_color)
-                        .rounded(px(999.0)),
-                )
-                .into_any_element(),
+            BlockKind::Separator => {
+                let mut separator_row = focused_base.py(px(d.separator_margin_y));
+                if self.cross_block_selection_active {
+                    // Separators own no text quads, so while a cross-block
+                    // selection spans them the row paints the selection band
+                    // itself to keep the highlight visually continuous.
+                    let band = theme.text_selection_color(theme.colors.editor_background, c.text_default);
+                    separator_row = separator_row.bg(band);
+                }
+                separator_row
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(d.separator_thickness))
+                            .bg(c.separator_color)
+                            .rounded(px(999.0)),
+                    )
+                    .into_any_element()
+            }
             BlockKind::Heading { level: 1 } => focused_base
                 .text_size(px(t.h1_size))
                 .font_weight(t.h1_weight.to_font_weight())
@@ -3555,6 +3571,7 @@ impl Render for Block {
             BlockKind::MathBlock => {
                 if !focused {
                     self.last_layout = None;
+                    self.last_layout_source_len = None;
                     self.last_bounds = None;
                 }
                 let child = if self.reveals_raw_source_when_focused(focused, cx) {
@@ -3567,6 +3584,7 @@ impl Render for Block {
             BlockKind::MermaidBlock => {
                 if !focused {
                     self.last_layout = None;
+                    self.last_layout_source_len = None;
                     self.last_bounds = None;
                 }
                 let child = if self.reveals_raw_source_when_focused(focused, cx) {

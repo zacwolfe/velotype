@@ -180,10 +180,14 @@ impl Editor {
 
         let cursor_offset = snapshot.range.end;
         let text = self.document.raw_source_text(cx);
-        let clamped = cursor_offset.min(text.len());
-        let line = text[..clamped].matches('\n').count() + 1;
+        let clamped = floor_offset_to_char_boundary(&text, cursor_offset);
+        let mut line = text[..clamped].matches('\n').count() + 1;
         let last_newline = text[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let col = text[last_newline..clamped].graphemes(true).count() + 1;
+        let mut col = text[last_newline..clamped].graphemes(true).count() + 1;
+        if let Some((rendered_line, rendered_column)) = self.rendered_status_caret_position(cx) {
+            line = rendered_line;
+            col = rendered_column;
+        }
         let cursor_position = (line, col);
 
         let total_word_count = match self.cached_total_word_count {
@@ -212,6 +216,16 @@ impl Editor {
 
     // Returns (line, col), both 1-based, from the source-mode selection snapshot.
 
+}
+
+/// Floors a byte offset to the nearest char boundary at or before it, clamped to
+/// the text length, so slicing never splits a multi-byte character.
+fn floor_offset_to_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 /// Builds the workspace drawer toggle and its hover/click handlers.

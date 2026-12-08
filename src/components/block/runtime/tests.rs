@@ -14,8 +14,8 @@ use crate::components::markdown::inline::{
 };
 use crate::components::markdown::link::parse_link_reference_definitions;
 use crate::components::{
-    Block, BlockEvent, BlockKind, BlockRecord, DeleteBack, ImageResolvedSource, IndentBlock, Newline,
-    TableCellPosition, TableColumnAlignment, TableData,
+    Block, BlockEvent, BlockKind, BlockRecord, DeleteBack, FocusPrev, ImageResolvedSource,
+    IndentBlock, Newline, TableCellPosition, TableColumnAlignment, TableData,
 };
 use crate::i18n::I18nManager;
 use crate::theme::ThemeManager;
@@ -1078,6 +1078,63 @@ async fn bold_projection_expands_only_the_selected_bold_span(cx: &mut TestAppCon
     assert_eq!(
         block.read_with(cx, |block, _cx| block.display_text().to_string()),
         "one and **two**"
+    );
+}
+
+// A block-level guard for the `Block::render` reveal gate: setting
+// `editor_selection_settled` directly must not reveal delimiters while
+// `reveal_source_on_focus` is off. This bypasses
+// `Editor::sync_cross_block_selection_visuals`, so the editor-level gate
+// cannot mask the render-side one.
+#[gpui::test]
+async fn settled_flag_does_not_reveal_when_reveal_preference_is_off(
+    cx: &mut TestAppContext,
+) {
+    // Deliberately no `EditorSettings`: the preference defaults to off.
+    cx.update(|cx| {
+        I18nManager::init(cx);
+        ThemeManager::init(cx);
+    });
+    let (block, cx) = cx.add_window_view(|_window, cx| {
+        Block::with_record(
+            cx,
+            BlockRecord::new(
+                BlockKind::Paragraph,
+                InlineTextTree::from_markdown("a **bold** b"),
+            ),
+        )
+    });
+
+    // Offset 2 is the start of "bold", which reveals the span once the
+    // projection accepts the selection.
+    block.update(cx, |block, cx| {
+        block.selected_range = 2..2;
+        block.editor_selection_settled = true;
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        block.read_with(cx, |block, _cx| block.display_text().to_string()),
+        "a bold b",
+        "a settled flag alone must not reveal Markdown while the preference is off; showed {:?}",
+        block.read_with(cx, |block, _cx| block.display_text().to_string())
+    );
+
+    // Positive control: with the preference on, the same settled flag reveals.
+    cx.update(|_window, cx| {
+        crate::config::EditorSettings::init(cx, true, false, true, false, false)
+    });
+    block.update(cx, |_block, cx| cx.notify());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+
+    assert_eq!(
+        block.read_with(cx, |block, _cx| block.display_text().to_string()),
+        "a **bold** b",
+        "the settled selection should reveal once the preference is on; showed {:?}",
+        block.read_with(cx, |block, _cx| block.display_text().to_string())
     );
 }
 
@@ -3912,5 +3969,469 @@ async fn single_click_with_diagram_reveal_pref_enabled_does_not_emit_expand_requ
             .iter()
             .any(|event| matches!(event, BlockEvent::RequestExpandDiagram { .. })),
         "single click should not emit an expand request when double-click reveal is enabled"
+    );
+}
+
+#[gpui::test]
+async fn runtime_line_motion_primitives_supersede_projected_editor_selection(
+    cx: &mut TestAppContext,
+) {
+    let cx = cx.add_empty_window();
+    let block =
+        cx.new(|cx| Block::with_record(cx, BlockRecord::paragraph("hello world selection")));
+
+    // select_to supersedes the editor-owned cross-block projection.
+    block.update(cx, |block, _| {
+        block.editor_selection_range = Some(0..5);
+        block.set_cross_block_selection_active(true);
+    });
+    block.update(cx, |block, block_cx| block.select_to(8, block_cx));
+    block.read_with(cx, |block, _| {
+        assert_eq!(block.selected_range, 0..8);
+        assert!(
+            block.editor_selection_range.is_none(),
+            "select_to must clear the projected editor selection range"
+        );
+        assert!(
+            !block.cross_block_selection_active,
+            "select_to must clear the cross-block selection flag"
+        );
+    });
+
+    // assign_collapsed_selection_offset supersedes it too.
+    block.update(cx, |block, _| {
+        block.editor_selection_range = Some(3..9);
+        block.set_cross_block_selection_active(true);
+    });
+    block.update(cx, |block, _| {
+        block.assign_collapsed_selection_offset(
+            4,
+            super::CollapsedCaretAffinity::Default,
+            None,
+        );
+    });
+    block.read_with(cx, |block, _| {
+        assert_eq!(block.selected_range, 4..4);
+        assert!(
+            block.editor_selection_range.is_none(),
+            "assign_collapsed_selection_offset must clear the projected editor selection range"
+        );
+        assert!(
+            !block.cross_block_selection_active,
+            "assign_collapsed_selection_offset must clear the cross-block selection flag"
+        );
+    });
+}
+
+#[gpui::test]
+async fn vertical_motion_degrades_to_hard_lines_when_layout_is_stale(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let block = cx.new(|cx| {
+        Block::with_record(cx, BlockRecord::paragraph("first\nsecond\nthird"))
+    });
+
+    // The record keeps its three hard lines; derive the expected targets from
+    // the same ranges the fallback uses so the assertions are exact.
+    let text = block.read_with(cx, |block, _| block.display_text().to_string());
+    assert_eq!(text, "first\nsecond\nthird");
+    let ranges = super::super::element::hard_line_ranges(&text);
+    assert_eq!(ranges, vec![0..5, 6..12, 13..18]);
+
+    // A foreign stale layout: unrelated text whose per-line lengths differ
+    // from this block's hard lines, stamped directly so no fresh paint can
+    // rescue it.
+    let stale_text = "unrelated\nlonger unrelated segment\nanother unrelated segment here";
+    let stale_lines: Vec<gpui::WrappedLine> = cx.update(|window, _app| {
+        window
+            .text_system()
+            .shape_text(
+                stale_text.to_string().into(),
+                px(16.0),
+                &[gpui::TextRun {
+                    len: stale_text.len(),
+                    font: gpui::font(".SystemUIFont"),
+                    color: gpui::Hsla::from(gpui::rgba(0xffffffff)),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                Some(px(160.0)),
+                None,
+            )
+            .expect("the stale fixture must shape")
+            .into_vec()
+    });
+    assert!(
+        stale_lines.len() >= 3,
+        "the stale fixture must have multiple lines, got {}",
+        stale_lines.len()
+    );
+    block.update(cx, |block, _| block.last_layout = Some(stale_lines));
+
+    // With a stale layout stamped, plain vertical targets degrade to hard
+    // line starts instead of no-opping.
+    block.update(cx, |block, cx| block.move_to(7, cx));
+    assert_eq!(
+        block.read_with(cx, |block, _| block.vertical_target_offset(1, px(0.0))),
+        Some(ranges[2].start),
+        "a stale layout must degrade Down to the next hard line start"
+    );
+    assert_eq!(
+        block.read_with(cx, |block, _| block.vertical_target_offset(-1, px(0.0))),
+        Some(ranges[0].start),
+        "a stale layout must degrade Up to the previous hard line start"
+    );
+
+    // The document's first/last hard lines still return None so the editor
+    // can hand off focus across blocks.
+    block.update(cx, |block, cx| block.move_to(2, cx));
+    assert_eq!(
+        block.read_with(cx, |block, _| block.vertical_target_offset(-1, px(0.0))),
+        None,
+        "the first hard line has no target above"
+    );
+    block.update(cx, |block, cx| block.move_to(15, cx));
+    assert_eq!(
+        block.read_with(cx, |block, _| block.vertical_target_offset(1, px(0.0))),
+        None,
+        "the last hard line has no target below"
+    );
+
+    // An absent layout degrades identically.
+    block.update(cx, |block, _| block.last_layout = None);
+    block.update(cx, |block, cx| block.move_to(7, cx));
+    assert_eq!(
+        block.read_with(cx, |block, _| block.vertical_target_offset(1, px(0.0))),
+        Some(ranges[2].start),
+        "an absent layout must degrade Down to the next hard line start"
+    );
+    assert_eq!(
+        block.read_with(cx, |block, _| block.vertical_target_offset(-1, px(0.0))),
+        Some(ranges[0].start),
+        "an absent layout must degrade Up to the previous hard line start"
+    );
+}
+
+#[gpui::test]
+async fn vertical_up_from_wrap_boundary_with_wide_anchor_moves_the_caret(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let paragraph = "the quick brown fox jumps over the lazy dog while the sun sets slowly \
+                     behind distant hills and quiet rivers wind through the sleeping valley \
+                     below the misty mountains that guard the sleeping town from the cold \
+                     northern winds this evening";
+    let block = cx.new(|cx| Block::with_record(cx, BlockRecord::paragraph(paragraph)));
+    let display_text = block.read_with(cx, |block, _| block.display_text().to_string());
+    let lines: Vec<gpui::WrappedLine> = cx.update(|window, _app| {
+        window
+            .text_system()
+            .shape_text(
+                display_text.clone().into(),
+                px(16.0),
+                &[gpui::TextRun {
+                    len: display_text.len(),
+                    font: gpui::font(".SystemUIFont"),
+                    color: gpui::Hsla::from(gpui::rgba(0xffffffff)),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                Some(px(160.0)),
+                None,
+            )
+            .expect("the probe fixture must shape")
+            .into_vec()
+    });
+    assert_eq!(lines.len(), 1, "the probe fixture is a single hard line");
+    let row_offsets = super::super::element::wrapped_row_offsets(&lines[0]);
+    assert!(
+        row_offsets.len() >= 4,
+        "the probe needs at least three visual rows, got {} (row_offsets={row_offsets:?})",
+        row_offsets.len().saturating_sub(1)
+    );
+    let line_height = px(20.0);
+    block.update(cx, |block, _| {
+        block.install_test_layout(lines);
+        block.last_line_height = line_height;
+    });
+
+    // A retained wide anchor is what a Down-then-Up walk leaves behind: the hit
+    // test clamps past the end of every row, so it reports the row's end
+    // boundary. Park the caret on an interior wrap boundary carrying
+    // `Downstream`, i.e. painting the start of the row below the boundary.
+    let wide_anchor = px(400.0);
+    let boundary = row_offsets[2];
+    block.update(cx, |block, _| {
+        block.selected_range = boundary..boundary;
+        block.caret_wrap_affinity = super::CaretWrapAffinity::Downstream;
+        block.vertical_motion_x = Some(wide_anchor);
+    });
+
+    let (moved, after, affinity) = cx.update(|_, app| {
+        block.update(app, |block, cx| {
+            let moved = block.move_cursor_vertically(-1, wide_anchor, cx);
+            (moved, block.cursor_offset(), block.caret_wrap_affinity)
+        })
+    });
+    assert!(
+        moved,
+        "Up from a wrap boundary must claim the key instead of handing off: \
+         boundary={boundary} after={after} row_offsets={row_offsets:?}"
+    );
+    assert_eq!(
+        after, boundary,
+        "Up from the start of a row lands on the same boundary, now owned by the row above: \
+         row_offsets={row_offsets:?}"
+    );
+    assert_eq!(
+        affinity,
+        super::CaretWrapAffinity::Upstream,
+        "the caret must own the boundary as the end of the row above, otherwise it repaints \
+         the same row and the key is swallowed without movement: row_offsets={row_offsets:?}"
+    );
+
+    // Those two affinities paint different rows from the same offset, and that
+    // difference is the entire movement.
+    let (upstream_y, downstream_y) = block.read_with(cx, |block, _| {
+        let layout = block.last_layout.as_ref().expect("layout");
+        let upstream_y = super::super::element::position_for_offset_with_affinity(
+            &layout[0],
+            boundary,
+            line_height,
+            super::CaretWrapAffinity::Upstream,
+        )
+        .expect("the boundary resolves under Upstream")
+        .y;
+        let downstream_y = super::super::element::position_for_offset_with_affinity(
+            &layout[0],
+            boundary,
+            line_height,
+            super::CaretWrapAffinity::Downstream,
+        )
+        .expect("the boundary resolves under Downstream")
+        .y;
+        (upstream_y, downstream_y)
+    });
+    assert_eq!(
+        upstream_y,
+        downstream_y - line_height,
+        "Upstream must paint the boundary exactly one line higher: \
+         downstream_y={downstream_y:?} upstream_y={upstream_y:?} row_offsets={row_offsets:?}"
+    );
+
+    // One more Up reaches the first row's end, and must keep painting one row up
+    // instead of snapping back to the boundary's row start.
+    let (moved, after, affinity) = cx.update(|_, app| {
+        block.update(app, |block, cx| {
+            let moved = block.move_cursor_vertically(-1, wide_anchor, cx);
+            (moved, block.cursor_offset(), block.caret_wrap_affinity)
+        })
+    });
+    assert!(
+        moved,
+        "the second Up must still move inside the block: row_offsets={row_offsets:?}"
+    );
+    assert_eq!(
+        after, row_offsets[1],
+        "the second Up reaches the end of the first visual row: row_offsets={row_offsets:?}"
+    );
+    assert_eq!(
+        affinity,
+        super::CaretWrapAffinity::Upstream,
+        "a clamped landing must stay on the row it aimed at: row_offsets={row_offsets:?}"
+    );
+    let second_y = block.read_with(cx, |block, _| {
+        let layout = block.last_layout.as_ref().expect("layout");
+        super::super::element::position_for_offset_with_affinity(
+            &layout[0],
+            after,
+            line_height,
+            super::CaretWrapAffinity::Upstream,
+        )
+        .expect("the first row's end resolves under Upstream")
+        .y
+    });
+    assert_eq!(
+        second_y,
+        px(0.0),
+        "the caret must paint on the first visual row: after={after} row_offsets={row_offsets:?}"
+    );
+
+    // The top row has nothing above it, so the move must be handed to the block
+    // above instead of being swallowed.
+    let (moved, after) = cx.update(|_, app| {
+        block.update(app, |block, cx| {
+            let moved = block.move_cursor_vertically(-1, wide_anchor, cx);
+            (moved, block.cursor_offset())
+        })
+    });
+    assert!(
+        !moved,
+        "the first visual row must hand the move off: after={after} row_offsets={row_offsets:?}"
+    );
+    assert_eq!(
+        after,
+        row_offsets[1],
+        "a handed-off move must leave the caret alone: row_offsets={row_offsets:?}"
+    );
+}
+
+#[gpui::test]
+async fn vertical_up_at_interior_wrap_boundary_is_not_swallowed_by_the_key_handler(
+    cx: &mut TestAppContext,
+) {
+    let cx = cx.add_empty_window();
+    let paragraph = "the quick brown fox jumps over the lazy dog while the sun sets slowly \
+                     behind distant hills and quiet rivers wind through the sleeping valley \
+                     below the misty mountains that guard the sleeping town from the cold \
+                     northern winds this evening";
+    let block = cx.new(|cx| Block::with_record(cx, BlockRecord::paragraph(paragraph)));
+    let display_text = block.read_with(cx, |block, _| block.display_text().to_string());
+    let lines: Vec<gpui::WrappedLine> = cx.update(|window, _app| {
+        window
+            .text_system()
+            .shape_text(
+                display_text.clone().into(),
+                px(16.0),
+                &[gpui::TextRun {
+                    len: display_text.len(),
+                    font: gpui::font(".SystemUIFont"),
+                    color: gpui::Hsla::from(gpui::rgba(0xffffffff)),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                Some(px(160.0)),
+                None,
+            )
+            .expect("the handler fixture must shape")
+            .into_vec()
+    });
+    assert_eq!(
+        lines.len(),
+        1,
+        "the handler fixture is a single hard line"
+    );
+    let row_offsets = super::super::element::wrapped_row_offsets(&lines[0]);
+    assert!(
+        row_offsets.len() >= 4,
+        "the handler fixture needs at least three visual rows, got {} (row_offsets={row_offsets:?})",
+        row_offsets.len().saturating_sub(1)
+    );
+    let line_height = px(20.0);
+    block.update(cx, |block, _| {
+        block.install_test_layout(lines);
+        block.last_line_height = line_height;
+    });
+
+    // Same fixture as `vertical_up_from_wrap_boundary_with_wide_anchor_moves_the_caret`,
+    // but driven through the real key handler: `on_focus_prev` emits
+    // `RequestFocusPrev` only when the mover reports no movement, so a mover
+    // that claims the key without moving shows up here as a swallowed Up.
+    let wide_anchor = px(400.0);
+    let boundary = row_offsets[2];
+    block.update(cx, |block, _| {
+        block.selected_range = boundary..boundary;
+        block.caret_wrap_affinity = super::CaretWrapAffinity::Downstream;
+        block.vertical_motion_x = Some(wide_anchor);
+    });
+
+    let seen: Rc<RefCell<Vec<BlockEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    cx.update(|_window, cx| {
+        cx.subscribe(&block, move |_block, event: &BlockEvent, _cx| {
+            sink.borrow_mut().push(event.clone());
+        })
+        .detach();
+    });
+
+    // First Up: the affinity change is real movement, so the handler must keep
+    // the key instead of handing focus off to the block above.
+    cx.update(|window, app| {
+        block.update(app, |block, cx| block.on_focus_prev(&FocusPrev, window, cx));
+    });
+    let first = seen.borrow().clone();
+    let (after, affinity) = block.read_with(cx, |block, _| {
+        (block.cursor_offset(), block.caret_wrap_affinity)
+    });
+    assert_eq!(
+        after,
+        boundary,
+        "the first Up must land on the same boundary it left, now owned by the row above: \
+         after={after} row_offsets={row_offsets:?} events={first:?}"
+    );
+    assert_eq!(
+        affinity,
+        super::CaretWrapAffinity::Upstream,
+        "the first Up must repaint the boundary as the row above's end, otherwise it repaints \
+         the same row and the key is swallowed: after={after} row_offsets={row_offsets:?} \
+         events={first:?}"
+    );
+    assert!(
+        !first
+            .iter()
+            .any(|event| matches!(event, BlockEvent::RequestFocusPrev { .. })),
+        "the handler must claim the first Up, not hand it off: after={after} \
+         row_offsets={row_offsets:?} events={first:?}"
+    );
+
+    // Second Up: the caret walks to the first visual row's end.
+    cx.update(|window, app| {
+        block.update(app, |block, cx| block.on_focus_prev(&FocusPrev, window, cx));
+    });
+    let second = seen.borrow().clone();
+    let (after, affinity) = block.read_with(cx, |block, _| {
+        (block.cursor_offset(), block.caret_wrap_affinity)
+    });
+    assert_eq!(
+        after,
+        row_offsets[1],
+        "the second Up reaches the end of the first visual row: \
+         after={after} row_offsets={row_offsets:?} events={second:?}"
+    );
+    assert_eq!(
+        affinity,
+        super::CaretWrapAffinity::Upstream,
+        "the second Up must stay on the row it aimed at: after={after} \
+         row_offsets={row_offsets:?} events={second:?}"
+    );
+    assert!(
+        !second
+            .iter()
+            .any(|event| matches!(event, BlockEvent::RequestFocusPrev { .. })),
+        "the handler must claim the second Up too: after={after} \
+         row_offsets={row_offsets:?} events={second:?}"
+    );
+
+    // Third Up: the first visual row has nothing above it, so the handler must
+    // hand the move off exactly once, preserving the wide anchor.
+    cx.update(|window, app| {
+        block.update(app, |block, cx| block.on_focus_prev(&FocusPrev, window, cx));
+    });
+    let third = seen.borrow().clone();
+    let handoffs: Vec<f32> = third
+        .iter()
+        .filter_map(|event| match event {
+            BlockEvent::RequestFocusPrev { preferred_x } => preferred_x.as_ref().copied(),
+            _ => None,
+        })
+        .collect();
+    let after = block.read_with(cx, |block, _| block.cursor_offset());
+    assert_eq!(
+        handoffs.len(),
+        1,
+        "the third Up must hand off exactly once: after={after} \
+         row_offsets={row_offsets:?} events={third:?}"
+    );
+    assert_eq!(
+        Some(handoffs[0]),
+        Some(f32::from(wide_anchor)),
+        "the handoff must preserve the retained anchor: after={after} \
+         row_offsets={row_offsets:?} events={third:?}"
+    );
+    assert_eq!(
+        after,
+        row_offsets[1],
+        "the handoff must leave the caret alone: after={after} \
+         row_offsets={row_offsets:?} events={third:?}"
     );
 }

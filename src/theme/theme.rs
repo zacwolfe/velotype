@@ -1313,6 +1313,33 @@ pub struct Theme {
     pub placeholders: Placeholders,
 }
 
+/// Computes the WCAG relative luminance of an sRGB color.
+///
+/// Each 0..1 sRGB channel is linearized before being combined with the standard
+/// luma coefficients, so the result is the perceptually-weighted luminance used
+/// by contrast-ratio calculations.
+fn relative_luminance(color: Hsla) -> f32 {
+    let rgb = color.to_rgb();
+    let linearize = |channel: f32| -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let r = linearize(rgb.r);
+    let g = linearize(rgb.g);
+    let b = linearize(rgb.b);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Computes the WCAG contrast ratio between two relative luminances.
+#[cfg(test)]
+fn contrast_ratio(a: f32, b: f32) -> f32 {
+    let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
 #[allow(unused)]
 impl Theme {
     /// Returns the built-in dark theme and default manager selection.
@@ -1681,6 +1708,54 @@ impl Theme {
     /// Serializes the theme into pretty-printed JSON.
     pub fn to_json(&self) -> anyhow::Result<String> {
         Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    /// Derives a fully opaque text-selection highlight for `background` that stays
+    /// strongly visible against both the background and the default text color, so
+    /// custom themes never get an invisible highlight.
+    ///
+    /// The target luminance equalizes the contrast against the background and the
+    /// composited text; hue and saturation are borrowed from the theme's `selection`
+    /// token (falling back to `text_link`, then a default blue) so the highlight
+    /// reads as a vivid accent rather than gray.
+    pub fn text_selection_color(&self, background: Hsla, text_color: Hsla) -> Hsla {
+        let bg = background;
+        let text = background.blend(text_color);
+        let base = background.blend(self.colors.selection);
+
+        let lb = relative_luminance(bg);
+        let lt = relative_luminance(text);
+
+        // Luminance that equalizes contrast against both the background and the text.
+        let target = (((lb + 0.05) * (lt + 0.05)).sqrt() - 0.05).clamp(0.0, 1.0);
+
+        let mut h = base.h;
+        let mut s = base.s;
+        if base.s < 0.25 {
+            let link = self.colors.text_link;
+            if link.s >= 0.25 {
+                h = link.h;
+                s = link.s;
+            } else {
+                h = 0.6;
+                s = 0.6;
+            }
+        }
+        let s = s.max(0.45);
+
+        // Binary search for the HSL lightness whose relative luminance matches the
+        // target. Luminance is monotonic in lightness, so this converges quickly.
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        let mut l = hi;
+        for _ in 0..32 {
+            l = (lo + hi) / 2.0;
+            if relative_luminance(hsla(h, s, l, 1.0)) < target {
+                lo = l;
+            } else {
+                hi = l;
+            }
+        }
+        hsla(h, s, l, 1.0)
     }
 }
 
@@ -2118,6 +2193,7 @@ fn required_string(object: &Map<String, Value>, key: &str) -> anyhow::Result<Str
 #[cfg(test)]
 mod tests {
     use super::{Theme, ThemeManager};
+    use super::{contrast_ratio, relative_luminance};
     use crate::config::VelotypeConfigDirs;
     use gpui::rgba;
 
@@ -2630,5 +2706,74 @@ mod tests {
         assert_eq!(manager.current_theme_id(), "velotype");
         assert_eq!(manager.current().name, "Velotype");
         assert!(!manager.set_theme_by_id("missing"));
+    }
+
+    #[test]
+    fn text_selection_color_is_visible_in_builtin_themes() {
+        for theme in [Theme::default_theme(), Theme::light_theme()] {
+            let background = theme.colors.editor_background;
+            let text = theme.colors.text_default;
+            let highlight = theme.text_selection_color(background, text);
+            assert_eq!(highlight.a, 1.0);
+            let highlight_luminance = relative_luminance(highlight);
+            assert!(
+                contrast_ratio(highlight_luminance, relative_luminance(background)) >= 3.0,
+                "highlight must contrast with the background in {}",
+                theme.name
+            );
+            assert!(
+                contrast_ratio(highlight_luminance, relative_luminance(text)) >= 3.0,
+                "highlight must contrast with the text in {}",
+                theme.name
+            );
+            assert_ne!(highlight, theme.colors.selection);
+        }
+    }
+
+    #[test]
+    fn text_selection_color_fixes_low_contrast_custom_selection() {
+        let mut theme = Theme::default_theme();
+        theme.colors.selection = theme.colors.editor_background;
+        let background = theme.colors.editor_background;
+        let text = theme.colors.text_default;
+        let highlight = theme.text_selection_color(background, text);
+        assert_eq!(highlight.a, 1.0);
+        let highlight_luminance = relative_luminance(highlight);
+        assert!(contrast_ratio(highlight_luminance, relative_luminance(background)) >= 3.0);
+        assert!(contrast_ratio(highlight_luminance, relative_luminance(text)) >= 3.0);
+        assert!(highlight.s >= 0.45);
+    }
+
+    #[test]
+    fn text_selection_color_respects_input_background() {
+        let theme = Theme::default_theme();
+        let background = theme.colors.code_language_input_bg;
+        let text = theme.colors.code_language_input_text;
+        let highlight = theme.text_selection_color(background, text);
+        assert_eq!(highlight.a, 1.0);
+        let highlight_luminance = relative_luminance(highlight);
+        assert!(contrast_ratio(highlight_luminance, relative_luminance(background)) >= 3.0);
+        assert!(contrast_ratio(highlight_luminance, relative_luminance(text)) >= 3.0);
+    }
+
+    #[test]
+    fn text_selection_color_is_visible_on_source_mode_background() {
+        for theme in [Theme::default_theme(), Theme::light_theme()] {
+            let background = theme.colors.source_mode_block_bg;
+            let text = theme.colors.text_default;
+            let highlight = theme.text_selection_color(background, text);
+            assert_eq!(highlight.a, 1.0);
+            let highlight_luminance = relative_luminance(highlight);
+            assert!(
+                contrast_ratio(highlight_luminance, relative_luminance(background)) >= 3.0,
+                "highlight must contrast with the source-mode background in {}",
+                theme.name
+            );
+            assert!(
+                contrast_ratio(highlight_luminance, relative_luminance(text)) >= 3.0,
+                "highlight must contrast with the text in {}",
+                theme.name
+            );
+        }
     }
 }

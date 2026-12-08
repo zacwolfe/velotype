@@ -146,6 +146,8 @@ impl Editor {
 
     /// Canonical Markdown byte offset of the text currently at the top of the
     /// viewport, clamped to the document's source length.
+    /// Test-only: its callers are editor unit tests, so the binary build elides it.
+    #[cfg(test)]
     pub(super) fn top_of_viewport_source_offset(&self, cx: &App) -> usize {
         self.top_of_viewport_anchor(cx).source_offset
     }
@@ -334,7 +336,11 @@ impl Editor {
                 Some(
                     self.scroll_handle.offset().y
                         + (viewport_top - (bounds.top() + line_top))
-                        + anchor.clip,
+                        // Subtract the clip: painted rows sit at
+                        // `natural + offset.y`, so pushing the anchored line
+                        // `clip` px ABOVE the viewport top needs a negative
+                        // delta of `clip`, not a positive one.
+                        - anchor.clip,
                 )
             }
             ViewMode::Rendered => {
@@ -398,7 +404,10 @@ impl Editor {
                     } else {
                         px(0.0)
                     };
-                    return Some(current_y + (viewport_top - (bounds.top() + line_top)) + clip);
+                    // Subtract the clip: painted rows sit at `natural +
+                    // offset.y`, so putting the anchored line `clip` px above
+                    // the viewport top requires a negative delta of `clip`.
+                    return Some(current_y + (viewport_top - (bounds.top() + line_top)) - clip);
                 }
                 None
             }
