@@ -223,14 +223,15 @@ impl Editor {
         };
 
         // A rendered table container paints no text and owns no focus handle, so
-        // a fresh upward entry lands in a real cell: the last body row's first
-        // cell. Pulling an existing selection's head back up stops on the
-        // container, matching the down direction's container granularity.
+        // a fresh entry lands in a real cell: from above in the first header
+        // cell, from below in the last body row's first cell (the header when
+        // there are no body rows). Pulling an existing selection's head stays
+        // container-granular.
         let candidate = if self.cross_block_selection.is_none()
-            && direction < 0
+            && direction != 0
             && candidate.read(cx).kind() == BlockKind::Table
         {
-            self.table_vertical_entry_cell(&candidate, false, cx)
+            self.table_vertical_entry_cell(&candidate, direction > 0, cx)
                 .unwrap_or(candidate)
         } else {
             candidate
