@@ -934,8 +934,15 @@ impl Block {
     /// Whether this block currently owns editor-wide selection state that a
     /// caret motion must hand back to the editor instead of resetting.
     fn owns_cross_block_selection(&self) -> bool {
-        !self.is_table_cell()
-            && (self.editor_selection_range.is_some() || self.cross_block_selection_active)
+        !self.is_table_cell() && self.owns_cross_block_selection_state()
+    }
+
+    /// Whether cross-block (editor-wide) selection state is active, ignoring
+    /// whether the block is a table cell. Table cells are not visible blocks,
+    /// so the visibility guard in [`Self::owns_cross_block_selection`] does
+    /// not apply, but the state check itself is identical.
+    fn owns_cross_block_selection_state(&self) -> bool {
+        self.editor_selection_range.is_some() || self.cross_block_selection_active
     }
 
     /// Anchor offset used when handing an active cross-block selection to the
@@ -1064,7 +1071,7 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.owns_cross_block_selection() {
+        if self.owns_cross_block_selection_state() {
             cx.emit(BlockEvent::RequestSelectHorizontal {
                 direction: -1,
                 anchor: self.cross_block_handoff_anchor(),
@@ -1090,7 +1097,7 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.owns_cross_block_selection() {
+        if self.owns_cross_block_selection_state() {
             cx.emit(BlockEvent::RequestSelectHorizontal {
                 direction: 1,
                 anchor: self.cross_block_handoff_anchor(),
