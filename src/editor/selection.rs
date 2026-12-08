@@ -624,7 +624,7 @@ impl Editor {
                 runtime.cell(TableCellPosition { row: 0, column: next })
             } else {
                 runtime.cell(TableCellPosition {
-                    row: next / columns + 1,
+                    row: next / columns,
                     column: next % columns,
                 })
             };
