@@ -2078,20 +2078,47 @@ impl Editor {
         self.sync_table_cell_selection_visuals(cx);
     }
 
+    /// True when the editor-wide selection covers one rendered table cell
+    /// whole, which is how a whole-cell run looks once shrinking has walked
+    /// it back to its anchor cell.
+    fn cross_block_selection_covers_table_cell_whole(
+        &self,
+        normalized: &NormalizedCrossBlockSelection,
+        cx: &App,
+    ) -> bool {
+        if normalized.start.entity_id != normalized.end.entity_id || normalized.start.offset != 0 {
+            return false;
+        }
+        let Some(binding) = self.table_cell_binding(normalized.start.entity_id) else {
+            return false;
+        };
+        let visible_len = binding.cell.read(cx).visible_len();
+        visible_len > 0 && visible_len == normalized.end.offset
+    }
+
     /// Maps the editor-wide selection onto the cells of `table` it covers.
     /// Returns `None` when there is no cross-block selection, when it does not
     /// touch the table, or when the table has no cells. The span follows
     /// endpoint key order rather than anchor/focus direction: an endpoint that
     /// sorts before the table covers from its first cell, one that sorts after
     /// covers through its last cell, and an endpoint that lands on the
-    /// container itself covers the whole table from that edge.
+    /// container itself covers the whole table from that edge. A whole-cell run
+    /// that has shrunk back to a single cell still projects that cell, because
+    /// shrinking leaves the anchor cell selected whole rather than collapsing
+    /// it to a caret.
     pub(super) fn cross_block_table_cell_span(
         &self,
         table: &Entity<Block>,
         cx: &App,
     ) -> Option<TableCellLinearSpan> {
         let normalized = self.normalized_cross_block_selection(cx)?;
-        if !normalized.spans_multiple_positions {
+        // A whole-cell run that shrank back to one cell keeps that cell
+        // selected whole, so it still projects that single cell. Any other
+        // selection confined to one position keeps the empty projection so a
+        // collapsed head highlights nothing.
+        if !normalized.spans_multiple_positions
+            && !self.cross_block_selection_covers_table_cell_whole(&normalized, cx)
+        {
             return None;
         }
         let table_index = self
