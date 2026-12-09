@@ -16380,3 +16380,204 @@ async fn toggle_view_mode_preserves_partial_table_selection(cx: &mut TestAppCont
         "a partial in-table selection must not export the whole table; measured={text:?}"
     );
 }
+
+/// Fail-first reproduction: Shift+Left at the column-0 edge of a multi-row
+/// table run must leave the run intact instead of reshaping it into fewer
+/// rows or extra columns.
+#[gpui::test]
+async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = vertical_selection_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    page_key_focus_table_cell_at(&editor, 0, 0, cx);
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+        )),
+        "three shift-down presses from alpha must select the four alpha..delta cells in column 0"
+    );
+
+    cx.simulate_keystrokes("shift-left");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+        )),
+        "shift-left at the row edge of a multi-row run must not reshape the run or drop the delta row"
+    );
+
+    cx.simulate_keystrokes("shift-left");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+        )),
+        "repeated shift-left must stay a no-op at the multi-row run's row edge"
+    );
+}
+
+/// Fail-first reproduction: after extending upward from a table cell, a
+/// horizontal step must grow every row of the run into column 1 and then stay
+/// put at the row edge instead of collapsing the run to fewer rows.
+#[gpui::test]
+async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = vertical_selection_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    page_key_focus_table_cell_at(&editor, 2, 0, cx);
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-up");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell |\n| beta cell |\n| gamma cell |"
+        )),
+        "two shift-up presses from gamma must select the three alpha..gamma cells in column 0"
+    );
+
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |"
+        )),
+        "shift-right must extend every row of the three-row run into column 1"
+    );
+
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |"
+        )),
+        "a second shift-right must not drop the alpha row or collapse the run"
+    );
+}
+
+/// Guard: after a four-row column-0 run, Shift+Right must extend all rows
+/// into column 1, stay put at the table edge, and shrink back to exactly the
+/// vertical run without ever dropping a row.
+#[gpui::test]
+async fn shift_right_after_multi_row_table_run_expands_all_rows(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = vertical_selection_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    page_key_focus_table_cell_at(&editor, 0, 0, cx);
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+        )),
+        "three shift-down presses from alpha must select the four alpha..delta cells in column 0"
+    );
+
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
+        )),
+        "shift-right must extend all four rows into column 1"
+    );
+
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
+        )),
+        "a second shift-right at the table edge must not reshape the four-row run"
+    );
+
+    cx.simulate_keystrokes("shift-left");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+        )),
+        "shift-left from the row-edge cell must shrink column 1 away and keep all four rows"
+    );
+}
