@@ -602,12 +602,25 @@ impl Editor {
                 block.cursor_blink_epoch = Instant::now();
                 cx.notify();
             });
-            if let Some(selection) = self.cross_block_selection.as_mut() {
-                selection.focus = CrossBlockSelectionEndpoint {
-                    entity_id: origin_id,
-                    offset: target,
-                };
-            }
+            // The in-cell branch must create the editor-wide selection on the
+            // first press exactly like the hop branch does; otherwise the
+            // widened gate would turn shift+arrow inside a cell into a bare
+            // caret move with no highlight.
+            let mut selection = self
+                .cross_block_selection
+                .take()
+                .unwrap_or_else(|| CrossBlockSelection {
+                    anchor: anchor_endpoint,
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: origin_id,
+                        offset: head_offset,
+                    },
+                });
+            selection.focus = CrossBlockSelectionEndpoint {
+                entity_id: origin_id,
+                offset: target,
+            };
+            self.cross_block_selection = Some(selection);
             if self
                 .cross_block_selection
                 .is_some_and(|selection| self.cross_block_selection_is_empty(selection, cx))
@@ -3489,6 +3502,109 @@ mod tests {
             );
             assert_eq!(first_cell_table_2.read(cx).selected_range, 0..0);
             assert_eq!(editor.cross_block_selection.unwrap().anchor, anchor);
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn shift_right_in_table_cell_extends_into_next_cell() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, TABLE_DOC.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            let cell_1_0 = table_cell_at(&table, 1, 0, cx);
+            assert_eq!(cell_1_0.read(cx).visible_len(), 1);
+            assert!(editor.cross_block_selection.is_none());
+
+            // The cell hands the horizontal extension to the editor because
+            // it is a rendered table cell; the forward below is exactly what
+            // the editor-side RequestSelectHorizontal handler does.
+            let handed_off =
+                cell_1_0.update(cx, |cell, cx| cell.handoff_horizontal_extension(1, cx));
+            assert_eq!(handed_off, true);
+            editor.extend_cross_block_selection_horizontally(cell_1_0.entity_id(), 1, 0, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_0.entity_id(),
+                        offset: 0,
+                    },
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_0.entity_id(),
+                        offset: 1,
+                    },
+                })
+            );
+            assert_eq!(cell_1_0.read(cx).selected_range, 1..1);
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn shift_left_in_table_cell_extends_into_previous_cell() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, TABLE_DOC.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            let cell_1_0 = table_cell_at(&table, 1, 0, cx);
+            let cell_1_1 = table_cell_at(&table, 1, 1, cx);
+            assert!(editor.cross_block_selection.is_none());
+
+            // Caret 0 in cell(1, 1): the previous boundary is the caret
+            // itself, so the left press hops out to cell(1, 0) at its
+            // visible end.
+            let handed_off =
+                cell_1_1.update(cx, |cell, cx| cell.handoff_horizontal_extension(-1, cx));
+            assert_eq!(handed_off, true);
+            editor.extend_cross_block_selection_horizontally(cell_1_1.entity_id(), -1, 0, None, cx);
+            assert_eq!(
+                editor.cross_block_selection,
+                Some(CrossBlockSelection {
+                    anchor: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_1.entity_id(),
+                        offset: 0,
+                    },
+                    focus: CrossBlockSelectionEndpoint {
+                        entity_id: cell_1_0.entity_id(),
+                        offset: cell_1_0.read(cx).visible_len(),
+                    },
+                })
+            );
+            assert_eq!(cell_1_0.read(cx).selected_range, 1..1);
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn shift_right_in_paragraph_stays_block_local() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let editor = cx.new(|cx| Editor::from_markdown(cx, TABLE_DOC.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let paragraph = visible[0].entity.clone();
+            assert!(editor.cross_block_selection.is_none());
+            let range_before = paragraph.read(cx).selected_range.clone();
+
+            // A plain paragraph is not a table cell and owns no cross-block
+            // selection state, so the handoff must decline and leave the
+            // motion block-local.
+            let handed_off =
+                paragraph.update(cx, |block, cx| block.handoff_horizontal_extension(1, cx));
+            assert_eq!(handed_off, false);
+            assert!(editor.cross_block_selection.is_none());
+            assert_eq!(paragraph.read(cx).selected_range, range_before);
         });
         cx.quit();
     }

@@ -958,6 +958,32 @@ impl Block {
         }
     }
 
+    /// Hands a horizontal selection extension to the editor when this block is a
+    /// rendered table cell or owns the cross-block selection state; returns false
+    /// when the block must keep the motion local.
+    ///
+    /// Rendered table cells hand off so shift+arrow walks cell by cell through
+    /// the editor's table-granular extension path. Blocks that already own the
+    /// cross-block selection state hand off so an in-progress selection keeps
+    /// extending across block edges. Alt+shift word motion is deliberately not
+    /// wired here because `extend_cross_block_selection_horizontally` has no
+    /// word-granular mode.
+    pub(crate) fn handoff_horizontal_extension(
+        &mut self,
+        direction: i32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !(self.is_table_cell() || self.owns_cross_block_selection_state()) {
+            return false;
+        }
+        cx.emit(BlockEvent::RequestSelectHorizontal {
+            direction,
+            anchor: self.cross_block_handoff_anchor(),
+            row_target: None,
+        });
+        true
+    }
+
     /// Moves left through projected syntax or grapheme boundaries.
     pub(crate) fn on_move_left(
         &mut self,
@@ -1071,6 +1097,9 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handoff_horizontal_extension(-1, cx) {
+            return;
+        }
         if self.owns_cross_block_selection_state() {
             cx.emit(BlockEvent::RequestSelectHorizontal {
                 direction: -1,
@@ -1097,6 +1126,9 @@ impl Block {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handoff_horizontal_extension(1, cx) {
+            return;
+        }
         if self.owns_cross_block_selection_state() {
             cx.emit(BlockEvent::RequestSelectHorizontal {
                 direction: 1,
