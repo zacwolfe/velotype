@@ -223,12 +223,33 @@ impl Editor {
         };
 
         // A rendered table container paints no text and owns no focus handle, so
-        // a fresh entry lands in a real cell: from above in the first header
-        // cell, from below in the last body row's first cell (the header when
-        // there are no body rows). Pulling an existing selection's head stays
-        // container-granular.
-        let candidate = if self.cross_block_selection.is_none()
-            && direction != 0
+        // entering a table the selection does not cover yet always resolves the head
+        // to a single real cell via `table_vertical_entry_cell`: the first header
+        // cell when moving down, the last body row's first cell when moving up (the
+        // header when there are no body rows). That keeps vertical entry row-by-row
+        // instead of selecting the whole table at once, whether the selection is
+        // fresh or already anchored in a block above or below the table.
+        //
+        // Pulling an existing selection's head back over a table it already covers
+        // stays container-granular: the head lands on the container so the whole
+        // table leaves the selection on one press instead of unselecting it a row at
+        // a time.
+        let table_already_covered = self
+            .cross_block_selection
+            .and_then(|selection| {
+                self.cross_block_endpoint_visible_index(
+                    selection.anchor.entity_id,
+                    selection.anchor.offset,
+                    cx,
+                )
+            })
+            .is_some_and(|anchor_index| {
+                let anchor_index = anchor_index as i32;
+                anchor_index != candidate_index
+                    && (anchor_index < candidate_index) == (candidate_index < index as i32)
+            });
+        let candidate = if direction != 0
+            && !table_already_covered
             && candidate.read(cx).kind() == BlockKind::Table
         {
             self.table_vertical_entry_cell(&candidate, direction > 0, cx)
@@ -1540,13 +1561,17 @@ impl Editor {
         let Some(end) = self.endpoint_for_source_offset(snapshot.range.end, &mappings, cx) else {
             return false;
         };
-        let Some(start_index) = self.document.visible_index_for_entity_id(start.entity_id) else {
+        let Some(start_index) =
+            self.cross_block_endpoint_visible_index(start.entity_id, start.offset, cx)
+        else {
             return false;
         };
-        let Some(end_index) = self.document.visible_index_for_entity_id(end.entity_id) else {
+        let Some(end_index) =
+            self.cross_block_endpoint_visible_index(end.entity_id, end.offset, cx)
+        else {
             return false;
         };
-        if start_index == end_index {
+        if start_index == end_index && start.entity_id == end.entity_id {
             return false;
         }
 
@@ -2100,12 +2125,16 @@ impl Editor {
         // block, so a table at the trailing boundary of the selection would be
         // left behind. Union in the full source range of every atomic block
         // whose visible index falls inside the selection so it is removed whole.
-        for index in selection.start_index..=selection.end_index {
-            let entity = visible.get(index)?.entity.clone();
-            if entity.read(cx).visible_len() == 0 {
-                if let Some(range) = block_ranges.get(&entity.entity_id()) {
-                    lo = lo.min(range.start);
-                    hi = hi.max(range.end);
+        // Atomic blocks are container-granular: a selection living inside a
+        // single visible block must not be widened to the container.
+        if selection.start_index != selection.end_index {
+            for index in selection.start_index..=selection.end_index {
+                let entity = visible.get(index)?.entity.clone();
+                if entity.read(cx).visible_len() == 0 {
+                    if let Some(range) = block_ranges.get(&entity.entity_id()) {
+                        lo = lo.min(range.start);
+                        hi = hi.max(range.end);
+                    }
                 }
             }
         }
@@ -2225,7 +2254,11 @@ impl Editor {
     pub(super) fn cross_block_selected_markdown(&self, cx: &App) -> Option<String> {
         let selection = self.normalized_cross_block_selection(cx)?;
         let source = self.current_document_source(cx);
-        let mappings = self.source_mapping_by_entity_id(cx);
+        let (mapping_list, block_ranges) = self.build_source_target_mappings_with_block_ranges(cx);
+        let mappings: HashMap<EntityId, SourceTargetMapping> = mapping_list
+            .into_iter()
+            .map(|mapping| (mapping.entity.entity_id(), mapping))
+            .collect();
         let visible = self.document.visible_blocks();
 
         // Join blocks with the same spacing the document serializer uses
@@ -2254,12 +2287,29 @@ impl Editor {
             let full_block = range.start == 0
                 && range.end == len
                 && (selection.spans_multiple_positions || len > 0);
-            // Cut deletes any atomic block covered by a multi-block selection
-            // (see cross_block_source_range_for_normalized), so the clipboard
-            // must serialize those blocks too, including boundary ones, not
-            // just interior. Otherwise cut would drop a table from the clipboard
-            // that it nonetheless removed from the document.
+            // Cut still deletes any atomic container covered by a
+            // multi-block selection (see cross_block_source_range_for_normalized),
+            // so the clipboard must serialize every covered atomic block, not
+            // just interior ones, otherwise cut would drop a table from the
+            // clipboard that it nonetheless removed from the document.
+            //
+            // A boundary atomic block is serialized from the table's own first
+            // line because a markdown table fragment is only valid with its
+            // header and separator, and it is trimmed at the end of the head's
+            // row so a selection that enters a table copies only the rows it
+            // reaches, while a selection that only passes over an atomic block
+            // still copies it whole. The trailing trim snaps to a line
+            // boundary so a row and its trailing pipes are never cut.
             let include_atomic = len == 0 && selection.spans_multiple_positions;
+            let atomic_range = if include_atomic {
+                block_ranges.get(&entity.entity_id()).cloned().map(|full| {
+                    self.cross_block_atomic_source_range(
+                        index, full, selection, &source, &mappings, cx,
+                    )
+                })
+            } else {
+                None
+            };
             if range.is_empty() && !include_atomic {
                 continue;
             }
@@ -2282,14 +2332,21 @@ impl Editor {
                 };
                 result.push_str(&"\n".repeat(separator_lines + 1));
             }
-            result.push_str(&self.markdown_chunk_for_block(
-                &entity,
-                range,
-                full_block || include_atomic,
-                &source,
-                &mappings,
-                cx,
-            ));
+            match atomic_range {
+                Some(atomic) => {
+                    result.push_str(&source[Self::clamp_range_into_str(&source, atomic)]);
+                }
+                None => {
+                    result.push_str(&self.markdown_chunk_for_block(
+                        &entity,
+                        range,
+                        full_block || include_atomic,
+                        &source,
+                        &mappings,
+                        cx,
+                    ));
+                }
+            }
             wrote_chunk = true;
             pending_empty = 0;
             previous_was_list_item = current_is_list_item;
@@ -2313,6 +2370,39 @@ impl Editor {
             end -= 1;
         }
         start..end
+    }
+
+    /// Source span of an atomic block at `index` for the clipboard export. The
+    /// leading edge always starts at `full.start` because a markdown table
+    /// fragment is only valid with its header and separator, so a copied table
+    /// keeps them even when the selection head stops inside a cell. When the
+    /// selection's end stops inside the block, the span is trimmed to the end
+    /// of the line containing that endpoint, snapped to a line boundary so a
+    /// row and its trailing pipes are never cut. A selection that only passes
+    /// over the block keeps it whole.
+    fn cross_block_atomic_source_range(
+        &self,
+        index: usize,
+        full: Range<usize>,
+        selection: NormalizedCrossBlockSelection,
+        source: &str,
+        mappings: &HashMap<EntityId, SourceTargetMapping>,
+        cx: &App,
+    ) -> Range<usize> {
+        if index != selection.end_index {
+            return full;
+        }
+        let Some(offset) = self.endpoint_source_offset(selection.end, mappings, cx) else {
+            return full;
+        };
+        let clipped = offset.clamp(full.start, full.end);
+        let relative = source.get(clipped..).and_then(|tail| tail.find('\n'));
+        let line_end = match relative {
+            Some(relative) => clipped + relative,
+            None => source.len(),
+        };
+        let end = line_end.min(full.end).max(clipped);
+        full.start..end
     }
 
     /// Serializes a full block or the selected portion of its Markdown source.

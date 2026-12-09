@@ -15704,3 +15704,555 @@ async fn probe_walk_multibyte_table_last_past_end(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// Extending a cross-block selection from a paragraph ABOVE a rendered table
+/// into that table must grow the selection one row at a time: the first press
+/// that reaches the table lands on the FIRST HEADER CELL, and every following
+/// press advances exactly one body row. The pre-fix behavior collapsed the
+/// whole table into the selection on a single keypress.
+#[gpui::test]
+async fn shift_down_into_table_with_existing_selection_lands_on_entry_cell(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "First lead before the table.\n\n\
+             Second lead before the table.\n\n\
+             | Header | Column |\n\
+             | --- | --- |\n\
+             | alpha cell | alpha data |\n\
+             | beta cell | beta data |\n\
+             | gamma cell | gamma data |\n\
+             | delta cell | delta data |\n\n\
+             Trailing paragraph after the table."
+                .to_string(),
+            None,
+        )
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Pin the visible layout: two lead paragraphs, the table container, then
+    // the trailing paragraph. Cells are not visible blocks.
+    let (block0_id, block1_id, table_id, layout) = editor.read_with(cx, |editor, cx| {
+        let blocks = editor.document.visible_blocks();
+        let layout = blocks
+            .iter()
+            .map(|visible| {
+                let id = visible.entity.entity_id();
+                let block = visible.entity.read(cx);
+                format!(
+                    "  id={id:?} kind={:?} display_text={:?} visible_len={}",
+                    block.kind(),
+                    block.display_text(),
+                    block.visible_len()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            blocks.len(),
+            4,
+            "the fixture must render exactly 4 visible blocks, got {}:\n{}",
+            blocks.len(),
+            layout
+        );
+        let table_id = blocks
+            .iter()
+            .find(|visible| visible.entity.read(cx).kind() == BlockKind::Table)
+            .expect("the fixture must contain a table container block")
+            .entity
+            .entity_id();
+        (
+            blocks[0].entity.entity_id(),
+            blocks[1].entity.entity_id(),
+            table_id,
+            layout,
+        )
+    });
+
+    // Resolve the cell ids from the table runtime: header first cell, then the
+    // first cell of each body row.
+    let (h0_id, row_first_cells) = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(table_id)
+            .expect("the table container block must exist")
+            .read_with(cx, |block, _| {
+                let runtime = block
+                    .table_runtime
+                    .as_ref()
+                    .expect("the table runtime must exist")
+                    .clone();
+                (
+                    runtime.header[0].entity_id(),
+                    runtime
+                        .rows
+                        .iter()
+                        .map(|row| row[0].entity_id())
+                        .collect::<Vec<_>>(),
+                )
+            })
+    });
+    assert_eq!(
+        row_first_cells.len(),
+        4,
+        "the fixture table must have 4 body rows, got {}:\nlayout=\n{layout}",
+        row_first_cells.len()
+    );
+
+    // Focus the first paragraph with the caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor.document.block_entity_by_id(block0_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Press 1: Shift+Down hands the head from the first paragraph to the
+    // second paragraph (a plain block hop, no table yet).
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 1: the first Shift+Down must establish a cross-block selection");
+    println!(
+        "press 1 measured: anchor={:?}@{}, focus={:?}@{}",
+        cross.anchor.entity_id, cross.anchor.offset, cross.focus.entity_id, cross.focus.offset
+    );
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 0),
+        "press 1: the anchor must stay on the first paragraph; layout=\n{layout}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (block1_id, 0),
+        "press 1: the head must hop onto the second paragraph; measured focus={:?}@{}, expected={block1_id:?}@0, layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+
+    // Press 2: THE DISCRIMINATOR. An existing cross-block selection reaches
+    // the table: the head must land on the FIRST HEADER CELL, not on the table
+    // container and not on every cell at once.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 2: the cross-block selection must survive the second Shift+Down");
+    println!(
+        "press 2 measured: anchor={:?}@{}, focus={:?}@{}",
+        cross.anchor.entity_id, cross.anchor.offset, cross.focus.entity_id, cross.focus.offset
+    );
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 0),
+        "press 2: the anchor must stay on the first paragraph; layout=\n{layout}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (h0_id, 0),
+        "press 2: with an existing selection the head must enter the table on the first header cell, not the container; \
+         measured focus={:?}@{}, expected first header cell={h0_id:?}@0, table container={table_id:?}, layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    let text_after_entry = editor
+        .update(cx, |editor, cx| editor.selected_markdown_text(cx))
+        .unwrap_or_default();
+    println!("press 2 selected text: {text_after_entry:?}");
+    assert!(
+        !text_after_entry.contains("delta cell"),
+        "press 2: a single keypress must not pull in later body rows, selected={text_after_entry:?}"
+    );
+
+    // Presses 3-6: every following press advances exactly one body row, from
+    // the header onto body rows 0 through 3, one cell per press.
+    for (press, cell_id) in row_first_cells.iter().enumerate() {
+        cx.simulate_keystrokes("shift-down");
+        redraw(cx);
+        let cross = editor
+            .read_with(cx, |editor, _| editor.cross_block_selection)
+            .expect("the cross-block selection must survive every row press");
+        println!(
+            "press {} measured: focus={:?}@{}",
+            press + 3,
+            cross.focus.entity_id,
+            cross.focus.offset
+        );
+        assert_eq!(
+            (cross.focus.entity_id, cross.focus.offset),
+            (*cell_id, 0),
+            "press {}: the head must advance exactly one body row; measured focus={:?}@{}, expected={cell_id:?}@0, layout=\n{layout}",
+            press + 3,
+            cross.focus.entity_id,
+            cross.focus.offset
+        );
+        let text = editor
+            .update(cx, |editor, cx| editor.selected_markdown_text(cx))
+            .unwrap_or_default();
+        println!("press {} selected text: {text:?}", press + 3);
+        // The selection after press N must contain the last row's text but
+        // none of the rows below it.
+        for later in &row_first_cells[(press + 1)..] {
+            let later_text = editor.read_with(cx, |editor, cx| {
+                editor
+                    .document
+                    .block_entity_by_id(*later)
+                    .map(|block| block.read_with(cx, |block, _| block.display_text().to_string()))
+            });
+            if let Some(later_text) = later_text {
+                assert!(
+                    !text.contains(&later_text),
+                    "press {}: the selection must not yet contain a later body row's text; measured={:?}, later row text={later_text:?}",
+                    press + 3,
+                    text
+                );
+            }
+        }
+    }
+}
+
+/// Page-stepping an extending selection from outside a tall rendered table
+/// into that table must keep the selection partial: the head lands on a real
+/// table cell (never the table container) and the text below the landing row
+/// stays outside the selection.
+#[gpui::test]
+async fn select_page_down_into_table_from_outside_stays_partial(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_tall_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Resolve the intro paragraph, the table container, every cell id, and the
+    // last body row's cells so the partial-selection assertions are exact.
+    let (intro_id, table_id, all_cell_ids, last_row_text) = editor.read_with(cx, |editor, cx| {
+        let blocks = editor.document.visible_blocks();
+        let intro_id = blocks
+            .iter()
+            .find(|visible| visible.entity.read(cx).kind() != BlockKind::Table)
+            .expect("the fixture must have a non-table block before the table")
+            .entity
+            .entity_id();
+        let table = blocks
+            .iter()
+            .find(|visible| visible.entity.read(cx).kind() == BlockKind::Table)
+            .expect("the fixture must contain a table container block")
+            .entity
+            .clone();
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("the table runtime must exist")
+            .clone();
+        let all_cell_ids = runtime
+            .header
+            .iter()
+            .chain(runtime.rows.iter().flatten())
+            .map(|cell| cell.entity_id())
+            .collect::<Vec<_>>();
+        let last_row_text = runtime
+            .rows
+            .last()
+            .and_then(|row| row.first())
+            .map(|cell| cell.read(cx).display_text().to_string())
+            .expect("the table must have body rows");
+        (intro_id, table.entity_id(), all_cell_ids, last_row_text)
+    });
+    assert_eq!(
+        last_row_text, "cell 39",
+        "the fixture's last body row must read {last_row_text:?}"
+    );
+
+    // Focus the intro paragraph with the caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(intro_id);
+        let block = editor.document.block_entity_by_id(intro_id).unwrap();
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Page down while extending: the head must land inside the tall table.
+    editor.update(cx, |editor, cx| editor.page_step_extending(1, cx));
+    redraw(cx);
+
+    let (selection, text) = editor.read_with(cx, |editor, cx| {
+        let text = editor.selected_markdown_text(cx).unwrap_or_default();
+        (editor.cross_block_selection, text)
+    });
+    let selection = selection.expect(
+        "the page step must establish a cross-block selection; without a viewport-sized page the step may decline",
+    );
+    println!(
+        "page step measured: anchor={:?}@{}, focus={:?}@{}, table container={table_id:?}, \
+         selected text={text:?}",
+        selection.anchor.entity_id,
+        selection.anchor.offset,
+        selection.focus.entity_id,
+        selection.focus.offset
+    );
+    // The multi-block serialization intentionally includes the whole table's
+    // text (include_atomic), so partiality must be asserted per cell instead.
+    let cell_states = editor.read_with(cx, |editor, cx| {
+        let blocks = editor.document.visible_blocks();
+        let table = blocks
+            .iter()
+            .find(|visible| visible.entity.read(cx).kind() == BlockKind::Table)
+            .expect("the table container must stay visible")
+            .entity
+            .clone();
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("the table runtime must exist")
+            .clone();
+        let state_of = |cell: &Entity<crate::components::Block>| {
+            let block = cell.read(cx);
+            (
+                block.editor_selection_range.clone(),
+                block.cross_block_selection_active,
+            )
+        };
+        (
+            runtime.header.iter().map(&state_of).collect::<Vec<_>>(),
+            runtime
+                .rows
+                .get(19)
+                .map(|row| row.iter().map(&state_of).collect::<Vec<_>>()),
+            runtime
+                .rows
+                .get(20)
+                .map(|row| row.iter().map(&state_of).collect::<Vec<_>>()),
+            runtime
+                .rows
+                .get(21)
+                .map(|row| row.iter().map(&state_of).collect::<Vec<_>>()),
+            runtime
+                .rows
+                .get(39)
+                .map(|row| row.iter().map(&state_of).collect::<Vec<_>>()),
+        )
+    });
+    assert_eq!(
+        cell_states.0,
+        vec![(Some(0..6), true), (Some(0..6), true)],
+        "both header cells must be fully selected while the head grows row-by-row"
+    );
+    assert_eq!(
+        cell_states.1,
+        Some(vec![(Some(0..7), true), (Some(0..7), true)]),
+        "body row 19 (the last fully selected row) must be fully selected in both cells"
+    );
+    assert_eq!(
+        cell_states.2,
+        Some(vec![(None, true), (None, false)]),
+        "body row 20 holds the head: column 0 has the empty caret range and is the active head cell, column 1 must not be selected yet"
+    );
+    assert_eq!(
+        cell_states.3,
+        Some(vec![(None, false), (None, false)]),
+        "body row 21 must not be selected: the page step grew the head one row into the table, not to the end"
+    );
+    assert_eq!(
+        cell_states.4,
+        Some(vec![(None, false), (None, false)]),
+        "the last body row must not be selected: extending into a table selects row-by-row, never every cell"
+    );
+    assert_eq!(
+        selection.anchor.entity_id, intro_id,
+        "the anchor must stay on the intro paragraph, measured={:?}",
+        selection.anchor
+    );
+    assert!(
+        all_cell_ids.contains(&selection.focus.entity_id),
+        "the head must land on a real table cell, not the table container; measured focus={:?}, table container={table_id:?}, layout cells={all_cell_ids:?}, text={text:?}",
+        selection.focus
+    );
+    assert_ne!(
+        selection.focus.entity_id, table_id,
+        "the head must never land on the table container itself; measured focus={:?}",
+        selection.focus
+    );
+    assert!(
+        text.contains("Intro paragraph before the tall table."),
+        "the selection must contain the intro paragraph's text, got {text:?}"
+    );
+}
+
+/// Toggling Rendered -> Source -> Rendered must preserve a partial
+/// cross-block selection whose head sits inside a rendered table cell: after
+/// the rebuild the anchor must resolve to the freshly created first header
+/// cell and the focus to the freshly created first cell of the first body
+/// row, and the exported text must stay partial (never the whole table).
+#[gpui::test]
+async fn toggle_view_mode_preserves_partial_table_selection(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            [
+                "| Header | Column |",
+                "| --- | --- |",
+                "| alpha cell | alpha data |",
+                "| beta cell | beta data |",
+                "| gamma cell | gamma data |",
+            ]
+            .join("\n"),
+            None,
+        )
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Resolve the table container and the exact cells the test drives.
+    let (header0, header0_id, row0_cell0_id, row2_cell0_text, layout) =
+        editor.read_with(cx, |editor, cx| {
+            let blocks = editor.document.visible_blocks();
+            let layout = blocks
+                .iter()
+                .map(|visible| {
+                    let block = visible.entity.read(cx);
+                    format!(
+                        "  id={:?} kind={:?} display_text={:?} visible_len={}",
+                        visible.entity.entity_id(),
+                        block.kind(),
+                        block.display_text(),
+                        block.visible_len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let table = blocks
+                .iter()
+                .find(|visible| visible.entity.read(cx).kind() == BlockKind::Table)
+                .expect("the fixture must contain a table container block")
+                .entity
+                .clone();
+            let runtime = table
+                .read(cx)
+                .table_runtime
+                .as_ref()
+                .expect("the table runtime must exist")
+                .clone();
+            let row2_cell0_text = runtime
+                .rows
+                .get(2)
+                .and_then(|row| row.first())
+                .map(|cell| cell.read(cx).display_text().to_string())
+                .expect("the fixture must have three body rows");
+            (
+                runtime.header[0].clone(),
+                runtime.header[0].entity_id(),
+                runtime.rows[0][0].entity_id(),
+                row2_cell0_text,
+                layout,
+            )
+        });
+    assert_eq!(
+        row2_cell0_text, "gamma cell",
+        "the fixture's last body row must start with \"gamma cell\", measured={row2_cell0_text:?}"
+    );
+
+    // Focus the first header cell with the caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(header0_id);
+        header0.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let selection = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-down from the header cell must establish a cross-block selection");
+    assert_eq!(
+        (selection.anchor.entity_id, selection.anchor.offset),
+        (header0_id, 0),
+        "the anchor must stay on the first header cell; measured anchor={:?}@{}, layout=\n{layout}",
+        selection.anchor.entity_id,
+        selection.anchor.offset
+    );
+    assert_eq!(
+        (selection.focus.entity_id, selection.focus.offset),
+        (row0_cell0_id, 0),
+        "the focus must land on the first cell of the first body row; measured focus={:?}@{}, expected={row0_cell0_id:?}@0, layout=\n{layout}",
+        selection.focus.entity_id,
+        selection.focus.offset
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must enter source mode"
+        );
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must return to rendered mode"
+        );
+    });
+    redraw(cx);
+
+    // The rebuild recreates every block, so re-resolve the cells and compare
+    // the restored selection against the fresh ids exactly.
+    let (restored_header0_id, restored_row0_cell0_id) = editor.read_with(cx, |editor, cx| {
+        let blocks = editor.document.visible_blocks();
+        let table = blocks
+            .iter()
+            .find(|visible| visible.entity.read(cx).kind() == BlockKind::Table)
+            .expect("the rebuilt document must contain a table container block")
+            .entity
+            .clone();
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("the rebuilt table runtime must exist")
+            .clone();
+        (
+            runtime.header[0].entity_id(),
+            runtime.rows[0][0].entity_id(),
+        )
+    });
+    let selection = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("the partial table selection must survive the view-mode toggle");
+    assert_eq!(
+        (selection.anchor.entity_id, selection.anchor.offset),
+        (restored_header0_id, 0),
+        "the restored anchor must be the rebuilt first header cell; measured anchor={:?}@{}, expected={restored_header0_id:?}@0, original header cell={header0_id:?}",
+        selection.anchor.entity_id,
+        selection.anchor.offset
+    );
+    assert_eq!(
+        (selection.focus.entity_id, selection.focus.offset),
+        (restored_row0_cell0_id, 0),
+        "the restored focus must be the rebuilt first body row's first cell; measured focus={:?}@{}, expected={restored_row0_cell0_id:?}@0, original cell={row0_cell0_id:?}",
+        selection.focus.entity_id,
+        selection.focus.offset
+    );
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert!(
+        text.is_some(),
+        "the restored partial selection must export some text"
+    );
+    let text = text.unwrap_or_default();
+    assert!(
+        !text.contains("gamma cell"),
+        "a partial in-table selection must not export the whole table; measured={text:?}"
+    );
+}
