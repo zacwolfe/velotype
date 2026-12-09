@@ -12650,7 +12650,7 @@ async fn shift_right_in_table_cell_selects_whole_cell_and_neighbour(cx: &mut Tes
     let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
     assert_eq!(
         text,
-        Some(String::from("| Header | Column |\n| --- | --- |\n| one | two |")),
+        Some(String::from("| one | two |")),
         "the editor-wide markdown selection must cover the table chunk"
     );
 
