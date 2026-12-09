@@ -2027,6 +2027,22 @@ impl Editor {
                     );
                 }
             }
+            // Rendered cells emit the horizontal handoff; route it into the
+            // cell-granular whole-cell path, mirroring the vertical arm.
+            BlockEvent::RequestSelectHorizontal {
+                direction,
+                anchor,
+                row_target,
+            } => {
+                self.extend_cell_selection_horizontally(
+                    &binding.table_block,
+                    binding.position,
+                    *direction,
+                    *anchor,
+                    *row_target,
+                    cx,
+                );
+            }
             BlockEvent::RequestNewline { .. } => {
                 let Some(location) = self
                     .document
