@@ -570,6 +570,33 @@ impl Editor {
         };
         let visible_len = origin.read(cx).visible_len();
 
+        // A live selection whose head is in the emitting cell but whose anchor
+        // sits OUTSIDE this table cannot be represented as a whole-cell run
+        // between two cell ordinals. Keep extending the existing selection
+        // caret-granularly (the documented fallback for runs a whole-cell step
+        // cannot form) instead of discarding the external anchor and starting
+        // a fresh run at the focused cell.
+        let external_anchor_with_head_here = self
+            .cross_block_selection
+            .as_ref()
+            .is_some_and(|selection| {
+                selection.focus.entity_id == origin.entity_id()
+                    && self
+                        .table_cell_ordinal(table_block, &selection.anchor, columns)
+                        .is_none()
+            });
+        if external_anchor_with_head_here {
+            self.extend_cell_selection_horizontally_at_row_edge(
+                table_block,
+                position,
+                direction,
+                anchor,
+                row_target,
+                cx,
+            );
+            return;
+        }
+
         // Reuse the live run while the focused cell is one of its endpoints.
         // The anchor endpoint is the fixed end of the run and the focus
         // endpoint the moving end, so repeat presses keep extending from the
