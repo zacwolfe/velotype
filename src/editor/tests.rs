@@ -12562,6 +12562,129 @@ async fn page_key_from_table_cell_page_up_escapes_the_cell(cx: &mut TestAppConte
     );
 }
 
+/// Shift+arrow inside a table cell must select whole cells end to end: the
+/// caret cell and its neighbour, with the editor-wide markdown selection
+/// covering both, and the reverse press must shrink back to just the anchor
+/// cell without ever collapsing to a caret.
+#[gpui::test]
+async fn shift_right_in_table_cell_selects_whole_cell_and_neighbour(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = page_key_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    let (one_id, _, _) = page_key_focus_table_cell(&editor, cx);
+
+    // The runtime's rows are body-only, so row 0 column 0 is the focused
+    // "one" cell and row 0 column 1 is the "two" cell to its right. Table
+    // cells live in the table runtime, not the document's visible block
+    // tree, so they must be cloned straight from the runtime.
+    let (one, two) = editor.read_with(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        assert_eq!(
+            runtime.rows[0][0].entity_id(),
+            one_id,
+            "the focused cell must be the first body row's first cell"
+        );
+        (runtime.rows[0][0].clone(), runtime.rows[0][1].clone())
+    });
+    let one_id = one.entity_id();
+    let two_id = two.entity_id();
+    let two_len = two.read_with(cx, |block, _| block.visible_len());
+
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-right inside a table cell must establish a cross-block selection");
+    assert_eq!(
+        cross.anchor.entity_id, one_id,
+        "the anchor must stay the caret's own cell"
+    );
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "the anchor must start at the beginning of the cell"
+    );
+    assert_eq!(
+        cross.focus.entity_id, two_id,
+        "shift-right must extend the run into the neighbouring cell"
+    );
+    assert_eq!(
+        cross.focus.offset, two_len,
+        "the focus must cover the neighbour cell whole"
+    );
+
+    let one_highlight = one.read_with(cx, |block, _| block.editor_selection_range.clone());
+    assert_eq!(
+        one_highlight, Some(0..3),
+        "the anchor cell must be highlighted whole"
+    );
+    let two_highlight = two.read_with(cx, |block, _| block.editor_selection_range.clone());
+    assert_eq!(
+        two_highlight, Some(0..3),
+        "the neighbour cell must be highlighted whole"
+    );
+    assert_eq!(
+        two.read_with(cx, |block, _| block.cursor_offset()),
+        3,
+        "the neighbour cell caret must sit past the whole cell"
+    );
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from("| Header | Column |\n| --- | --- |\n| one | two |")),
+        "the editor-wide markdown selection must cover the table chunk"
+    );
+
+    cx.simulate_keystrokes("shift-left");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("shift-left must shrink the whole-cell selection, not reset it");
+    assert_eq!(
+        cross.anchor.entity_id, one_id,
+        "the anchor must still be the caret's own cell"
+    );
+    assert_eq!(
+        cross.anchor.offset, 0,
+        "the anchor offset must not move while shrinking"
+    );
+    assert_eq!(
+        cross.focus.entity_id, one_id,
+        "shift-left must shrink the run back to the anchor cell"
+    );
+    assert_eq!(
+        cross.focus.offset, 3,
+        "the anchor cell must stay selected whole"
+    );
+    let one_highlight = one.read_with(cx, |block, _| block.editor_selection_range.clone());
+    assert_eq!(
+        one_highlight, Some(0..3),
+        "the anchor cell must stay highlighted whole instead of collapsing to a caret"
+    );
+}
+
 /// Builds a document whose table is taller than one viewport: an intro
 /// paragraph, a header plus 40 body rows, then enough short outro paragraphs
 /// to fill a page below the table. Paging from inside the table must walk
