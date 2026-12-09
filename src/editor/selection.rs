@@ -521,9 +521,12 @@ impl Editor {
     /// repeat press moves the focus end one whole cell further while the
     /// anchor cell stays put. Pressing back shrinks the run one whole cell at
     /// a time until only the anchor cell remains, still selected whole; it
-    /// never collapses to a caret. At the table's first or last cell the
-    /// selection head hops out to the adjacent visible block (entering a
-    /// neighbouring grid table through its entry cell) instead of collapsing.
+    /// never collapses to a caret. A horizontal step never reduces the rows a
+    /// multi-row run covers, except the step that lands exactly on the anchor
+    /// cell, which collapses the run to that cell. At the table's first or
+    /// last cell the selection head hops out to the adjacent visible block
+    /// (entering a neighbouring grid table through its entry cell) instead of
+    /// collapsing.
     pub(super) fn extend_cell_selection_horizontally(
         &mut self,
         table_block: &Entity<super::Block>,
@@ -588,8 +591,11 @@ impl Editor {
             .unwrap_or((ordinal, ordinal, None));
 
         // Step the moving focus endpoint one whole cell toward the direction of
-        // travel. Only a step that leaves the table's cell range escapes to the
-        // adjacent visible block; shrinking the run never escapes.
+        // travel, keeping a multi-row run's row coverage intact. A row-
+        // crossing step that would reduce the number of rows the run covers
+        // clamps the head to its own row's near edge instead of reshaping the
+        // run; the sole exception is the final shrink step that lands exactly
+        // on the anchor cell, which is allowed to collapse the run.
         let stepped_focus = focus_ord as i32 + direction;
         if stepped_focus < 0 || stepped_focus >= total as i32 {
             let anchor_endpoint = live_anchor.unwrap_or(CrossBlockSelectionEndpoint {
@@ -599,7 +605,25 @@ impl Editor {
             self.hop_out_of_table_edge(table_block, direction, anchor_endpoint, cx);
             return;
         }
-        let focus_ord = stepped_focus as usize;
+        let stepped_ord = stepped_focus as usize;
+        let anchor_row = anchor_ord / columns;
+        let focus_row = focus_ord / columns;
+        let stepped_row = stepped_ord / columns;
+        let run_rows = focus_row.max(anchor_row) - focus_row.min(anchor_row) + 1;
+        let stepped_rows = stepped_row.max(anchor_row) - stepped_row.min(anchor_row) + 1;
+        let focus_ord = if run_rows > 1
+            && stepped_row != focus_row
+            && stepped_rows < run_rows
+            && stepped_ord != anchor_ord
+        {
+            if direction > 0 {
+                focus_row * columns + columns - 1
+            } else {
+                focus_row * columns
+            }
+        } else {
+            stepped_ord
+        };
 
         // The run spans every whole cell between the fixed anchor cell and the
         // stepped focus cell. Offset 0 marks the low end of the table and the
