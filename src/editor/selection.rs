@@ -2295,17 +2295,26 @@ impl Editor {
             //
             // A boundary atomic block is serialized from the table's own first
             // line because a markdown table fragment is only valid with its
-            // header and separator, and it is trimmed at the end of the head's
-            // row so a selection that enters a table copies only the rows it
-            // reaches, while a selection that only passes over an atomic block
-            // still copies it whole. The trailing trim snaps to a line
-            // boundary so a row and its trailing pipes are never cut.
+            // header and separator, and it keeps only the body rows the
+            // selection actually spans, so a selection that enters a table
+            // copies those rows while a selection that only passes over an
+            // atomic block still copies it whole.
             let include_atomic = len == 0 && selection.spans_multiple_positions;
-            let atomic_range = if include_atomic {
+            let atomic_chunk = if include_atomic {
                 block_ranges.get(&entity.entity_id()).cloned().map(|full| {
-                    self.cross_block_atomic_source_range(
-                        index, full, selection, &source, &mappings, cx,
-                    )
+                    if block.kind() == BlockKind::Table {
+                        self.cross_block_atomic_table_chunk(
+                            index, full, selection, &source, &mappings, cx,
+                        )
+                    } else {
+                        // Non-table atomic blocks (code, math, mermaid, html) have
+                        // no header/separator structure, so keep byte-for-byte
+                        // behavior via the original source-range trim.
+                        let range = self.cross_block_atomic_source_range(
+                            index, full, selection, &source, &mappings, cx,
+                        );
+                        source[Self::clamp_range_into_str(&source, range)].to_string()
+                    }
                 })
             } else {
                 None
@@ -2332,9 +2341,9 @@ impl Editor {
                 };
                 result.push_str(&"\n".repeat(separator_lines + 1));
             }
-            match atomic_range {
-                Some(atomic) => {
-                    result.push_str(&source[Self::clamp_range_into_str(&source, atomic)]);
+            match atomic_chunk {
+                Some(chunk) => {
+                    result.push_str(&chunk);
                 }
                 None => {
                     result.push_str(&self.markdown_chunk_for_block(
@@ -2372,14 +2381,82 @@ impl Editor {
         start..end
     }
 
-    /// Source span of an atomic block at `index` for the clipboard export. The
-    /// leading edge always starts at `full.start` because a markdown table
+    /// Clipboard export for an atomic block at `index`. A markdown table
     /// fragment is only valid with its header and separator, so a copied table
-    /// keeps them even when the selection head stops inside a cell. When the
-    /// selection's end stops inside the block, the span is trimmed to the end
-    /// of the line containing that endpoint, snapped to a line boundary so a
-    /// row and its trailing pipes are never cut. A selection that only passes
-    /// over the block keeps it whole.
+    /// always keeps them, and when the selection's head or tail stops inside the
+    /// block only the body rows it actually spans are copied. A selection that
+    /// only passes over the block keeps it whole. Non-table atomic blocks have no
+    /// row structure, so they keep byte-for-byte behavior.
+    fn cross_block_atomic_table_chunk(
+        &self,
+        index: usize,
+        full: Range<usize>,
+        selection: NormalizedCrossBlockSelection,
+        source: &str,
+        mappings: &HashMap<EntityId, SourceTargetMapping>,
+        cx: &App,
+    ) -> String {
+        // Interior (pass-over) atomic blocks are copied byte-for-byte.
+        if selection.start_index < index && index < selection.end_index {
+            let safe = Self::clamp_range_into_str(source, full);
+            return source[safe].to_string();
+        }
+        let safe = Self::clamp_range_into_str(source, full.clone());
+        let lines: Vec<&str> = source[safe.clone()].split('\n').collect();
+        if lines.len() < 2 {
+            // Not a well-formed table (no separator row); keep it whole.
+            return source[safe].to_string();
+        }
+        let anchor_offset = if index == selection.start_index {
+            self.endpoint_source_offset(selection.start, mappings, cx)
+        } else {
+            None
+        };
+        let head_offset = if index == selection.end_index {
+            self.endpoint_source_offset(selection.end, mappings, cx)
+        } else {
+            None
+        };
+        // First line the selection touches inside the block; anchors above the
+        // block clamp to the first row so the header region is always exported.
+        let first_line = anchor_offset
+            .map(|offset| Self::cross_block_table_line_index(offset, &full, source))
+            .unwrap_or(0);
+        // Last line the selection touches inside the block; a head below the
+        // block clamps to the final row.
+        let last_line = head_offset
+            .map(|offset| Self::cross_block_table_line_index(offset, &full, source))
+            .unwrap_or(lines.len() - 1)
+            .min(lines.len() - 1);
+        // Always keep the header and separator, then append only the body rows
+        // the selection spans. A header-only selection emits just those two lines.
+        let mut chunk = String::from(lines[0]);
+        chunk.push('\n');
+        chunk.push_str(lines[1]);
+        for line in first_line.max(2)..=last_line {
+            chunk.push('\n');
+            chunk.push_str(lines[line]);
+        }
+        chunk
+    }
+
+    /// Zero-based line index within an atomic block's source span for a document
+    /// byte offset, clamped into the span so anchors above/below the block fall
+    /// back to its first/last line.
+    fn cross_block_table_line_index(offset: usize, full: &Range<usize>, source: &str) -> usize {
+        let clipped = offset.clamp(full.start, full.end);
+        source[full.start..clipped]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+    }
+
+    /// Source span of a non-table atomic block at `index` for the clipboard
+    /// export. The leading edge always starts at `full.start`. When the
+    /// selection's end stops inside the block, the span is trimmed to the end of
+    /// the line containing that endpoint, snapped to a line boundary so a row and
+    /// its trailing pipes are never cut. A selection that only passes over the
+    /// block keeps it whole.
     fn cross_block_atomic_source_range(
         &self,
         index: usize,
@@ -3469,6 +3546,172 @@ mod tests {
             );
             let markdown = markdown.expect("asserted above");
             assert!(!markdown.contains("alpha"), "unexpected: {markdown:?}");
+            assert!(!markdown.contains("gamma"), "unexpected: {markdown:?}");
+        });
+        cx.quit();
+    }
+
+    #[test]
+    fn partial_table_selection_copies_only_selected_body_rows() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        // A table with three body rows so a selection can cover a strict
+        // subset of them.
+        let doc =
+            "alpha\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n\ngamma";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, doc.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            // Anchor on the second body row, focus on the third, so the
+            // selection spans body rows "| 3 | 4 |" and "| 5 | 6 |" only.
+            let anchor_cell = table_cell_at(&table, 2, 0, cx);
+            let focus_cell = table_cell_at(&table, 3, 1, cx);
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor: CrossBlockSelectionEndpoint {
+                    entity_id: anchor_cell.entity_id(),
+                    offset: 0,
+                },
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: focus_cell.entity_id(),
+                    offset: 1,
+                },
+            });
+
+            // The clipboard keeps the header and separator (a table fragment is
+            // only valid with them) but copies only the selected body rows, not
+            // the unselected first body row.
+            let markdown = editor.cross_block_selected_markdown(cx);
+            assert_eq!(
+                markdown,
+                Some("| a | b |\n| --- | --- |\n| 3 | 4 |\n| 5 | 6 |".to_string())
+            );
+            let markdown = markdown.expect("asserted above");
+            assert!(
+                !markdown.contains("| 1 | 2 |"),
+                "unexpected: {markdown:?}"
+            );
+            assert!(!markdown.contains("alpha"), "unexpected: {markdown:?}");
+            assert!(!markdown.contains("gamma"), "unexpected: {markdown:?}");
+        });
+        cx.quit();
+    }
+
+    // A fenced code block is atomic-structural but editable text, so a
+    // selection that starts inside it and continues below must still copy the
+    // entire fenced block byte-for-byte. This guards the table row-clipping
+    // dispatch: only `BlockKind::Table` is clipped to the selected rows, every
+    // other atomic block copies its full source span unchanged.
+    #[test]
+    fn selection_starting_inside_code_block_copies_whole_block() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let doc = "alpha\n\n```\nline one\nline two\nline three\nline four\n```\n\ngamma";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, doc.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let end_len = visible[2].entity.read(cx).visible_len();
+            // Anchor inside the code block (block 1), focus at the end of gamma.
+            set_selection(editor, 1, 0, 2, end_len, cx);
+
+            let markdown = editor.cross_block_selected_markdown(cx).unwrap();
+            let expected = "```\nline one\nline two\nline three\nline four\n```\n\ngamma";
+            assert_eq!(markdown, expected, "unexpected: {markdown:?}");
+        });
+        cx.quit();
+    }
+
+    // When the selection starts inside the table body (not on the first row)
+    // and continues past the table, the clipboard keeps the header and
+    // separator plus every body row from the anchor row onward, dropping the
+    // rows above the anchor rather than copying the whole table.
+    #[test]
+    fn selection_starting_inside_table_copies_rows_from_anchor_to_end() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        // Three body rows so the anchor can skip the first one.
+        let doc =
+            "alpha\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n\ngamma";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, doc.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            let gamma_len = visible[2].entity.read(cx).visible_len();
+            // Anchor on the second body row, focus at the end of the paragraph
+            // below, so the rows above the anchor are dropped and the table
+            // connects to the paragraph.
+            let anchor_cell = table_cell_at(&table, 2, 0, cx);
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor: CrossBlockSelectionEndpoint {
+                    entity_id: anchor_cell.entity_id(),
+                    offset: 0,
+                },
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: visible[2].entity.entity_id(),
+                    offset: gamma_len,
+                },
+            });
+
+            let markdown = editor.cross_block_selected_markdown(cx).unwrap();
+            let expected =
+                "| a | b |\n| --- | --- |\n| 3 | 4 |\n| 5 | 6 |\n\ngamma".to_string();
+            assert_eq!(markdown, expected, "unexpected: {markdown:?}");
+            assert!(
+                !markdown.contains("| 1 | 2 |"),
+                "row above anchor should be dropped: {markdown:?}"
+            );
+            assert!(!markdown.contains("alpha"), "unexpected: {markdown:?}");
+            assert!(markdown.contains("gamma"), "unexpected: {markdown:?}");
+        });
+        cx.quit();
+    }
+
+    // When the selection starts above the table and ends inside the table body
+    // (not on the last row), the clipboard keeps the header and separator plus
+    // every body row through the anchor row, dropping the rows below the focus.
+    // This is the mirror of
+    // `selection_starting_inside_table_copies_rows_from_anchor_to_end`.
+    #[test]
+    fn selection_starting_above_table_copies_rows_through_head() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        // Three body rows so the focus can stop before the last one.
+        let doc =
+            "alpha\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n\ngamma";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, doc.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            // Anchor at the start of the paragraph above, focus on the second
+            // body row, so the rows below the focus are dropped.
+            let focus_cell = table_cell_at(&table, 2, 0, cx);
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor: CrossBlockSelectionEndpoint {
+                    entity_id: visible[0].entity.entity_id(),
+                    offset: 0,
+                },
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: focus_cell.entity_id(),
+                    offset: 0,
+                },
+            });
+
+            let markdown = editor.cross_block_selected_markdown(cx).unwrap();
+            let expected =
+                "alpha\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |".to_string();
+            assert_eq!(markdown, expected, "unexpected: {markdown:?}");
+            assert!(
+                !markdown.contains("| 5 | 6 |"),
+                "row below focus should be dropped: {markdown:?}"
+            );
             assert!(!markdown.contains("gamma"), "unexpected: {markdown:?}");
         });
         cx.quit();

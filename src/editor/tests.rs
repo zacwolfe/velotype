@@ -12778,8 +12778,9 @@ fn vertical_selection_table_markdown() -> String {
     .to_string()
 }
 
-/// Returns the entity ids of every rendered table row, header row first, in
-/// visual order, so a test can check which table cell holds the caret.
+/// Returns the entity ids of every rendered table body row in visual order
+/// (the header row is not included), so a test can check which table cell
+/// holds the caret.
 fn vertical_selection_table_cell_rows(
     editor: &Entity<Editor>,
     cx: &mut gpui::VisualTestContext,
@@ -12828,7 +12829,7 @@ async fn shift_down_from_table_cell_stays_in_table_and_extends(cx: &mut TestAppC
         cell_rows.len()
     );
     // Caret at offset 0 of the first body row, first column.
-    page_key_focus_table_cell_at(&editor, 1, 0, cx);
+    page_key_focus_table_cell_at(&editor, 0, 0, cx);
 
     let ((line_before, _), _, _) = editor.update(cx, |editor, cx| editor.status_bar_metrics(cx));
 
@@ -12880,7 +12881,7 @@ async fn shift_down_through_table_reaches_following_paragraph(cx: &mut TestAppCo
         cell_rows.len()
     );
     // Caret at offset 0 of the first body row, first column.
-    page_key_focus_table_cell_at(&editor, 1, 0, cx);
+    page_key_focus_table_cell_at(&editor, 0, 0, cx);
 
     // Press until the caret leaves the table.
     let mut presses = 0;
