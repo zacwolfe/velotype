@@ -2817,16 +2817,29 @@ impl Editor {
         let mut min_col = usize::MAX;
         let mut max_col = 0usize;
         let mut every_column = false;
-        for endpoint in [selection.start, selection.end] {
+        let mut start_row: Option<usize> = None;
+        let mut end_row: Option<usize> = None;
+        for (i, endpoint) in [selection.start, selection.end].into_iter().enumerate() {
             match self.table_cell_binding(endpoint.entity_id) {
                 Some(binding) if binding.table_block.entity_id() == table_id => {
                     min_col = min_col.min(binding.position.column);
                     max_col = max_col.max(binding.position.column);
+                    if i == 0 {
+                        start_row = Some(binding.position.row);
+                    } else {
+                        end_row = Some(binding.position.row);
+                    }
                 }
                 _ => every_column = true,
             }
         }
-        let (min_col, max_col) = if every_column {
+        // A span that touches more than one row covers cells across columns in
+        // the painted projection, and a markdown table row must carry a uniform
+        // column count, so the emitted rows widen to the full table width;
+        // single-row spans keep the min..max column window.
+        let spans_multiple_rows =
+            matches!((start_row, end_row), (Some(start), Some(end)) if start != end);
+        let (min_col, max_col) = if every_column || spans_multiple_rows {
             (0, columns.saturating_sub(1))
         } else {
             (min_col, max_col)
@@ -4543,8 +4556,8 @@ mod tests {
         cx.quit();
     }
 
-    // A selection that starts in the header keeps the header and separator,
-    // clipped to the same single column as the body endpoint.
+    // A span across the header and a body row widens to every column while
+    // still shipping the header and separator.
     #[test]
     fn selection_including_header_keeps_header_and_separator() {
         let mut cx = TestAppContext::single();
@@ -4554,8 +4567,8 @@ mod tests {
         editor.update(&mut cx, |editor, cx| {
             let visible = editor.document.visible_blocks().to_vec();
             let table = visible[1].entity.clone();
-            // Anchor in column 1 of the header, focus in column 1 of the body,
-            // so the window is column 1..=1 and both rows clip to it.
+            // Anchor in column 1 of the header, focus in column 1 of the body;
+            // the span touches two rows so every column is emitted.
             let anchor_cell = table_cell_at(&table, 0, 1, cx);
             let focus_cell = table_cell_at(&table, 1, 1, cx);
             editor.cross_block_selection = Some(CrossBlockSelection {
@@ -4572,7 +4585,54 @@ mod tests {
             let markdown = editor.cross_block_selected_markdown(cx);
             assert_eq!(
                 markdown,
-                Some("| b |\n| --- |\n| 2 |".to_string())
+                Some("| a | b |\n| --- | --- |\n| 1 | 2 |".to_string())
+            );
+        });
+        cx.quit();
+    }
+
+    // A single-column drag down several body rows copies every column of the
+    // covered rows, matching the painted projection and the uniform column
+    // count a markdown table row must carry.
+    #[test]
+    fn multi_row_single_column_selection_copies_every_column() {
+        let mut cx = TestAppContext::single();
+        init_editor_test_app(&mut cx);
+        let doc = "alpha\n\n| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |\n\ngamma";
+        let editor = cx.new(|cx| Editor::from_markdown(cx, doc.to_string(), None));
+
+        editor.update(&mut cx, |editor, cx| {
+            let visible = editor.document.visible_blocks().to_vec();
+            assert_eq!(visible.len(), 3);
+            let table = visible[1].entity.clone();
+            // Anchor in column 0 of the first body row, focus in column 0 of
+            // the third body row: a single-column span across three rows.
+            let anchor_cell = table_cell_at(&table, 1, 0, cx);
+            let focus_cell = table_cell_at(&table, 3, 0, cx);
+            editor.cross_block_selection = Some(CrossBlockSelection {
+                anchor: CrossBlockSelectionEndpoint {
+                    entity_id: anchor_cell.entity_id(),
+                    offset: 0,
+                },
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: focus_cell.entity_id(),
+                    offset: focus_cell.read(cx).visible_len(),
+                },
+            });
+
+            let markdown = editor.cross_block_selected_markdown(cx);
+            assert_eq!(
+                markdown,
+                Some("| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |".to_string()),
+                "unexpected: {markdown:?}"
+            );
+            let markdown = markdown.expect("asserted above");
+            assert!(!markdown.contains("alpha"), "unexpected: {markdown:?}");
+            assert!(!markdown.contains("gamma"), "unexpected: {markdown:?}");
+            // The anchor sits below the header row, so the header must not ship.
+            assert!(
+                !markdown.contains("| a | b | c |"),
+                "unexpected: {markdown:?}"
             );
         });
         cx.quit();

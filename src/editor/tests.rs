@@ -16381,9 +16381,10 @@ async fn toggle_view_mode_preserves_partial_table_selection(cx: &mut TestAppCont
     );
 }
 
-/// Fail-first reproduction: Shift+Left at the column-0 edge of a multi-row
-/// table run must leave the run intact instead of reshaping it into fewer
-/// rows or extra columns.
+/// Fail-first reproduction: a column-0 run spanning four rows is copied as a
+/// four-row whole-row selection across every column. Shift+Left at the
+/// column-0 row edge is a no-op that keeps all four rows and both columns
+/// instead of reshaping the run into fewer rows or extra columns.
 #[gpui::test]
 async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
@@ -16413,9 +16414,26 @@ async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
         )),
-        "three shift-down presses from alpha must select the four alpha..delta cells in column 0"
+        "three shift-down presses from alpha select the whole four-row alpha..delta run, copied across every column"
+    );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("three shift-downs must establish a cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[0][0],
+        "the anchor must stay on the alpha cell where the run began"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[3][0],
+        "the head must sit on delta's first cell after three shift-downs"
     );
 
     cx.simulate_keystrokes("shift-left");
@@ -16426,9 +16444,26 @@ async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
         )),
-        "shift-left at the row edge of a multi-row run must not reshape the run or drop the delta row"
+        "shift-left at the row edge of a multi-row run must not reshape the run or drop the delta row, keeping all four rows and both columns"
+    );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the edge shift-left must keep the cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[0][0],
+        "the anchor must stay on alpha through the row-edge shift-left"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[3][0],
+        "the row-edge shift-left must leave the head on delta's first cell"
     );
 
     cx.simulate_keystrokes("shift-left");
@@ -16439,15 +16474,33 @@ async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
         )),
-        "repeated shift-left must stay a no-op at the multi-row run's row edge"
+        "repeated shift-left must stay a no-op at the multi-row run's row edge, keeping all four rows and both columns"
+    );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the repeated edge shift-left must keep the cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[0][0],
+        "the anchor must stay on alpha through the repeated row-edge shift-left"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[3][0],
+        "the repeated row-edge shift-left must leave the head on delta's first cell"
     );
 }
 
-/// Fail-first reproduction: after extending upward from a table cell, a
-/// horizontal step must grow every row of the run into column 1 and then stay
-/// put at the row edge instead of collapsing the run to fewer rows.
+/// Extending upward from a table cell builds a multi-row run whose copy must
+/// cover every column. The first Shift+Right grows the head into column 1 and
+/// copies all three rows whole; the second Shift+Right clamps the head back
+/// onto the row edge instead of collapsing the run, keeping all rows selected.
 #[gpui::test]
 async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
@@ -16473,9 +16526,26 @@ async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut Test
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell |\n| beta cell |\n| gamma cell |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |"
         )),
         "two shift-up presses from gamma must select the three alpha..gamma cells in column 0"
+    );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("two shift-ups must establish a cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[2][0],
+        "the anchor must stay on the gamma cell where the run began"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[0][0],
+        "the head must sit on alpha's first cell after two shift-ups"
     );
 
     cx.simulate_keystrokes("shift-right");
@@ -16490,6 +16560,23 @@ async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut Test
         )),
         "shift-right must extend every row of the three-row run into column 1"
     );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the first shift-right must keep the cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[2][0],
+        "the anchor must stay on gamma through the first shift-right"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[0][1],
+        "the first shift-right must move the head to alpha's second cell"
+    );
 
     cx.simulate_keystrokes("shift-right");
     for _ in 0..4 {
@@ -16503,15 +16590,33 @@ async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut Test
         )),
         "a second shift-right must not drop the alpha row or collapse the run"
     );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the second shift-right must keep the cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[2][0],
+        "the anchor must stay on gamma through the second shift-right"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[0][1],
+        "the second shift-right must clamp the head back onto alpha's second cell"
+    );
 }
 
-/// Regression guard: after a four-row column-0 run, Shift+Right must extend
-/// all rows into column 1, and the trailing Shift+Left must keep all four
-/// rows while dropping column 1. This test passes before the fix; T1 and T2
-/// are the fail-first tests. The table-edge press is out of scope here: it
-/// hops out to the next block by pre-existing design.
+/// Regression guard: after a four-row column-0 run (copied as a four-row
+/// whole-row selection), Shift+Right moves the head to delta column 1 while
+/// all four rows stay selected, and the trailing Shift+Left returns the head
+/// to delta column 0, keeping all four rows and both columns. The table-edge
+/// press is out of scope here: it hops out to the next block by pre-existing
+/// design.
 #[gpui::test]
-async fn shift_right_after_multi_row_table_run_expands_all_rows(cx: &mut TestAppContext) {
+async fn shift_right_then_left_after_multi_row_table_run_keeps_all_rows(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
     let markdown = vertical_selection_table_markdown();
     let (editor, cx) =
@@ -16539,9 +16644,26 @@ async fn shift_right_after_multi_row_table_run_expands_all_rows(cx: &mut TestApp
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
         )),
-        "three shift-down presses from alpha must select the four alpha..delta cells in column 0"
+        "three shift-down presses from alpha select the whole four-row alpha..delta run, copied across every column"
+    );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("three shift-downs must establish a cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[0][0],
+        "the anchor must stay on the alpha cell where the run began"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[3][0],
+        "the head must sit on delta's first cell after three shift-downs"
     );
 
     cx.simulate_keystrokes("shift-right");
@@ -16554,7 +16676,24 @@ async fn shift_right_after_multi_row_table_run_expands_all_rows(cx: &mut TestApp
         Some(String::from(
             "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
         )),
-        "shift-right must extend all four rows into column 1"
+        "shift-right moves the head to delta column 1 while all four rows stay selected and copied whole"
+    );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the shift-right must keep the cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[0][0],
+        "the anchor must stay on alpha through the shift-right"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[3][1],
+        "the shift-right must move the head to delta's second cell"
     );
 
     cx.simulate_keystrokes("shift-left");
@@ -16565,9 +16704,26 @@ async fn shift_right_after_multi_row_table_run_expands_all_rows(cx: &mut TestApp
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell |\n| beta cell |\n| gamma cell |\n| delta cell |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
         )),
-        "shift-left must keep all four rows and drop column 1"
+        "shift-left must keep all four rows and both columns"
+    );
+    let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the trailing shift-left must keep the cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id,
+        cell_rows[0][0],
+        "the anchor must stay on alpha through the trailing shift-left"
+    );
+    assert_eq!(
+        focus.entity_id,
+        cell_rows[3][0],
+        "the trailing shift-left must return the head to delta's first cell"
     );
 }
 
