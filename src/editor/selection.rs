@@ -2615,7 +2615,10 @@ impl Editor {
         true
     }
 
-    /// Serializes selected blocks with document spacing, including atomic blocks.
+    /// Serializes selected blocks with document spacing, including atomic
+    /// blocks. A covered table copies as one contiguous row-major run of
+    /// cells clipped to the selection's cell span (see
+    /// [`Self::cross_block_atomic_table_chunk`]).
     pub(super) fn cross_block_selected_markdown(&self, cx: &App) -> Option<String> {
         let selection = self.normalized_cross_block_selection(cx)?;
         let source = self.current_document_source(cx);
@@ -2675,11 +2678,10 @@ impl Editor {
                     if block.kind() == BlockKind::Table {
                         self.cross_block_atomic_table_chunk(
                             index,
-                            entity.entity_id(),
+                            &entity,
                             full,
                             selection,
                             &source,
-                            &mappings,
                             cx,
                         )
                     } else {
@@ -2758,20 +2760,23 @@ impl Editor {
     }
 
     /// Clipboard export for an atomic block at `index`. A markdown table
-    /// emits its header and separator only when the selection reaches them
-    /// (the anchor's first table line is above the body), and every emitted
-    /// row is clipped to the inclusive column window spanning the endpoints'
-    /// columns, so a selection that enters a table copies exactly the rows
-    /// and columns it spans while a selection that only passes over an atomic
-    /// block still copies it whole.
+    /// copies as one contiguous row-major run of cells: the selection projects
+    /// onto the table's cells as the inclusive linear span used for painting
+    /// (see [`Self::cross_block_table_cell_span`]), and every source row whose
+    /// row window intersects that span is emitted clipped to the overlap.
+    /// Rows entirely outside the span are skipped, the header and separator
+    /// ship only when the span reaches the header row, and the span's first
+    /// and last rows clip to its start and end columns. Ragged output is
+    /// intended: rows are never padded or widened to a uniform column count.
+    /// A selection that only passes over an atomic block still copies it
+    /// whole.
     fn cross_block_atomic_table_chunk(
         &self,
         index: usize,
-        table_id: EntityId,
+        table: &Entity<Block>,
         full: Range<usize>,
         selection: NormalizedCrossBlockSelection,
         source: &str,
-        mappings: &HashMap<EntityId, SourceTargetMapping>,
         cx: &App,
     ) -> String {
         // Interior (pass-over) atomic blocks are copied byte-for-byte.
@@ -2779,96 +2784,55 @@ impl Editor {
             let safe = Self::clamp_range_into_str(source, full);
             return source[safe].to_string();
         }
-        let safe = Self::clamp_range_into_str(source, full.clone());
+        let safe = Self::clamp_range_into_str(source, full);
         let lines: Vec<&str> = source[safe.clone()].split('\n').collect();
         if lines.len() < 2 {
             // Not a well-formed table (no separator row); keep it whole.
             return source[safe].to_string();
         }
-        let anchor_offset = if index == selection.start_index {
-            self.endpoint_source_offset(selection.start, mappings, cx)
-        } else {
-            None
+        let runtime = match table.read(cx).table_runtime.as_ref() {
+            Some(runtime) => runtime,
+            None => return source[safe].to_string(),
         };
-        let head_offset = if index == selection.end_index {
-            self.endpoint_source_offset(selection.end, mappings, cx)
-        } else {
-            None
+        let columns = runtime.header.len().max(1);
+        // The painted cell span is the copy's source of truth. No span means
+        // no covered cell (empty runtime, or endpoints that do not rank
+        // inside this table), so copy the block byte-for-byte.
+        let Some(span) = self.cross_block_table_cell_span(table, cx) else {
+            return source[safe].to_string();
         };
-        // First line the selection touches inside the block; anchors above the
-        // block clamp to the first row so the header region is always exported.
-        let first_line = anchor_offset
-            .map(|offset| Self::cross_block_table_line_index(offset, &full, source))
-            .unwrap_or(0);
-        // Last line the selection touches inside the block; a head below the
-        // block clamps to the final row.
-        let last_line = head_offset
-            .map(|offset| Self::cross_block_table_line_index(offset, &full, source))
-            .unwrap_or(lines.len() - 1)
-            .min(lines.len() - 1);
-        // The column window is the inclusive min..max of the endpoint cells'
-        // columns, not the start-column..end-column order, so a drag that
-        // crosses columns in either direction clips to the same span. An
-        // endpoint that is not a cell of this table (the selection starts
-        // above it or continues below it) contributes no column, so the
-        // window widens to every column.
-        let columns =
-            Self::cross_block_table_row_cells(lines[0]).map_or(0usize, |cells| cells.len());
-        let mut min_col = usize::MAX;
-        let mut max_col = 0usize;
-        let mut every_column = false;
-        let mut start_row: Option<usize> = None;
-        let mut end_row: Option<usize> = None;
-        for (i, endpoint) in [selection.start, selection.end].into_iter().enumerate() {
-            match self.table_cell_binding(endpoint.entity_id) {
-                Some(binding) if binding.table_block.entity_id() == table_id => {
-                    min_col = min_col.min(binding.position.column);
-                    max_col = max_col.max(binding.position.column);
-                    if i == 0 {
-                        start_row = Some(binding.position.row);
-                    } else {
-                        end_row = Some(binding.position.row);
-                    }
-                }
-                _ => every_column = true,
-            }
-        }
-        // A span that touches more than one row covers cells across columns in
-        // the painted projection, and a markdown table row must carry a uniform
-        // column count, so the emitted rows widen to the full table width;
-        // single-row spans keep the min..max column window.
-        let spans_multiple_rows =
-            matches!((start_row, end_row), (Some(start), Some(end)) if start != end);
-        let (min_col, max_col) = if every_column || spans_multiple_rows {
-            (0, columns.saturating_sub(1))
-        } else {
-            (min_col, max_col)
-        };
-
-        // The header and separator ship only when the selection reaches the
-        // table's header region; body rows always clip to the column window.
+        // Row 0 is the header (source lines 0 and 1: the row plus its
+        // separator); body row r maps to source line r + 1. Each row's window
+        // `row * columns..row * columns + columns - 1` is intersected with
+        // the span and emitted through that overlap, so the first and last
+        // covered rows clip while interior rows stay whole. Ragged rows are
+        // intentional: a row whose cell count disagrees with the table's is
+        // kept raw rather than padded or dropped.
         let mut chunk = String::new();
         let mut wrote_line = false;
-        if first_line < 2 {
-            let header = Self::cross_block_table_row_window(lines[0], min_col, max_col, columns)
-                .unwrap_or_else(|| lines[0].to_string());
-            let separator =
-                Self::cross_block_table_row_window(lines[1], min_col, max_col, columns)
-                    .unwrap_or_else(|| lines[1].to_string());
-            chunk.push_str(&header);
-            chunk.push('\n');
-            chunk.push_str(&separator);
-            wrote_line = true;
-        }
-        for line in first_line.max(2)..=last_line {
-            if wrote_line {
-                chunk.push('\n');
+        for row in 0..1 + runtime.rows.len() {
+            let row_start = row * columns;
+            let row_end = row_start + columns - 1;
+            if span.start > row_end || span.end < row_start {
+                continue;
             }
-            chunk.push_str(
-                &Self::cross_block_table_row_window(lines[line], min_col, max_col, columns)
-                    .unwrap_or_else(|| lines[line].to_string()),
-            );
-            wrote_line = true;
+            let lo = span.start.saturating_sub(row_start);
+            let hi = (span.end - row_start).min(columns - 1);
+            let first_line = if row == 0 { 0 } else { row + 1 };
+            let last_line = if row == 0 { 1 } else { row + 1 };
+            for line in first_line..=last_line {
+                let Some(text) = lines.get(line) else {
+                    continue;
+                };
+                if wrote_line {
+                    chunk.push('\n');
+                }
+                chunk.push_str(
+                    &Self::cross_block_table_row_window(text, lo, hi, columns)
+                        .unwrap_or_else(|| text.to_string()),
+                );
+                wrote_line = true;
+            }
         }
         chunk
     }
@@ -2968,17 +2932,6 @@ impl Editor {
         }
         let cell_len = binding.cell.read(cx).visible_len();
         cell_len > 0 && selection.end.offset == cell_len
-    }
-
-    /// Zero-based line index within an atomic block's source span for a document
-    /// byte offset, clamped into the span so anchors above/below the block fall
-    /// back to its first/last line.
-    fn cross_block_table_line_index(offset: usize, full: &Range<usize>, source: &str) -> usize {
-        let clipped = offset.clamp(full.start, full.end);
-        source[full.start..clipped]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
     }
 
     /// Source span of a non-table atomic block at `index` for the clipboard
@@ -4476,9 +4429,11 @@ mod tests {
     }
 
     // When the selection starts above the table and ends inside the table body
-    // (not on the last row), the clipboard keeps the header and separator plus
-    // every body row through the anchor row, dropping the rows below the focus.
-    // This is the mirror of
+    // (not on the last row), the clipboard keeps the header and separator,
+    // copies each body row whole up to the focus row, and clips the focus row
+    // to the cells the painted run actually selects, dropping the rows below.
+    // This is the row-major projection of the selected cell span, so the copy
+    // is ragged rather than whole-row. Mirror of
     // `selection_starting_inside_table_copies_rows_from_anchor_to_end`.
     #[test]
     fn selection_starting_above_table_copies_rows_through_head() {
@@ -4508,8 +4463,14 @@ mod tests {
             });
 
             let markdown = editor.cross_block_selected_markdown(cx).unwrap();
+            // Row-major derivation: the painted span runs from the paragraph
+            // above the table through the focus cell "3" (the first cell of
+            // the second body row). Projecting it row by row keeps the header
+            // and separator, copies the first body row "| 1 | 2 |" whole, and
+            // clips the second body row to its focus cell, so cell "4" and the
+            // third body row drop out.
             let expected =
-                "alpha\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |".to_string();
+                "alpha\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 |".to_string();
             assert_eq!(markdown, expected, "unexpected: {markdown:?}");
             assert!(
                 !markdown.contains("| 5 | 6 |"),
@@ -4520,11 +4481,12 @@ mod tests {
         cx.quit();
     }
 
-    // A selection whose endpoints sit in different columns of the table body
-    // clips every emitted row to the inclusive column window spanning the two
-    // endpoint columns (min..max), not to the start-column..end-column order.
+    // A diagonal selection whose endpoints sit in different columns of the
+    // table body copies the painted cell run: each covered row contributes
+    // only the columns the span actually crosses, so the rows come out ragged
+    // rather than widened to a uniform column window.
     #[test]
-    fn partial_body_selection_spans_column_window_across_rows() {
+    fn partial_body_selection_copies_ragged_cell_run() {
         let mut cx = TestAppContext::single();
         init_editor_test_app(&mut cx);
         let editor = cx.new(|cx| Editor::from_markdown(cx, CELL_RUN_TABLE_DOC.to_string(), None));
@@ -4533,7 +4495,7 @@ mod tests {
             let visible = editor.document.visible_blocks().to_vec();
             let table = visible[1].entity.clone();
             // Anchor in column 1 of body row 1, focus in column 0 of body row
-            // 2, so the window is column 0..=1 across both rows.
+            // 2: a diagonal span, so each row emits only its crossed column.
             let anchor_cell = table_cell_at(&table, 1, 1, cx);
             let focus_cell = table_cell_at(&table, 2, 0, cx);
             editor.cross_block_selection = Some(CrossBlockSelection {
@@ -4548,16 +4510,19 @@ mod tests {
             });
 
             let markdown = editor.cross_block_selected_markdown(cx);
+            // Diagonal span [row1.col1 .. row2.col0] = linear [3..4]. Row 1
+            // window [1,1] -> "| 2 |"; row 2 window [0,0] -> "| 3 |".
             assert_eq!(
                 markdown,
-                Some("| 1 | 2 |\n| 3 | 4 |".to_string())
+                Some("| 2 |\n| 3 |".to_string())
             );
         });
         cx.quit();
     }
 
-    // A span across the header and a body row widens to every column while
-    // still shipping the header and separator.
+    // A span that starts in the header ships the header and separator, but
+    // each is clipped to the columns the span crosses, so they come out as
+    // ragged single-column rows rather than the full-width original.
     #[test]
     fn selection_including_header_keeps_header_and_separator() {
         let mut cx = TestAppContext::single();
@@ -4568,7 +4533,7 @@ mod tests {
             let visible = editor.document.visible_blocks().to_vec();
             let table = visible[1].entity.clone();
             // Anchor in column 1 of the header, focus in column 1 of the body;
-            // the span touches two rows so every column is emitted.
+            // both endpoints share column 1, so header/separator clip to it.
             let anchor_cell = table_cell_at(&table, 0, 1, cx);
             let focus_cell = table_cell_at(&table, 1, 1, cx);
             editor.cross_block_selection = Some(CrossBlockSelection {
@@ -4583,19 +4548,23 @@ mod tests {
             });
 
             let markdown = editor.cross_block_selected_markdown(cx);
+            // Span [header.col1 .. body.col1] = linear [1..3]. Header window
+            // [1,1] -> "| b |"; separator [1,1] -> "| --- |"; body row window
+            // [0,1] -> "| 1 | 2 |".
             assert_eq!(
                 markdown,
-                Some("| a | b |\n| --- | --- |\n| 1 | 2 |".to_string())
+                Some("| b |\n| --- |\n| 1 | 2 |".to_string())
             );
         });
         cx.quit();
     }
 
-    // A single-column drag down several body rows copies every column of the
-    // covered rows, matching the painted projection and the uniform column
-    // count a markdown table row must carry.
+    // A selection from the first cell of one body row down to the first cell
+    // of a later row is a document-order run, not a single column: the rows in
+    // between are wholly covered and copy whole, while only the last row clips
+    // to the focus column. Ragged output is intended.
     #[test]
-    fn multi_row_single_column_selection_copies_every_column() {
+    fn multi_row_selection_from_first_column_copies_whole_interior_rows() {
         let mut cx = TestAppContext::single();
         init_editor_test_app(&mut cx);
         let doc = "alpha\n\n| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |\n\ngamma";
@@ -4606,7 +4575,7 @@ mod tests {
             assert_eq!(visible.len(), 3);
             let table = visible[1].entity.clone();
             // Anchor in column 0 of the first body row, focus in column 0 of
-            // the third body row: a single-column span across three rows.
+            // the third body row: a document-order run across three rows.
             let anchor_cell = table_cell_at(&table, 1, 0, cx);
             let focus_cell = table_cell_at(&table, 3, 0, cx);
             editor.cross_block_selection = Some(CrossBlockSelection {
@@ -4621,9 +4590,12 @@ mod tests {
             });
 
             let markdown = editor.cross_block_selected_markdown(cx);
+            // Span [(row1,col0) .. (row3,col0)] = linear [3..9] (ordinal =
+            // row*3 + col, header is row 0). Rows 1-2 are wholly inside the
+            // span -> whole; row 3 clips to hi = min(9-9, 2) = 0 -> "| 7 |".
             assert_eq!(
                 markdown,
-                Some("| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |".to_string()),
+                Some("| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n| 7 |".to_string()),
                 "unexpected: {markdown:?}"
             );
             let markdown = markdown.expect("asserted above");

@@ -12901,6 +12901,26 @@ fn vertical_selection_table_markdown() -> String {
     .to_string()
 }
 
+/// Builds a five-column fixture for the row-major clip tests: a lead
+/// paragraph, a wide table with a header row and four body rows, and a
+/// trailing paragraph. Short real lines, matching the vertical_selection
+/// fixture style.
+fn five_column_table_markdown() -> String {
+    concat!(
+        "Lead paragraph before the wide table.\n",
+        "\n",
+        "| Col 0 | Col 1 | Col 2 | Col 3 | Col 4 |\n",
+        "| --- | --- | --- | --- | --- |\n",
+        "| a cell | a data | b cell | b data | b extra |\n",
+        "| c cell | c data | d cell | d data | d extra |\n",
+        "| e cell | e data | f cell | f data | f extra |\n",
+        "| g cell | g data | h cell | h data | h extra |\n",
+        "\n",
+        "Trailing paragraph after the wide table."
+    )
+    .to_string()
+}
+
 /// Returns the entity ids of every rendered table body row in visual order
 /// (the header row is not included), so a test can check which table cell
 /// holds the caret.
@@ -16381,10 +16401,11 @@ async fn toggle_view_mode_preserves_partial_table_selection(cx: &mut TestAppCont
     );
 }
 
-/// Fail-first reproduction: a column-0 run spanning four rows is copied as a
-/// four-row whole-row selection across every column. Shift+Left at the
-/// column-0 row edge is a no-op that keeps all four rows and both columns
-/// instead of reshaping the run into fewer rows or extra columns.
+/// Fail-first reproduction: a column-0 run spanning four rows copies as a
+/// row-major cell run: the alpha..beta..gamma rows stay whole while the
+/// delta row clips to its selected column-0 cell. Shift+Left at the
+/// column-0 row edge is a no-op that keeps all four rows instead of
+/// reshaping the run into fewer rows or extra columns.
 #[gpui::test]
 async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
@@ -16414,9 +16435,9 @@ async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell |"
         )),
-        "three shift-down presses from alpha select the whole four-row alpha..delta run, copied across every column"
+        "three shift-down presses from alpha select the four-row alpha..delta column-0 run, copied row-major with the delta row clipped to its selected cell"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16444,9 +16465,9 @@ async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell |"
         )),
-        "shift-left at the row edge of a multi-row run must not reshape the run or drop the delta row, keeping all four rows and both columns"
+        "shift-left at the row edge of a multi-row run must not reshape the run or drop the delta row, keeping all four rows with the row-major copy unchanged"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16474,9 +16495,9 @@ async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell |"
         )),
-        "repeated shift-left must stay a no-op at the multi-row run's row edge, keeping all four rows and both columns"
+        "repeated shift-left must stay a no-op at the multi-row run's row edge, keeping all four rows with the row-major copy unchanged"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16497,10 +16518,12 @@ async fn shift_left_after_multi_row_table_run_keeps_rows(cx: &mut TestAppContext
     );
 }
 
-/// Extending upward from a table cell builds a multi-row run whose copy must
-/// cover every column. The first Shift+Right grows the head into column 1 and
-/// copies all three rows whole; the second Shift+Right clamps the head back
-/// onto the row edge instead of collapsing the run, keeping all rows selected.
+/// Extending upward from a table cell builds a multi-row run whose row-major
+/// copy clips each row to the cells it actually selects. The first
+/// Shift+Right grows the head into column 1, clipping the alpha row to that
+/// column; the second Shift+Right clamps the head back to alpha column 1
+/// instead of collapsing the run, so all rows stay selected and the copy stays
+/// ragged.
 #[gpui::test]
 async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
@@ -16526,9 +16549,9 @@ async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut Test
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell |"
         )),
-        "two shift-up presses from gamma must select the three alpha..gamma cells in column 0"
+        "two shift-up presses from gamma select the three-row alpha..gamma column-0 run, copied row-major with the gamma row clipped to its selected cell"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16556,9 +16579,9 @@ async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut Test
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |"
+            "| alpha data |\n| beta cell | beta data |\n| gamma cell |"
         )),
-        "shift-right must extend every row of the three-row run into column 1"
+        "shift-right grows the head to alpha column 1; the row-major copy clips the alpha row to column 1 and keeps beta and gamma on their selected column-0 cells"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16586,9 +16609,9 @@ async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut Test
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |"
+            "| alpha data |\n| beta cell | beta data |\n| gamma cell |"
         )),
-        "a second shift-right must not drop the alpha row or collapse the run"
+        "the second shift-right clamps the head back to alpha column 1, so the row-major copy stays ragged: alpha clipped to column 1, beta and gamma on their selected column-0 cells; no row is dropped and the run is not collapsed"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16609,12 +16632,12 @@ async fn shift_right_after_shift_up_multi_row_table_run_keeps_rows(cx: &mut Test
     );
 }
 
-/// Regression guard: after a four-row column-0 run (copied as a four-row
-/// whole-row selection), Shift+Right moves the head to delta column 1 while
-/// all four rows stay selected, and the trailing Shift+Left returns the head
-/// to delta column 0, keeping all four rows and both columns. The table-edge
-/// press is out of scope here: it hops out to the next block by pre-existing
-/// design.
+/// Regression guard: after a four-row column-0 run (copied row-major with the
+/// delta row clipped to its selected cell), Shift+Right moves the head to
+/// delta column 1 while all four rows stay selected, and the trailing
+/// Shift+Left returns the head to delta column 0, keeping all four rows. The
+/// table-edge press is out of scope here: it hops out to the next block by
+/// pre-existing design.
 #[gpui::test]
 async fn shift_right_then_left_after_multi_row_table_run_keeps_all_rows(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
@@ -16644,9 +16667,9 @@ async fn shift_right_then_left_after_multi_row_table_run_keeps_all_rows(cx: &mut
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell |"
         )),
-        "three shift-down presses from alpha select the whole four-row alpha..delta run, copied across every column"
+        "three shift-down presses from alpha select the four-row alpha..delta column-0 run, copied row-major with the delta row clipped to its selected cell"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16704,9 +16727,9 @@ async fn shift_right_then_left_after_multi_row_table_run_keeps_all_rows(cx: &mut
     assert_eq!(
         text,
         Some(String::from(
-            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell | delta data |"
+            "| alpha cell | alpha data |\n| beta cell | beta data |\n| gamma cell | gamma data |\n| delta cell |"
         )),
-        "shift-left must keep all four rows and both columns"
+        "shift-left must keep all four rows, with the row-major copy clipping the delta row to its selected cell"
     );
     let cell_rows = vertical_selection_table_cell_rows(&editor, cx);
     let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
@@ -16724,6 +16747,217 @@ async fn shift_right_then_left_after_multi_row_table_run_keeps_all_rows(cx: &mut
         focus.entity_id,
         cell_rows[3][0],
         "the trailing shift-left must return the head to delta's first cell"
+    );
+}
+
+/// A row-major copy that stops on the table header: the anchor sits in the
+/// paragraph above the table and the head ends on the header's second cell,
+/// so the copy clips the header line and its separator to the two covered
+/// columns and drops every body row entirely.
+#[gpui::test]
+async fn copy_header_row_window_from_paragraph_anchor(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = five_column_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Pin the visible layout: the lead paragraph, the table container, then
+    // the trailing paragraph. Cells are not visible blocks.
+    let (paragraph_id, table_id) = editor.read_with(cx, |editor, _cx| {
+        let blocks = editor.document.visible_blocks();
+        assert_eq!(
+            blocks.len(),
+            3,
+            "the fixture must render exactly 3 visible blocks"
+        );
+        let table_id = blocks
+            .iter()
+            .find(|visible| visible.entity.read(_cx).kind() == BlockKind::Table)
+            .expect("the fixture must contain a table container block")
+            .entity
+            .entity_id();
+        (blocks[0].entity.entity_id(), table_id)
+    });
+
+    // Resolve the header cell ids and their visible lengths from the table
+    // runtime so the assertions can demand whole-cell edges, not graphemes.
+    let (_h0_id, _h0_len, h1_id, h1_len) = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(table_id)
+            .expect("the table container block must exist")
+            .read_with(cx, |block, cx| {
+                let runtime = block
+                    .table_runtime
+                    .as_ref()
+                    .expect("the table runtime must exist")
+                    .clone();
+                (
+                    runtime.header[0].entity_id(),
+                    runtime.header[0].read(cx).visible_len(),
+                    runtime.header[1].entity_id(),
+                    runtime.header[1].read(cx).visible_len(),
+                )
+            })
+    });
+
+    // Focus the lead paragraph with a collapsed caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(paragraph_id);
+        let block = editor
+            .document
+            .block_entity_by_id(paragraph_id)
+            .expect("the lead paragraph must exist");
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Press 1 hops the head into the table's first header cell; presses 2 and
+    // 3 step it right as whole-cell selections until it sits on the header's
+    // second cell.
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "Lead paragraph before the wide table.\n\n| Col 0 | Col 1 |\n| --- | --- |"
+        )),
+        "the copy must keep the paragraph and clip the header plus separator to the two covered columns, dropping every body row; measured={text:?}"
+    );
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the presses must establish a cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        anchor.entity_id, paragraph_id,
+        "the anchor must stay on the lead paragraph above the table"
+    );
+    assert_eq!(
+        (focus.entity_id, focus.offset),
+        (h1_id, h1_len),
+        "the head must sit whole on the header's second cell; measured=({:?}, {}), expected=({h1_id:?}, {h1_len})",
+        focus.entity_id,
+        focus.offset
+    );
+}
+
+/// A row-major copy of a two-row run across a five-column table: the anchor
+/// sits on the header's first cell and the head on the first body row's
+/// second cell, so the copy emits the whole header line plus separator, then
+/// only the two selected cells of the body row, never whole unselected rows.
+#[gpui::test]
+async fn copy_row0_to_row1_run_across_five_columns(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = five_column_table_markdown();
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Focus the header's first cell with a collapsed caret at offset 0.
+    let header0_id = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        let cell = runtime.header[0].clone();
+        editor.focus_block(cell.entity_id());
+        cell.update(cx, |block, block_cx| block.move_to(0, block_cx));
+        cell.entity_id()
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Press 1 hops the head down into the first body row's first cell; press
+    // 2 steps the head right one whole cell while the anchor stays on the
+    // header's first cell.
+    cx.simulate_keystrokes("shift-down");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    cx.simulate_keystrokes("shift-right");
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (header0_id_fresh, row0_cell1_id, row0_cell1_len) = editor.read_with(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .iter()
+            .map(|visible| visible.entity.clone())
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table in the document");
+        let runtime = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .clone();
+        (
+            runtime.header[0].entity_id(),
+            runtime.rows[0][1].entity_id(),
+            runtime.rows[0][1].read(cx).visible_len(),
+        )
+    });
+    assert_eq!(
+        header0_id, header0_id_fresh,
+        "focusing the header cell must not rebuild the table"
+    );
+
+    let text = editor.update(cx, |editor, cx| editor.selected_markdown_text(cx));
+    assert_eq!(
+        text,
+        Some(String::from(
+            "| Col 0 | Col 1 | Col 2 | Col 3 | Col 4 |\n| --- | --- | --- | --- | --- |\n| a cell | a data |"
+        )),
+        "the copy must emit the whole header line plus separator, then only the first body row's first two cells; measured={text:?}"
+    );
+    let (anchor, focus) = editor.read_with(cx, |editor, _cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("the presses must establish a cross-block selection");
+        (selection.anchor, selection.focus)
+    });
+    assert_eq!(
+        (anchor.entity_id, anchor.offset),
+        (header0_id_fresh, 0),
+        "the anchor must stay on the header's first cell where the run began"
+    );
+    assert_eq!(
+        (focus.entity_id, focus.offset),
+        (row0_cell1_id, row0_cell1_len),
+        "the head must sit whole on the first body row's second cell; measured=({:?}, {}), expected=({row0_cell1_id:?}, {row0_cell1_len})",
+        focus.entity_id,
+        focus.offset
     );
 }
 
