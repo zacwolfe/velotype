@@ -572,28 +572,112 @@ impl Editor {
 
         // A live selection whose head is in the emitting cell but whose anchor
         // sits OUTSIDE this table cannot be represented as a whole-cell run
-        // between two cell ordinals. Keep extending the existing selection
-        // caret-granularly (the documented fallback for runs a whole-cell step
-        // cannot form) instead of discarding the external anchor and starting
-        // a fresh run at the focused cell.
-        let external_anchor_with_head_here = self
-            .cross_block_selection
-            .as_ref()
-            .is_some_and(|selection| {
-                selection.focus.entity_id == origin.entity_id()
-                    && self
-                        .table_cell_ordinal(table_block, &selection.anchor, columns)
-                        .is_none()
-            });
-        if external_anchor_with_head_here {
-            self.extend_cell_selection_horizontally_at_row_edge(
-                table_block,
-                position,
-                direction,
-                anchor,
-                row_target,
-                cx,
-            );
+        // between two cell ordinals. Step it whole-cell in the anchor's frame
+        // of reference instead: character-level selection inside a cell is
+        // forbidden, so the head snaps to cell edges and hops out at the table
+        // boundary, and the external anchor is preserved rather than replaced
+        // by a fresh run at the focused cell.
+        let external_anchor_with_head_here = self.cross_block_selection.as_ref().and_then(
+            |selection| {
+                let anchor_outside_table = self
+                    .table_cell_ordinal(table_block, &selection.anchor, columns)
+                    .is_none();
+                (selection.focus.entity_id == origin.entity_id() && anchor_outside_table)
+                    .then_some((selection.anchor, selection.focus.offset))
+            },
+        );
+        if let Some((ext, head_offset)) = external_anchor_with_head_here {
+            // Order the endpoints in visible layout: the anchor sits before or
+            // after the table, which fixes which cell edge faces it.
+            let anchor_key = self.cross_block_endpoint_order_key(ext.entity_id, cx);
+            let table_key = self.cross_block_endpoint_order_key(table_block.entity_id(), cx);
+            let Some((anchor_key, table_key)) = anchor_key.zip(table_key) else {
+                // Without visible positions the frame is undecidable; fall back
+                // to the row-edge extension so the press still moves the head.
+                self.extend_cell_selection_horizontally_at_row_edge(
+                    table_block,
+                    position,
+                    direction,
+                    anchor,
+                    row_target,
+                    cx,
+                );
+                return;
+            };
+            let anchor_before = anchor_key < table_key;
+            // The edge facing the anchor and the edge away from it.
+            let (near_edge, far_edge) = if anchor_before {
+                (0, visible_len)
+            } else {
+                (visible_len, 0)
+            };
+            // Traveling away from the anchor first selects the origin cell
+            // whole; traveling back toward it shrinks the selection one edge
+            // at a time.
+            let expanding = if anchor_before { direction > 0 } else { direction < 0 };
+            let head_offset = head_offset.min(visible_len);
+            let (new_cell, new_offset) = if expanding {
+                if head_offset != far_edge {
+                    (origin.clone(), far_edge)
+                } else {
+                    let next = ordinal as i32 + direction;
+                    if next < 0 || next >= total as i32 {
+                        self.hop_out_of_table_edge(table_block, direction, ext, cx);
+                        return;
+                    }
+                    let Some(cell) = runtime.cell(TableCellPosition {
+                        row: next as usize / columns,
+                        column: next as usize % columns,
+                    }) else {
+                        return;
+                    };
+                    let offset = if anchor_before {
+                        cell.read(cx).visible_len()
+                    } else {
+                        0
+                    };
+                    (cell, offset)
+                }
+            } else if head_offset != near_edge {
+                (origin.clone(), near_edge)
+            } else {
+                let next = ordinal as i32 + direction;
+                if next < 0 || next >= total as i32 {
+                    self.hop_out_of_table_edge(table_block, direction, ext, cx);
+                    return;
+                }
+                let Some(cell) = runtime.cell(TableCellPosition {
+                    row: next as usize / columns,
+                    column: next as usize % columns,
+                }) else {
+                    return;
+                };
+                (cell, near_edge)
+            };
+            // A head already resting on the resolved edge of the origin cell
+            // leaves the selection unchanged.
+            if new_cell.entity_id() == origin.entity_id() && new_offset == head_offset {
+                return;
+            }
+            // Commit the stepped focus while keeping the external anchor: the
+            // selection stays editor-wide and never restarts inside the table.
+            self.clear_cross_block_selection_visuals(cx);
+            self.focus_block(new_cell.entity_id());
+            self.land_cell_caret(&new_cell, new_offset, cx);
+            let selection = CrossBlockSelection {
+                anchor: ext,
+                focus: CrossBlockSelectionEndpoint {
+                    entity_id: new_cell.entity_id(),
+                    offset: new_offset,
+                },
+            };
+            if self.cross_block_selection_is_empty(selection, cx) {
+                self.cross_block_selection = None;
+            } else {
+                self.cross_block_selection = Some(selection);
+            }
+            self.sync_cross_block_selection_visuals(cx);
+            cx.notify();
             return;
         }
 

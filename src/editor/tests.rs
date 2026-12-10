@@ -16573,9 +16573,9 @@ async fn shift_right_after_multi_row_table_run_expands_all_rows(cx: &mut TestApp
 
 /// Extending a cross-block selection whose anchor sits ABOVE a rendered table
 /// must keep that anchor when the head moves horizontally out of the entry
-/// cell: the selection grows one grapheme at a time inside the cell instead of
-/// being replaced by a fresh whole-cell run. The pre-fix behavior discarded the
-/// external anchor and started a new selection between two header cells.
+/// cell: the head snaps to whole-cell edges and steps cell by cell, never
+/// selecting a partial range of characters inside a single cell. The selection
+/// stays anchored on the external block instead of restarting inside the table.
 #[gpui::test]
 async fn shift_right_extends_cross_block_selection_anchored_above_table(
     cx: &mut TestAppContext,
@@ -16632,19 +16632,25 @@ async fn shift_right_extends_cross_block_selection_anchored_above_table(
         (blocks[0].entity.entity_id(), table_id, layout)
     });
 
-    // Resolve the first header cell id from the table runtime.
-    let h0_id = editor.read_with(cx, |editor, cx| {
+    // Resolve the header cell ids and their visible lengths from the table
+    // runtime so the assertions can demand whole-cell edges, not graphemes.
+    let (h0_id, h0_len, h1_id, h1_len) = editor.read_with(cx, |editor, cx| {
         editor
             .document
             .block_entity_by_id(table_id)
             .expect("the table container block must exist")
-            .read_with(cx, |block, _| {
+            .read_with(cx, |block, cx| {
                 let runtime = block
                     .table_runtime
                     .as_ref()
                     .expect("the table runtime must exist")
                     .clone();
-                runtime.header[0].entity_id()
+                (
+                    runtime.header[0].entity_id(),
+                    runtime.header[0].read(cx).visible_len(),
+                    runtime.header[1].entity_id(),
+                    runtime.header[1].read(cx).visible_len(),
+                )
             })
     });
 
@@ -16679,8 +16685,9 @@ async fn shift_right_extends_cross_block_selection_anchored_above_table(
     );
 
     // Press 2: THE DISCRIMINATOR. The head sits inside the entry cell while
-    // the anchor is outside the table, so Shift+Right must EXTEND the existing
-    // selection one grapheme within the cell, keeping the paragraph anchor.
+    // the anchor is outside the table, so Shift+Right must snap the head to
+    // the far edge of the entry cell (whole-cell granularity), keeping the
+    // paragraph anchor.
     cx.simulate_keystrokes("shift-right");
     redraw(cx);
     let cross = editor
@@ -16695,12 +16702,199 @@ async fn shift_right_extends_cross_block_selection_anchored_above_table(
         cross.anchor.entity_id,
         cross.anchor.offset
     );
-    assert_eq!(
-        (cross.focus.entity_id, cross.focus.offset),
-        (h0_id, 1),
-        "press 2: the head must advance one grapheme inside the entry cell; \
-         measured focus={:?}@{}, expected={h0_id:?}@1, layout=\n{layout}",
+    assert!(
+        cross.focus.offset == 0 || cross.focus.offset == h0_len,
+        "press 2: character-level selection inside a cell is forbidden; \
+         measured focus={:?}@{}, expected an edge of {h0_id:?} (0 or {h0_len}), \
+         layout=\n{layout}",
         cross.focus.entity_id,
         cross.focus.offset
     );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (h0_id, h0_len),
+        "press 2: the head must snap to the far edge of the entry cell; \
+         measured focus={:?}@{}, expected={h0_id:?}@{h0_len}, layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+
+    // Press 3: stepping again advances the head one whole cell to the next
+    // header cell, landing on the edge facing the anchor.
+    cx.simulate_keystrokes("shift-right");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 3: the cross-block selection must survive the second Shift+Right");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 0),
+        "press 3: the anchor must stay on the lead paragraph; measured \
+         anchor={:?}@{}, expected={block0_id:?}@0, layout=\n{layout}",
+        cross.anchor.entity_id,
+        cross.anchor.offset
+    );
+    assert!(
+        cross.focus.offset == 0 || cross.focus.offset == h1_len,
+        "press 3: character-level selection inside a cell is forbidden; \
+         measured focus={:?}@{}, expected an edge of {h1_id:?} (0 or {h1_len}), \
+         layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (h1_id, h1_len),
+        "press 3: the head must advance one whole cell to the next header cell; \
+         measured focus={:?}@{}, expected={h1_id:?}@{h1_len}, layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+}
+
+/// Shrinking a cross-block selection whose anchor sits ABOVE a rendered table
+/// must hand the selection back to the anchor block when the head steps out of
+/// the entry cell toward the anchor. The head enters the first header cell at
+/// offset 0, which is already the near edge relative to the paragraph anchor,
+/// so Shift+Left has nothing left to shrink inside the cell: the whole
+/// selection collapses into a block-local range on the lead paragraph instead
+/// of being dropped or restarting inside the table.
+#[gpui::test]
+async fn shift_left_shrinks_external_anchor_selection_back_out_of_table(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(
+            cx,
+            "Lead paragraph before the table.\n\n\
+             | Header | Column |\n\
+             | --- | --- |\n\
+             | alpha cell | alpha data |\n\
+             | beta cell | beta data |\n\n\
+             Trailing paragraph after the table."
+                .to_string(),
+            None,
+        )
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Pin the visible layout: the lead paragraph, the table container, then
+    // the trailing paragraph. Cells are not visible blocks.
+    let (block0_id, block0_len, table_id, layout) = editor.read_with(cx, |editor, cx| {
+        let blocks = editor.document.visible_blocks();
+        let layout = blocks
+            .iter()
+            .map(|visible| {
+                let id = visible.entity.entity_id();
+                let block = visible.entity.read(cx);
+                format!(
+                    "  id={id:?} kind={:?} display_text={:?} visible_len={}",
+                    block.kind(),
+                    block.display_text(),
+                    block.visible_len()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            blocks.len(),
+            3,
+            "the fixture must render exactly 3 visible blocks, got {}:\n{}",
+            blocks.len(),
+            layout
+        );
+        let block0_len = blocks[0].entity.read(cx).visible_len();
+        let table_id = blocks
+            .iter()
+            .find(|visible| visible.entity.read(cx).kind() == BlockKind::Table)
+            .expect("the fixture must contain a table container block")
+            .entity
+            .entity_id();
+        (blocks[0].entity.entity_id(), block0_len, table_id, layout)
+    });
+
+    // Resolve the first header cell id from the table runtime so the press-1
+    // assertion can demand whole-cell landing, not graphemes.
+    let h0_id = editor.read_with(cx, |editor, cx| {
+        editor
+            .document
+            .block_entity_by_id(table_id)
+            .expect("the table container block must exist")
+            .read_with(cx, |block, _cx| {
+                let runtime = block
+                    .table_runtime
+                    .as_ref()
+                    .expect("the table runtime must exist")
+                    .clone();
+                runtime.header[0].entity_id()
+            })
+    });
+
+    // Focus the lead paragraph with the caret at offset 0.
+    editor.update(cx, |editor, cx| {
+        editor.focus_block(block0_id);
+        let block = editor
+            .document
+            .block_entity_by_id(block0_id)
+            .expect("the lead paragraph block must exist");
+        block.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+
+    // Press 1: Shift+Down carries the head from the paragraph into the table,
+    // landing at offset 0 of the first header cell. The selection now begins
+    // OUTSIDE the table and ends at the entry cell's near edge.
+    cx.simulate_keystrokes("shift-down");
+    redraw(cx);
+    let cross = editor
+        .read_with(cx, |editor, _| editor.cross_block_selection)
+        .expect("press 1: Shift+Down from the paragraph must establish a cross-block selection");
+    assert_eq!(
+        (cross.anchor.entity_id, cross.anchor.offset),
+        (block0_id, 0),
+        "press 1: the anchor must stay on the lead paragraph; layout=\n{layout}"
+    );
+    assert_eq!(
+        (cross.focus.entity_id, cross.focus.offset),
+        (h0_id, 0),
+        "press 1: the head must enter the table at the near edge of the first header cell; \
+         measured focus={:?}@{}, expected={h0_id:?}@0, layout=\n{layout}",
+        cross.focus.entity_id,
+        cross.focus.offset
+    );
+
+    // Press 2: THE DISCRIMINATOR. The head sits at offset 0 of the entry cell,
+    // already the near edge relative to the paragraph anchor above, so
+    // Shift+Left has nothing left to shrink inside the cell. The selection
+    // must hand back to the anchor paragraph as a block-local whole-block
+    // range, and the cross-block selection must be dropped.
+    cx.simulate_keystrokes("shift-left");
+    redraw(cx);
+    let cross = editor.read_with(cx, |editor, _| editor.cross_block_selection);
+    assert!(
+        cross.is_none(),
+        "press 2: stepping out of the entry cell toward the anchor must end the \
+         cross-block selection; measured selection={cross:?}, layout=\n{layout}"
+    );
+    editor.update_in(cx, |editor, window, cx| {
+        let block = editor
+            .document
+            .block_entity_by_id(block0_id)
+            .expect("the lead paragraph block must exist");
+        let block = block.read(cx);
+        let measured = block.selected_range.clone();
+        assert_eq!(
+            measured, 0..block0_len,
+            "press 2: the handed-back selection must cover the whole lead paragraph \
+             (anchor at 0, head at the paragraph's visible_len); \
+             measured range={measured:?}, expected=0..{block0_len}, layout=\n{layout}"
+        );
+        assert!(
+            block.focus_handle.is_focused(window),
+            "press 2: focus must return to the lead paragraph; layout=\n{layout}"
+        );
+    });
 }
