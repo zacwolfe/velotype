@@ -187,6 +187,9 @@ pub struct Editor {
     pending_close_after_save: bool,
     /// Focus target to restore when the close dialog is dismissed.
     close_dialog_restore_focus: Option<EntityId>,
+    /// Owns focus while the unsaved-changes dialog is visible so the dialog
+    /// can receive Escape and register as the focused element.
+    unsaved_changes_focus_handle: FocusHandle,
     /// Dropped Markdown file awaiting save/discard confirmation.
     pending_drop_replace_path: Option<PathBuf>,
     /// Whether the dropped-file replacement dialog is visible.
@@ -634,6 +637,7 @@ impl Editor {
             update_save_prompt_active: false,
             pending_close_after_save: false,
             close_dialog_restore_focus: None,
+            unsaved_changes_focus_handle: cx.focus_handle(),
             pending_drop_replace_path: None,
             show_drop_replace_dialog: false,
             pending_drop_replace_after_save: false,

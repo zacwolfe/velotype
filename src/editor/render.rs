@@ -1300,6 +1300,7 @@ impl Editor {
         let d = &theme.dimensions;
         let t = &theme.typography;
         let strings = cx.global::<I18nManager>().strings();
+        let dialog_focus_handle = self.unsaved_changes_focus_handle.clone();
 
         div()
             .id("unsaved-changes-overlay")
@@ -1322,6 +1323,8 @@ impl Editor {
                     .child(
                         div()
                             .id("unsaved-changes-dialog")
+                            .track_focus(&dialog_focus_handle)
+                            .on_key_down(cx.listener(Self::on_unsaved_changes_dialog_key_down))
                             .w(px(d.dialog_width))
                             .max_w(relative(1.0))
                             .flex()

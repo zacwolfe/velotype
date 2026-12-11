@@ -1132,6 +1132,55 @@ async fn quit_application_prompts_dirty_editor_without_quitting(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn quit_raise_path_refocuses_pending_dialog(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, "first".to_string(), None));
+    let window_handle = activate_visual_window(cx);
+
+    editor.update(cx, |editor, cx| editor.mark_dirty(cx));
+
+    cx.cx.update(|cx| {
+        crate::app_menu::dispatch_menu_action(&QuitApplication, cx);
+    });
+    cx.run_until_parked();
+
+    editor.update(cx, |editor, _cx| {
+        assert!(editor.show_unsaved_changes_dialog);
+    });
+
+    // Simulate focus leaving the dialog before quitting again, so the
+    // re-raise has to put focus back for Escape to reach the dialog.
+    editor.update_in(cx, |editor, window, cx| {
+        window.blur(cx);
+        assert!(
+            !editor.unsaved_changes_focus_handle.is_focused(window),
+            "blurring should drop dialog focus before the re-raise"
+        );
+    });
+
+    cx.cx.update(|cx| {
+        crate::app_menu::dispatch_menu_action(&QuitApplication, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.cx
+            .update(|cx| cx.active_window().expect("active window").window_id()),
+        window_handle.window_id(),
+        "the paused window should be raised to active"
+    );
+    editor.update_in(cx, |editor, window, _cx| {
+        assert!(editor.show_unsaved_changes_dialog);
+        assert!(
+            editor.unsaved_changes_focus_handle.is_focused(window),
+            "the raised dialog should own focus again"
+        );
+    });
+}
+
+#[gpui::test]
 async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
     // Subscribe the window-close hook so closing a paused window resumes the
@@ -7025,6 +7074,60 @@ async fn escape_from_replace_field_restores_focus_too(cx: &mut TestAppContext) {
         assert!(
             block.read(cx).focus_handle.is_focused(window),
             "Escape from the replace field should return focus to the block"
+        );
+    });
+}
+
+#[gpui::test]
+async fn unsaved_changes_dialog_owns_focus_and_escape_cancels(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = ["alpha one", "", "alpha two"].join("\n");
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    redraw(cx);
+
+    // Give a real block the caret first: dismissing the dialog has to hand
+    // focus back to whatever owned it before the dialog opened.
+    let first_block_id = focus_first_block(cx, &editor);
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.mark_dirty(cx);
+        assert!(!editor.on_window_should_close(window, cx));
+        assert!(editor.show_unsaved_changes_dialog);
+    });
+    redraw(cx);
+
+    editor.update_in(cx, |editor, window, _cx| {
+        assert!(
+            editor.unsaved_changes_focus_handle.is_focused(window),
+            "the dialog should own focus while it is visible"
+        );
+    });
+
+    let event = KeyDownEvent {
+        keystroke: Keystroke::parse("escape").expect("valid escape keystroke"),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    editor.update_in(cx, |editor, window, cx| {
+        editor.on_unsaved_changes_dialog_key_down(&event, window, cx);
+        assert!(
+            !editor.show_unsaved_changes_dialog,
+            "Escape should cancel the close dialog"
+        );
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    editor.update_in(cx, |editor, window, cx| {
+        assert_eq!(editor.active_entity_id, Some(first_block_id));
+        let block = editor
+            .focusable_entity_by_id(first_block_id)
+            .expect("first block still mounted");
+        assert!(
+            block.read(cx).focus_handle.is_focused(window),
+            "Escape should return focus to the block that owned it"
         );
     });
 }

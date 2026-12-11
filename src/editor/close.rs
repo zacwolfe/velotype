@@ -99,7 +99,8 @@ impl Editor {
         }
     }
 
-    /// Returns whether closing is allowed; dirty documents show an overlay and blur focus.
+    /// Returns whether closing is allowed; dirty documents show an overlay and
+    /// move focus onto the dialog's own handle so it owns keystrokes.
     pub(crate) fn on_window_should_close(
         &mut self,
         window: &mut Window,
@@ -114,11 +115,42 @@ impl Editor {
         if !self.show_unsaved_changes_dialog {
             self.close_dialog_restore_focus = self.document.focused_block_entity_id(window, cx);
             self.show_unsaved_changes_dialog = true;
-            window.blur(cx);
+            window.focus(&self.unsaved_changes_focus_handle, cx);
             cx.notify();
         }
 
         false
+    }
+
+    /// Moves focus onto the dialog's own handle when the dialog is visible.
+    pub(crate) fn focus_unsaved_changes_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_unsaved_changes_dialog {
+            window.focus(&self.unsaved_changes_focus_handle, cx);
+        }
+    }
+
+    /// Escape cancels the close dialog, matching the cancel button: the quit
+    /// flow is aborted, the overlay hides, and focus returns to the block that
+    /// owned it before the dialog opened.
+    pub(crate) fn on_unsaved_changes_dialog_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.keystroke.key.eq_ignore_ascii_case("escape") {
+            return;
+        }
+        crate::app_menu::cancel_pending_quit(cx.entity_id(), cx);
+        self.pending_close_after_save = false;
+        self.close_menu_bar(cx);
+        self.hide_unsaved_changes_dialog(cx);
+        self.restore_focus_after_close_dialog(cx);
+        cx.stop_propagation();
     }
 
     /// Keeps the window open and restores the block focused before the close dialog.

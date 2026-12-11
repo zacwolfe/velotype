@@ -657,7 +657,10 @@ fn quit_now(cx: &mut App) {
     if let Some(window) = pending_quit_prompt_window(cx) {
         if cx.windows().iter().any(|open| open.window_id() == window.window_id()) {
             if let Some(editor) = window.downcast::<Editor>() {
-                let _ = editor.update(cx, |_, win, _| win.activate_window());
+                let _ = editor.update(cx, |editor, win, cx| {
+                    win.activate_window();
+                    editor.focus_unsaved_changes_dialog(win, cx);
+                });
             }
             return;
         }
