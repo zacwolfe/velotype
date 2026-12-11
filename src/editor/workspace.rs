@@ -722,6 +722,50 @@ impl Editor {
             })
     }
 
+    /// Restores the sidebar cursor and open-document highlight after an open
+    /// request was abandoned (dialog cancel or failed save), so a row the user
+    /// never opened does not keep the selection highlight.
+    pub(super) fn restore_workspace_selection_after_abandoned_open(
+        &mut self,
+        abandoned: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(abandoned) = abandoned else {
+            return;
+        };
+        self.workspace.selected_file = self.file_path.clone();
+        if self.workspace.keyboard_section != Some(WorkspaceSection::Files) {
+            return;
+        }
+        let cursor_is_abandoned = self
+            .workspace
+            .keyboard_file_node
+            .as_deref()
+            .and_then(|id| {
+                self.workspace_visible_rows(WorkspaceSection::Files)
+                    .into_iter()
+                    .find(|row| row.id == id)
+            })
+            .is_some_and(|row| {
+                matches!(&row.kind, WorkspaceTreeKind::MarkdownFile(path) if path == &abandoned)
+            });
+        if !cursor_is_abandoned {
+            return;
+        }
+        // Prefer the open document's own row; leave the cursor empty when that
+        // document is untitled or is not in this tree (nothing is drawn for it).
+        let restored = self.file_path.as_ref().and_then(|open| {
+            self.workspace_visible_rows(WorkspaceSection::Files)
+                .into_iter()
+                .find(|row| {
+                    matches!(&row.kind, WorkspaceTreeKind::MarkdownFile(path) if path == open)
+                })
+                .map(|row| row.id)
+        });
+        self.workspace.keyboard_file_node = restored;
+        cx.notify();
+    }
+
     fn focus_workspace_node(
         &mut self,
         section: WorkspaceSection,
@@ -3243,6 +3287,61 @@ mod tests {
             assert_eq!(editor.file_path.as_deref(), Some(path.as_path()));
             assert!(editor.pending_focus.is_none());
             assert!(editor.workspace_focus_handle.is_focused(window));
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    async fn canceling_the_unsaved_changes_dialog_restores_the_sidebar_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_editor_test_app(cx);
+        let root = std::env::temp_dir().join(format!(
+            "velotype-workspace-cancel-open-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create dir");
+        let note = root.join("note.md");
+        let other = root.join("other.md");
+        fs::write(&note, "# Note\n\nbody").expect("write note");
+        fs::write(&other, "# Other\n\nbody").expect("write other");
+
+        let (editor, cx) =
+            cx.add_window_view(|_window, cx| Editor::from_markdown(cx, "draft".to_string(), None));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.file_path = Some(note.clone());
+            editor.set_document_dirty(true, cx);
+            editor.set_workspace_root_override(root.clone(), cx);
+            editor.toggle_workspace_drawer(window, cx);
+
+            let other_id = format!("file:{}", other.to_string_lossy());
+            editor.workspace.keyboard_section = Some(WorkspaceSection::Files);
+            editor.workspace.keyboard_file_node = Some(other_id.clone());
+            editor.focus_workspace_section(WorkspaceSection::Files, window, cx);
+            assert!(editor.workspace_activate_cursor(window, cx));
+
+            // Bug state: the row for the file that was never actually opened
+            // keeps the keyboard cursor and the open-document highlight.
+            assert!(editor.show_drop_replace_dialog);
+            assert_eq!(
+                editor.workspace.keyboard_file_node.as_deref(),
+                Some(other_id.as_str())
+            );
+            assert_eq!(editor.workspace.selected_file.as_deref(), Some(other.as_path()));
+
+            editor.cancel_drop_replace_dialog(cx);
+
+            assert!(!editor.show_drop_replace_dialog);
+            let note_id = format!("file:{}", note.to_string_lossy());
+            assert_eq!(
+                editor.workspace.keyboard_file_node.as_deref(),
+                Some(note_id.as_str())
+            );
+            assert_eq!(editor.workspace.selected_file.as_deref(), Some(note.as_path()));
+            assert_eq!(editor.file_path.as_deref(), Some(note.as_path()));
+            assert!(editor.document_dirty);
+            assert_eq!(editor.serialized_document_text(cx), "draft");
         });
 
         let _ = fs::remove_dir_all(&root);

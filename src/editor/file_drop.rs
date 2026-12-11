@@ -157,12 +157,14 @@ impl Editor {
     /// Cancels a pending replacement and restores focus to the prior block.
     pub(crate) fn cancel_drop_replace_dialog(&mut self, cx: &mut Context<Self>) {
         let restore_focus = self.drop_replace_restore_focus.take();
+        let abandoned = self.pending_drop_replace_path.clone();
         self.clear_pending_drop_replace_state(cx);
         if let Some(focus_id) = restore_focus {
             self.pending_focus = Some(focus_id);
             self.scroll_recheck_attempts = 0;
             self.pending_scroll_active_block_into_view = true;
         }
+        self.restore_workspace_selection_after_abandoned_open(abandoned, cx);
         cx.notify();
     }
 
@@ -372,6 +374,7 @@ impl Editor {
     fn abort_pending_drop_replace_after_save(&mut self, cx: &mut Context<Self>) {
         self.pending_drop_replace_after_save = false;
         self.show_drop_replace_dialog = false;
+        let abandoned = self.pending_drop_replace_path.clone();
         self.pending_drop_replace_path = None;
         let restore_focus = self.drop_replace_restore_focus.take();
         if let Some(focus_id) = restore_focus {
@@ -379,6 +382,7 @@ impl Editor {
             self.scroll_recheck_attempts = 0;
             self.pending_scroll_active_block_into_view = true;
         }
+        self.restore_workspace_selection_after_abandoned_open(abandoned, cx);
         cx.notify();
     }
 
