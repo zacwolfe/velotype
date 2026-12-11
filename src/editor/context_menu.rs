@@ -324,6 +324,13 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // gpui stops action propagation once an action matches during the
+        // bubble phase, so a bound Escape never reaches the unsaved-changes
+        // dialog's key listener. Cancel the close flow here instead.
+        if self.show_unsaved_changes_dialog {
+            self.cancel_close_dialog(cx);
+            return;
+        }
         self.dismiss_contextual_overlays(cx);
     }
 

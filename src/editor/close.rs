@@ -145,12 +145,19 @@ impl Editor {
         if !event.keystroke.key.eq_ignore_ascii_case("escape") {
             return;
         }
+        self.cancel_close_dialog(cx);
+        cx.stop_propagation();
+    }
+
+    /// Cancels the close flow the same way the dialog's cancel button does:
+    /// the paused quit is released, the overlay hides, and focus is queued
+    /// back to the block that owned it before the dialog opened.
+    pub(crate) fn cancel_close_dialog(&mut self, cx: &mut Context<Self>) {
         crate::app_menu::cancel_pending_quit(cx.entity_id(), cx);
         self.pending_close_after_save = false;
         self.close_menu_bar(cx);
         self.hide_unsaved_changes_dialog(cx);
         self.restore_focus_after_close_dialog(cx);
-        cx.stop_propagation();
     }
 
     /// Keeps the window open and restores the block focused before the close dialog.
@@ -160,11 +167,7 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::app_menu::cancel_pending_quit(cx.entity_id(), cx);
-        self.pending_close_after_save = false;
-        self.close_menu_bar(cx);
-        self.hide_unsaved_changes_dialog(cx);
-        self.restore_focus_after_close_dialog(cx);
+        self.cancel_close_dialog(cx);
     }
 
     /// Removes the window without saving or restoring its previous focus.

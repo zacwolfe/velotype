@@ -3135,6 +3135,49 @@ async fn undo_back_to_saved_text_clears_dirty_window_state(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn undo_back_to_saved_text_clears_dirty_window_state_in_source_mode(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+
+    let path = temp_markdown_path("undo-restores-saved-text-source");
+    fs::write(&path, "alpha").expect("write initial markdown");
+    let cleanup_path = path.clone();
+    cx.on_quit(move || {
+        let _ = fs::remove_file(&cleanup_path);
+    });
+
+    // Same fixture as the display-mode test, but the edit happens while the
+    // document is in source mode, so undo must still reconcile against the
+    // on-disk text in that mode.
+    let editor = cx.new(|cx| Editor::from_markdown(cx, "alpha".to_string(), Some(path)));
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(editor.view_mode == ViewMode::Source);
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(5..5, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document.markdown_text(cx), "alpha beta");
+        assert!(editor.document_dirty);
+    });
+
+    // Undoing in source mode clears the dirty marker and the pending window-
+    // edited flag when the buffer returns to the saved text.
+    editor.update(cx, |editor, cx| {
+        editor.undo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "alpha");
+        assert!(!editor.document_dirty);
+        assert!(!editor.pending_window_edited);
+    });
+}
+
+#[gpui::test]
 async fn undo_to_original_text_keeps_untitled_buffer_dirty(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
 
@@ -7084,41 +7127,62 @@ async fn unsaved_changes_dialog_owns_focus_and_escape_cancels(cx: &mut TestAppCo
     let markdown = ["alpha one", "", "alpha two"].join("\n");
     let (editor, cx) =
         cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    let window_handle = activate_visual_window(cx);
     redraw(cx);
 
     // Give a real block the caret first: dismissing the dialog has to hand
     // focus back to whatever owned it before the dialog opened.
     let first_block_id = focus_first_block(cx, &editor);
 
-    editor.update_in(cx, |editor, window, cx| {
-        editor.mark_dirty(cx);
-        assert!(!editor.on_window_should_close(window, cx));
-        assert!(editor.show_unsaved_changes_dialog);
-    });
+    editor.update(cx, |editor, cx| editor.mark_dirty(cx));
+
+    // Route through the real quit walk so the dialog opens with the same
+    // paused-quit state a physical Cmd-Q produces.
+    cx.cx.update(|cx| crate::app_menu::dispatch_menu_action(&QuitApplication, cx));
+    cx.run_until_parked();
     redraw(cx);
 
     editor.update_in(cx, |editor, window, _cx| {
+        assert!(editor.show_unsaved_changes_dialog);
         assert!(
             editor.unsaved_changes_focus_handle.is_focused(window),
             "the dialog should own focus while it is visible"
         );
     });
 
-    let event = KeyDownEvent {
-        keystroke: Keystroke::parse("escape").expect("valid escape keystroke"),
+    // A non-Escape key must not cancel the dialog.
+    let other = KeyDownEvent {
+        keystroke: Keystroke::parse("a").expect("valid keystroke"),
         is_held: false,
         prefer_character_input: false,
     };
     editor.update_in(cx, |editor, window, cx| {
-        editor.on_unsaved_changes_dialog_key_down(&event, window, cx);
+        editor.on_unsaved_changes_dialog_key_down(&other, window, cx);
+        assert!(
+            editor.show_unsaved_changes_dialog,
+            "non-Escape keys should leave the dialog open"
+        );
+    });
+
+    // A physical Escape must cancel the dialog through the real dispatch
+    // path. The global Escape binding resolves to DismissTransientUi, whose
+    // editor handler cancels the close flow when the dialog is visible.
+    cx.dispatch_keystroke(window_handle, Keystroke::parse("escape").unwrap());
+    redraw(cx);
+
+    editor.update_in(cx, |editor, _window, _cx| {
         assert!(
             !editor.show_unsaved_changes_dialog,
             "Escape should cancel the close dialog"
         );
     });
-    for _ in 0..2 {
-        redraw(cx);
-    }
+    assert!(
+        cx.cx
+            .update(|cx| crate::app_menu::pending_quit_prompt_window(cx))
+            .is_none(),
+        "cancelling should release the paused quit flow"
+    );
+    assert_eq!(cx.cx.windows().len(), 1, "cancelling should not close the window");
 
     editor.update_in(cx, |editor, window, cx| {
         assert_eq!(editor.active_entity_id, Some(first_block_id));

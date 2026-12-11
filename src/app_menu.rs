@@ -656,6 +656,11 @@ fn quit_now(cx: &mut App) {
     // Re-raise the dialog that paused the previous quit attempt.
     if let Some(window) = pending_quit_prompt_window(cx) {
         if cx.windows().iter().any(|open| open.window_id() == window.window_id()) {
+            // `activate_window` only orders the window front within this
+            // process; `App::activate` raises the app itself so the prompt is
+            // visible over other applications. Call it outside the window
+            // update to avoid re-entering a borrowed window.
+            cx.activate(true);
             if let Some(editor) = window.downcast::<Editor>() {
                 let _ = editor.update(cx, |editor, win, cx| {
                     win.activate_window();
@@ -689,6 +694,9 @@ fn quit_now(cx: &mut App) {
             if let Some(entity) = paused_entity {
                 begin_pending_quit(entity, window, cx);
             }
+            // Same app-level raise as the re-raise path above: the new prompt
+            // must surface over other applications, not just within this one.
+            cx.activate(true);
             return;
         }
     }
