@@ -1131,6 +1131,106 @@ async fn quit_application_prompts_dirty_editor_without_quitting(cx: &mut TestApp
     });
 }
 
+#[gpui::test]
+async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    // Three editor windows: the first and third hold unsaved changes, the middle
+    // one is clean. Cmd-Q must walk them in turn instead of stopping at the first
+    // prompt, so every dirty window is asked about before the quit can finish.
+    let (first_editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, "first".to_string(), None));
+    let first_window = activate_visual_window(cx);
+
+    let (second_editor, cx) = cx
+        .cx
+        .add_window_view(|_window, cx| Editor::from_markdown(cx, "second".to_string(), None));
+    let second_window = activate_visual_window(cx);
+
+    let (third_editor, cx) = cx
+        .cx
+        .add_window_view(|_window, cx| Editor::from_markdown(cx, "third".to_string(), None));
+    let third_window = activate_visual_window(cx);
+
+    first_editor.update(cx, |editor, cx| editor.mark_dirty(cx));
+    third_editor.update(cx, |editor, cx| editor.mark_dirty(cx));
+    assert_eq!(cx.cx.windows().len(), 3);
+
+    // The first quit pauses on one unsaved document and skips the clean window;
+    // the other dirty window stays quiet until the paused one is resolved.
+    cx.cx.update(|cx| {
+        crate::app_menu::dispatch_menu_action(&QuitApplication, cx);
+    });
+    cx.run_until_parked();
+
+    second_editor.read_with(cx, |editor, _cx| {
+        assert!(!editor.show_unsaved_changes_dialog);
+    });
+    let first_shown =
+        first_editor.read_with(cx, |editor, _cx| editor.show_unsaved_changes_dialog);
+    let third_shown =
+        third_editor.read_with(cx, |editor, _cx| editor.show_unsaved_changes_dialog);
+    assert_ne!(
+        first_shown, third_shown,
+        "exactly one dirty window should be prompted"
+    );
+    assert_eq!(cx.cx.windows().len(), 3);
+
+    // Resolve the paused window by discarding it, then quit again. The walk must
+    // advance to the remaining dirty window instead of re-prompting or quitting.
+    let (paused_editor, remaining_editor, paused_window, remaining_window) = if first_shown {
+        (&first_editor, &third_editor, first_window, third_window)
+    } else {
+        (&third_editor, &first_editor, third_window, first_window)
+    };
+    paused_editor.update_in(cx, |editor, window, cx| {
+        editor.on_discard_and_close(&ClickEvent::default(), window, cx);
+    });
+    cx.run_until_parked();
+
+    let open_windows = cx.cx.windows();
+    assert_eq!(open_windows.len(), 2);
+    assert!(open_windows
+        .iter()
+        .any(|window| window.window_id() == remaining_window.window_id()));
+    assert!(!open_windows
+        .iter()
+        .any(|window| window.window_id() == paused_window.window_id()));
+
+    cx.cx.update(|cx| {
+        crate::app_menu::dispatch_menu_action(&QuitApplication, cx);
+    });
+    cx.run_until_parked();
+
+    // The clean window is still never prompted, and the remaining dirty window is.
+    second_editor.read_with(cx, |editor, _cx| {
+        assert!(!editor.show_unsaved_changes_dialog);
+    });
+    remaining_editor.read_with(cx, |editor, _cx| {
+        assert!(editor.show_unsaved_changes_dialog);
+    });
+    assert_eq!(cx.cx.windows().len(), 2);
+
+    // Cancelling the dialog aborts the quit: the window stays open, the dialog is
+    // dismissed, and no window is closed.
+    remaining_editor.update_in(cx, |editor, window, cx| {
+        editor.on_cancel_close_dialog(&ClickEvent::default(), window, cx);
+    });
+    cx.run_until_parked();
+
+    remaining_editor.read_with(cx, |editor, _cx| {
+        assert!(!editor.show_unsaved_changes_dialog);
+    });
+    let open_windows = cx.cx.windows();
+    assert_eq!(open_windows.len(), 2);
+    assert!(open_windows
+        .iter()
+        .any(|window| window.window_id() == second_window.window_id()));
+    assert!(open_windows
+        .iter()
+        .any(|window| window.window_id() == remaining_window.window_id()));
+}
+
 /// Regression test for re-entrant quit. `cx.dispatch_action` routes the action
 /// through the focused window the same way cmd-Q and the in-window menu do, so
 /// the quit handler runs inside that window's update borrow. Before the fix,
@@ -2890,6 +2990,83 @@ async fn undo_reverts_recent_rendered_typing(cx: &mut TestAppContext) {
         assert_eq!(editor.undo_history.len(), 1);
         editor.undo_document(cx);
         assert_eq!(editor.document.markdown_text(cx), "alpha");
+    });
+}
+
+#[gpui::test]
+async fn undo_back_to_saved_text_clears_dirty_window_state(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    let path = temp_markdown_path("undo-restores-saved-text");
+    fs::write(&path, "alpha").expect("write initial markdown");
+    let cleanup_path = path.clone();
+    cx.on_quit(move || {
+        let _ = fs::remove_file(&cleanup_path);
+    });
+
+    // `from_markdown` records the on-disk text, so editing then undoing back to
+    // it must clear the dirty marker rather than leaving the window flagged.
+    let editor = cx.new(|cx| Editor::from_markdown(cx, "alpha".to_string(), Some(path)));
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(5..5, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document.markdown_text(cx), "alpha beta");
+        assert!(editor.document_dirty);
+    });
+
+    // Undoing back to the saved text clears the dirty marker and the pending
+    // window-edited flag.
+    editor.update(cx, |editor, cx| {
+        editor.undo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "alpha");
+        assert!(!editor.document_dirty);
+        assert!(!editor.pending_window_edited);
+    });
+
+    // Redoing diverges from disk again, restoring the dirty marker.
+    editor.update(cx, |editor, cx| {
+        editor.redo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "alpha beta");
+        assert!(editor.document_dirty);
+    });
+
+    // Undoing once more clears the marker again.
+    editor.update(cx, |editor, cx| {
+        editor.undo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "alpha");
+        assert!(!editor.document_dirty);
+    });
+}
+
+#[gpui::test]
+async fn undo_to_original_text_keeps_untitled_buffer_dirty(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    // An untitled buffer has no disk text to compare against, so history
+    // navigation never clears the dirty marker even when the text returns to
+    // the original.
+    let editor = cx.new(|cx| Editor::from_markdown(cx, "alpha".to_string(), None));
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(5..5, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+    });
+
+    editor.update(cx, |editor, cx| {
+        editor.undo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "alpha");
+        assert!(editor.document_dirty);
     });
 }
 

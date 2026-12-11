@@ -1,5 +1,6 @@
 //! Undo history and selection snapshot restoration.
 
+use super::file_watch::normalized_markdown;
 use super::*;
 
 impl Editor {
@@ -423,6 +424,7 @@ impl Editor {
         self.history_restore_in_progress = false;
         self.redo_history.push(current);
         self.mark_dirty(cx);
+        self.sync_dirty_state_with_saved_document(cx);
         self.sync_table_axis_visuals(cx);
         self.dismiss_contextual_overlays(cx);
         cx.notify();
@@ -443,8 +445,33 @@ impl Editor {
         self.history_restore_in_progress = false;
         self.undo_history.push(current);
         self.mark_dirty(cx);
+        self.sync_dirty_state_with_saved_document(cx);
         self.sync_table_axis_visuals(cx);
         self.dismiss_contextual_overlays(cx);
+        cx.notify();
+    }
+
+    /// Clears the dirty marker when undo or redo restores the last-saved text.
+    ///
+    /// A save records the written text in `document_disk_text`; if history
+    /// navigation returns the document to exactly that text, the buffer is no
+    /// longer unsaved even though the last operation was an edit. Untitled
+    /// buffers have no disk text and therefore stay dirty.
+    fn sync_dirty_state_with_saved_document(&mut self, cx: &mut Context<Self>) {
+        if !self.document_dirty {
+            return;
+        }
+        let Some(disk_text) = self.document_disk_text.as_deref() else {
+            return;
+        };
+        if normalized_markdown(&self.serialized_document_text(cx)) != disk_text {
+            return;
+        }
+
+        self.document_dirty = false;
+        self.pending_window_edited = false;
+        self.pending_window_edited_clear = true;
+        self.pending_window_title_refresh = true;
         cx.notify();
     }
 }

@@ -1,8 +1,10 @@
 //! Native application menu, app-level actions, and window close routing.
 //!
 //! This module owns menu construction and the actions that operate on the
-//! active or explicitly targeted editor. Quit checks editor close guards in
-//! window-priority order and stops at the first unsaved-changes prompt.
+//! active or explicitly targeted editor. Quit walks windows in
+//! window-priority order and prompts each unsaved document's close guard one
+//! at a time: a refused close pauses the quit flow on that window's dialog,
+//! and the flow resumes from the next window once the user makes a choice.
 
 use std::path::{Path, PathBuf};
 
@@ -36,6 +38,15 @@ pub(crate) struct AppMenuState {
 }
 
 impl Global for AppMenuState {}
+
+/// Global state for a quit flow paused at an unsaved-changes prompt.
+#[derive(Default)]
+pub(crate) struct PendingQuit {
+    /// Editor entity and window of the dialog currently awaiting a choice.
+    prompt: Option<(EntityId, AnyWindowHandle)>,
+}
+
+impl Global for PendingQuit {}
 
 /// Builds the initial window title from a filename, or uses the app name alone.
 fn window_title(file_path: Option<&Path>) -> SharedString {
@@ -611,19 +622,85 @@ fn request_close_current_editor_window(cx: &mut App) {
 /// `Window::update` on each window to check for unsaved changes. Updating the
 /// already-borrowed window would fail with "window not found" — re-entrancy,
 /// not a missing window — which previously aborted every quit attempt.
+///
+/// When a window refuses to close, the quit flow pauses on that window's
+/// unsaved-changes dialog; a subsequent quit request re-raises the pending
+/// prompt instead of re-prompting every dirty window again.
 pub(crate) fn request_quit_application(cx: &mut App) {
     cx.defer(quit_now);
 }
 
-fn quit_now(cx: &mut App) {
-    if editors_allow_exit_except(None, cx) {
-        cx.quit();
+/// Returns the window whose unsaved-changes dialog pauses the quit flow.
+fn pending_quit_prompt_window(cx: &App) -> Option<AnyWindowHandle> {
+    cx.try_global::<PendingQuit>()
+        .and_then(|pending| pending.prompt)
+        .map(|(_, window)| window)
+}
+
+/// Clears a quit flow paused on this editor's unsaved-changes dialog. Called
+/// when the user cancels the dialog or aborts a close-after-save, so a later
+/// quit attempt restarts the walk from the first window.
+pub(crate) fn cancel_pending_quit(editor: EntityId, cx: &mut App) {
+    let is_pending = cx
+        .try_global::<PendingQuit>()
+        .and_then(|pending| pending.prompt)
+        .is_some_and(|(pending_editor, _)| pending_editor == editor);
+    if is_pending {
+        cx.global_mut::<PendingQuit>().prompt = None;
     }
 }
 
-/// Checks close guards without quitting; callers check their already-borrowed window separately.
-pub(crate) fn editors_allow_exit_except(except: Option<AnyWindowHandle>, cx: &mut App) -> bool {
-    editors_allow_operation_except(except, Editor::on_window_should_close, cx)
+/// Walks windows in priority order, prompting each unsaved document's close
+/// guard until one refuses; a refusal pauses the flow on that dialog.
+fn quit_now(cx: &mut App) {
+    // Re-raise the dialog that paused the previous quit attempt.
+    if let Some(window) = pending_quit_prompt_window(cx) {
+        if cx.windows().iter().any(|open| open.window_id() == window.window_id()) {
+            if let Some(editor) = window.downcast::<Editor>() {
+                let _ = editor.update(cx, |_, win, _| win.activate_window());
+            }
+            return;
+        }
+        // The window closed while the prompt was pending; drop the stale state.
+        if cx.try_global::<PendingQuit>().is_some() {
+            cx.global_mut::<PendingQuit>().prompt = None;
+        }
+    }
+
+    for window in current_window_candidates(cx) {
+        let Some(editor) = window.downcast::<Editor>() else {
+            continue;
+        };
+        let mut paused_entity: Option<EntityId> = None;
+        let should_close = editor
+            .update(cx, |editor, win, cx| {
+                let should_close = editor.on_window_should_close(win, cx);
+                if !should_close {
+                    win.activate_window();
+                    paused_entity = Some(cx.entity_id());
+                }
+                should_close
+            })
+            .unwrap_or(true);
+        if !should_close {
+            if let Some(entity) = paused_entity {
+                begin_pending_quit(entity, window, cx);
+            }
+            return;
+        }
+    }
+
+    cx.quit();
+}
+
+/// Records the window that refused to close so a later quit request pauses on
+/// its dialog; the window-close hook installed by `init` resumes the flow once
+/// this window is dismissed.
+fn begin_pending_quit(editor: EntityId, window: AnyWindowHandle, cx: &mut App) {
+    if cx.try_global::<PendingQuit>().is_none() {
+        cx.set_global(PendingQuit::default());
+    }
+    cx.global_mut::<PendingQuit>().prompt = Some((editor, window));
 }
 
 /// Update guards save without closing windows, so the prepared update remains reachable.
@@ -1317,7 +1394,18 @@ fn prompt_and_import_theme_config_with_error_window(
 }
 
 /// Quits after the final window closes, including on macOS.
-fn handle_window_closed(cx: &mut App, _window_id: WindowId) {
+fn handle_window_closed(cx: &mut App, window_id: WindowId) {
+    // A quit flow paused on an unsaved-changes dialog resumes once that window
+    // closes, because the user chose discard or save-and-close; deferring lets
+    // the next unsaved document be prompted in turn.
+    let paused_window_closed = cx
+        .try_global::<PendingQuit>()
+        .and_then(|pending| pending.prompt)
+        .is_some_and(|(_, window)| window.window_id() == window_id);
+    if paused_window_closed {
+        cx.defer(quit_now);
+        return;
+    }
     if cx.windows().is_empty() {
         cx.quit();
     }
@@ -1330,6 +1418,7 @@ fn handle_window_closed(cx: &mut App, _window_id: WindowId) {
 /// frontmost app — e.g. a piped/scratch launch that should stay out of the way.
 pub(crate) fn init(cx: &mut App, activate: bool) {
     cx.set_global(AppMenuState::default());
+    cx.set_global(PendingQuit::default());
     let subscription = cx.on_window_closed(handle_window_closed);
     cx.global_mut::<AppMenuState>().window_closed_subscription = Some(subscription);
 

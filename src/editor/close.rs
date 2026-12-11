@@ -87,6 +87,7 @@ impl Editor {
 
     /// Cancels close-after-save and restores focus when that flow was pending.
     pub(crate) fn abort_pending_close_after_save(&mut self, cx: &mut Context<Self>) {
+        crate::app_menu::cancel_pending_quit(cx.entity_id(), cx);
         let had_pending_close = self.pending_close_after_save;
         self.pending_close_after_save = false;
         self.close_menu_bar(cx);
@@ -127,6 +128,7 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::app_menu::cancel_pending_quit(cx.entity_id(), cx);
         self.pending_close_after_save = false;
         self.close_menu_bar(cx);
         self.hide_unsaved_changes_dialog(cx);
