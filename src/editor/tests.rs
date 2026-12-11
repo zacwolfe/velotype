@@ -1134,6 +1134,9 @@ async fn quit_application_prompts_dirty_editor_without_quitting(cx: &mut TestApp
 #[gpui::test]
 async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
+    // Subscribe the window-close hook so closing a paused window resumes the
+    // quit walk on its own (handle_window_closed -> deferred quit_now).
+    cx.update(|cx| crate::app_menu::init(cx, false));
 
     // Three editor windows: the first and third hold unsaved changes, the middle
     // one is clean. Cmd-Q must walk them in turn instead of stopping at the first
@@ -1176,8 +1179,17 @@ async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppCont
     );
     assert_eq!(cx.cx.windows().len(), 3);
 
-    // Resolve the paused window by discarding it, then quit again. The walk must
-    // advance to the remaining dirty window instead of re-prompting or quitting.
+    // The window whose dialog pauses the quit flow is raised to active.
+    let prompted = if first_shown { first_window } else { third_window };
+    assert_eq!(
+        cx.cx
+            .update(|cx| cx.active_window().expect("active window").window_id()),
+        prompted.window_id(),
+        "the prompted window should be raised to active"
+    );
+
+    // Resolve the paused window by discarding it. The walk must advance to the
+    // remaining dirty window on its own instead of re-prompting or quitting.
     let (paused_editor, remaining_editor, paused_window, remaining_window) = if first_shown {
         (&first_editor, &third_editor, first_window, third_window)
     } else {
@@ -1197,12 +1209,10 @@ async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppCont
         .iter()
         .any(|window| window.window_id() == paused_window.window_id()));
 
-    cx.cx.update(|cx| {
-        crate::app_menu::dispatch_menu_action(&QuitApplication, cx);
-    });
-    cx.run_until_parked();
-
-    // The clean window is still never prompted, and the remaining dirty window is.
+    // Closing the paused window resumed the quit automatically (the window-close
+    // hook deferred the next quit_now), so the walk reached the remaining dirty
+    // window and raised it without another manual Cmd-Q. The clean window is
+    // still never prompted.
     second_editor.read_with(cx, |editor, _cx| {
         assert!(!editor.show_unsaved_changes_dialog);
     });
@@ -1210,6 +1220,12 @@ async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppCont
         assert!(editor.show_unsaved_changes_dialog);
     });
     assert_eq!(cx.cx.windows().len(), 2);
+    assert_eq!(
+        cx.cx
+            .update(|cx| cx.active_window().expect("active window").window_id()),
+        remaining_window.window_id(),
+        "the auto-advanced prompt should raise the remaining window"
+    );
 
     // Cancelling the dialog aborts the quit: the window stays open, the dialog is
     // dismissed, and no window is closed.
@@ -1218,6 +1234,9 @@ async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppCont
     });
     cx.run_until_parked();
 
+    // Canceling clears the pending quit, so the walk does not resume on its own.
+    cx.cx
+        .update(|cx| assert!(crate::app_menu::pending_quit_prompt_window(cx).is_none()));
     remaining_editor.read_with(cx, |editor, _cx| {
         assert!(!editor.show_unsaved_changes_dialog);
     });
@@ -1229,6 +1248,27 @@ async fn quit_application_prompts_each_dirty_window_in_turn(cx: &mut TestAppCont
     assert!(open_windows
         .iter()
         .any(|window| window.window_id() == remaining_window.window_id()));
+
+    // A fresh Cmd-Q starts a new walk and prompts the remaining dirty window
+    // again, proving the cancel left no stale pending state behind.
+    cx.cx.update(|cx| {
+        crate::app_menu::dispatch_menu_action(&QuitApplication, cx);
+    });
+    cx.run_until_parked();
+    remaining_editor.read_with(cx, |editor, _cx| {
+        assert!(editor.show_unsaved_changes_dialog);
+    });
+    assert_eq!(cx.cx.windows().len(), 2);
+    assert!(cx
+        .cx
+        .update(|cx| crate::app_menu::pending_quit_prompt_window(cx).is_some()));
+
+    remaining_editor.update_in(cx, |editor, window, cx| {
+        editor.on_cancel_close_dialog(&ClickEvent::default(), window, cx);
+    });
+    cx.run_until_parked();
+    cx.cx
+        .update(|cx| assert!(crate::app_menu::pending_quit_prompt_window(cx).is_none()));
 }
 
 /// Regression test for re-entrant quit. `cx.dispatch_action` routes the action

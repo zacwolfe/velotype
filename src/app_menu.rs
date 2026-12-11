@@ -631,7 +631,7 @@ pub(crate) fn request_quit_application(cx: &mut App) {
 }
 
 /// Returns the window whose unsaved-changes dialog pauses the quit flow.
-fn pending_quit_prompt_window(cx: &App) -> Option<AnyWindowHandle> {
+pub(crate) fn pending_quit_prompt_window(cx: &App) -> Option<AnyWindowHandle> {
     cx.try_global::<PendingQuit>()
         .and_then(|pending| pending.prompt)
         .map(|(_, window)| window)
