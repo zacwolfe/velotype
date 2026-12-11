@@ -1,6 +1,6 @@
 //! Rendered-mode context menus and native table insertion dialog.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::*;
@@ -765,6 +765,12 @@ impl Editor {
         }
     }
 
+    /// Opening the row that already backs this window in another window would
+    /// duplicate it, so the menu entry is offered disabled instead.
+    fn can_open_workspace_entry_in_new_window(&self, path: &Path) -> bool {
+        self.open_file_path() != Some(path)
+    }
+
     pub(super) fn on_workspace_entry_copy_path(
         &mut self,
         _event: &ClickEvent,
@@ -803,7 +809,11 @@ impl Editor {
         let Some(path) = self.active_workspace_entry_menu_path() else {
             return;
         };
+        let already_open = !self.can_open_workspace_entry_in_new_window(&path);
         self.dismiss_contextual_overlays(cx);
+        if already_open {
+            return;
+        }
         if let Err(err) = crate::app_menu::open_file_in_new_window(cx, &path) {
             eprintln!("failed to open '{}' in a new window: {err}", path.display());
         }
@@ -1209,33 +1219,52 @@ impl Editor {
             ContextMenuState::WorkspaceEntry {
                 position,
                 is_directory,
-                ..
+                path,
             } => {
                 let is_directory = *is_directory;
+                let open_in_new_window_enabled =
+                    self.can_open_workspace_entry_in_new_window(path);
                 let menu_item = |id: &'static str,
                                   label: String,
+                                  enabled: bool,
                                   on_click: fn(
                     &mut Editor,
                     &ClickEvent,
                     &mut Window,
                     &mut Context<Editor>,
                 )| {
-                    div()
-                        .id(id)
-                        .h(px(d.menu_item_height))
-                        .px(px(d.menu_item_padding_x))
-                        .flex()
-                        .items_center()
-                        .rounded(px(d.menu_item_radius))
-                        .bg(c.dialog_surface)
-                        .hover(|this| this.bg(c.dialog_secondary_button_hover))
-                        .cursor_pointer()
-                        .text_size(px(d.menu_text_size))
-                        .font_weight(t.dialog_body_weight.to_font_weight())
-                        .text_color(c.dialog_secondary_button_text)
-                        .child(label)
-                        .on_click(cx.listener(on_click))
-                        .into_any_element()
+                    if enabled {
+                        div()
+                            .id(id)
+                            .h(px(d.menu_item_height))
+                            .px(px(d.menu_item_padding_x))
+                            .flex()
+                            .items_center()
+                            .rounded(px(d.menu_item_radius))
+                            .bg(c.dialog_surface)
+                            .hover(|this| this.bg(c.dialog_secondary_button_hover))
+                            .cursor_pointer()
+                            .text_size(px(d.menu_text_size))
+                            .font_weight(t.dialog_body_weight.to_font_weight())
+                            .text_color(c.dialog_secondary_button_text)
+                            .child(label)
+                            .on_click(cx.listener(on_click))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(id)
+                            .h(px(d.menu_item_height))
+                            .px(px(d.menu_item_padding_x))
+                            .flex()
+                            .items_center()
+                            .rounded(px(d.menu_item_radius))
+                            .bg(c.dialog_surface)
+                            .text_size(px(d.menu_text_size))
+                            .font_weight(t.dialog_body_weight.to_font_weight())
+                            .text_color(c.dialog_muted)
+                            .child(label)
+                            .into_any_element()
+                    }
                 };
 
                 // Copy (file contents) has no meaning for a directory, so it
@@ -1243,18 +1272,21 @@ impl Editor {
                 let mut items = vec![menu_item(
                     "workspace-entry-copy-path",
                     s.context_menu_copy_path.clone(),
+                    true,
                     Self::on_workspace_entry_copy_path,
                 )];
                 if !is_directory {
                     items.push(menu_item(
                         "workspace-entry-copy",
                         s.context_menu_copy.clone(),
+                        true,
                         Self::on_workspace_entry_copy,
                     ));
                 }
                 items.push(menu_item(
                     "workspace-entry-open-in-new-window",
                     s.context_menu_open_in_new_window.clone(),
+                    open_in_new_window_enabled,
                     Self::on_workspace_entry_open_in_new_window,
                 ));
 
@@ -1693,6 +1725,59 @@ mod tests {
             };
             assert!(*submenu_open);
             assert!(editor.context_menu_submenu_close_task.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn workspace_entry_new_window_item_is_disabled_for_the_open_document(
+        cx: &mut TestAppContext,
+    ) {
+        init_editor_test_app(cx);
+        let (editor, cx) =
+            cx.add_window_view(|_window, cx| Editor::from_markdown(cx, "alpha".to_string(), None));
+        let open = PathBuf::from("/tmp/velotype-context-menu-test/notes.md");
+        let other = PathBuf::from("/tmp/velotype-context-menu-test/other.md");
+
+        editor.update_in(cx, |editor, _window, _cx| {
+            editor.file_path = Some(open.clone());
+            assert!(!editor.can_open_workspace_entry_in_new_window(&open));
+            assert!(editor.can_open_workspace_entry_in_new_window(&other));
+        });
+    }
+
+    #[gpui::test]
+    async fn opening_the_current_document_in_a_new_window_creates_no_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_editor_test_app(cx);
+        let (editor, cx) =
+            cx.add_window_view(|_window, cx| Editor::from_markdown(cx, "alpha".to_string(), None));
+        let path = PathBuf::from("/tmp/velotype-context-menu-test/notes.md");
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.file_path = Some(path.clone());
+            editor.on_workspace_entry_context_menu_mouse_down(
+                path.clone(),
+                false,
+                &MouseDownEvent {
+                    button: MouseButton::Right,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert!(editor.context_menu.is_some());
+        });
+
+        let windows_before = cx.update(|_window, cx| cx.windows().len());
+        editor.update_in(cx, |editor, window, cx| {
+            editor.on_workspace_entry_open_in_new_window(&ClickEvent::default(), window, cx);
+        });
+        let windows_after = cx.update(|_window, cx| cx.windows().len());
+
+        assert_eq!(windows_before, windows_after);
+        editor.read_with(cx, |editor, _cx| {
+            assert!(editor.context_menu.is_none());
         });
     }
 }
