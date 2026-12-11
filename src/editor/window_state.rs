@@ -401,6 +401,12 @@ impl Editor {
         self.dismiss_contextual_overlays(cx);
         self.sync_table_axis_visuals(cx);
         self.refresh_stable_document_snapshot(cx);
+        // A clean buffer stays clean across the toggle: adopt the new mode's
+        // serialization as the baseline. A dirty buffer keeps its baseline so
+        // a later undo can still demote it back to the saved text.
+        if !self.document_dirty && self.clean_baseline_text.is_some() {
+            self.clean_baseline_text = Some(self.last_stable_source_text.clone());
+        }
         // The child indices in the previous run belong to the column we just
         // replaced, so pairing them with the new rows would carry a stride onto
         // the wrong row.
@@ -414,12 +420,21 @@ impl Editor {
     /// refresh for the next render frame.
     pub(super) fn mark_dirty(&mut self, cx: &mut Context<Self>) {
         self.bump_document_revision();
-        if !self.document_dirty {
-            self.document_dirty = true;
-            self.pending_window_edited = true;
-            self.pending_window_title_refresh = true;
-            cx.notify();
+        self.set_document_dirty(true, cx);
+    }
+
+    /// Transitions `document_dirty`, queueing the native edited indicator and
+    /// title refresh for the next render frame. Returns without notifying when
+    /// the flag already holds `dirty`.
+    pub(super) fn set_document_dirty(&mut self, dirty: bool, cx: &mut Context<Self>) {
+        if self.document_dirty == dirty {
+            return;
         }
+        self.document_dirty = dirty;
+        self.pending_window_edited_state = Some(dirty);
+        self.pending_window_title_refresh = true;
+        self.bump_document_revision();
+        cx.notify();
     }
 
     /// Queues caret scrolling and a post-layout recheck.

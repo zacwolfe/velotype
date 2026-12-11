@@ -3116,7 +3116,7 @@ async fn undo_back_to_saved_text_clears_dirty_window_state(cx: &mut TestAppConte
         editor.undo_document(cx);
         assert_eq!(editor.document.markdown_text(cx), "alpha");
         assert!(!editor.document_dirty);
-        assert!(!editor.pending_window_edited);
+        assert_eq!(editor.pending_window_edited_state, Some(false));
     });
 
     // Redoing diverges from disk again, restoring the dirty marker.
@@ -3173,7 +3173,7 @@ async fn undo_back_to_saved_text_clears_dirty_window_state_in_source_mode(
         editor.undo_document(cx);
         assert_eq!(editor.document.markdown_text(cx), "alpha");
         assert!(!editor.document_dirty);
-        assert!(!editor.pending_window_edited);
+        assert_eq!(editor.pending_window_edited_state, Some(false));
     });
 }
 
@@ -3199,6 +3199,308 @@ async fn undo_to_original_text_keeps_untitled_buffer_dirty(cx: &mut TestAppConte
         editor.undo_document(cx);
         assert_eq!(editor.document.markdown_text(cx), "alpha");
         assert!(editor.document_dirty);
+    });
+}
+
+#[gpui::test]
+async fn non_canonical_file_dirty_cycle_returns_to_clean(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    // The disk marker `1)` canonicalizes to `1.` in the clean baseline, so
+    // this fixture exercises the normalized-vs-raw serialization gap.
+    let path = temp_markdown_path("non-canonical-dirty-cycle");
+    fs::write(&path, "1) one\n").expect("write fixture");
+    let cleanup_path = path.clone();
+    cx.on_quit(move || {
+        let _ = fs::remove_file(&cleanup_path);
+    });
+
+    let source = fs::read_to_string(&path).expect("read fixture");
+    let editor = cx.new(|cx| Editor::from_markdown(cx, source, Some(path.clone())));
+
+    // A backed file opens clean against the canonical baseline.
+    editor.update(cx, |editor, cx| {
+        assert!(!editor.document_dirty);
+        assert!(editor.clean_baseline_text.is_some());
+        assert_eq!(editor.document.markdown_text(cx), "1. one");
+    });
+
+    // Typing dirties the buffer.
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(3..3, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(editor.document_dirty);
+        assert_eq!(editor.document.markdown_text(cx), "1. one beta");
+        assert_eq!(editor.pending_window_edited_state, Some(true));
+    });
+
+    // Undoing back to the canonical baseline demotes dirty automatically.
+    editor.update(cx, |editor, cx| {
+        editor.undo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "1. one");
+        assert!(!editor.document_dirty);
+        assert_eq!(editor.pending_window_edited_state, Some(false));
+    });
+
+    // Retype, then manually reverse by deleting the typed text (no undo):
+    // the production finalizer's baseline sync demotes dirty back to clean.
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(3..3, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+        assert!(editor.document_dirty);
+    });
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(3..8, "", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+        editor.finalize_pending_undo_capture(cx);
+        assert_eq!(editor.document.markdown_text(cx), "1. one");
+        assert!(!editor.document_dirty);
+        assert_eq!(editor.pending_window_edited_state, Some(false));
+    });
+}
+
+#[gpui::test]
+async fn manual_reversal_of_canonical_type_returns_to_clean(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    let path = temp_markdown_path("manual-reversal-canonical");
+    fs::write(&path, "alpha\n").expect("write fixture");
+    let cleanup_path = path.clone();
+    cx.on_quit(move || {
+        let _ = fs::remove_file(&cleanup_path);
+    });
+
+    let source = fs::read_to_string(&path).expect("read fixture");
+    let editor = cx.new(|cx| Editor::from_markdown(cx, source, Some(path)));
+
+    editor.update(cx, |editor, _cx| {
+        assert!(!editor.document_dirty);
+    });
+
+    // Type a character: dirty, with no undo involved yet.
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(5..5, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(editor.document_dirty);
+        assert_eq!(editor.document.markdown_text(cx), "alpha beta");
+    });
+
+    // Delete the typed characters without undoing: the text matches the
+    // clean baseline again, so the finalizer's sync must demote dirty.
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(5..10, "", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+        editor.finalize_pending_undo_capture(cx);
+        assert_eq!(editor.document.markdown_text(cx), "alpha");
+        assert!(!editor.document_dirty);
+        assert_eq!(editor.pending_window_edited_state, Some(false));
+    });
+}
+
+#[gpui::test]
+async fn external_change_keep_stays_dirty_after_undo(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    let path = temp_markdown_path("external-change-keep-stays-dirty");
+    fs::write(&path, "alpha\n").expect("write fixture");
+    let cleanup_path = path.clone();
+    cx.on_quit(move || {
+        let _ = fs::remove_file(&cleanup_path);
+    });
+
+    let source = fs::read_to_string(&path).expect("read fixture");
+    let editor = cx.new(|cx| Editor::from_markdown(cx, source, Some(path.clone())));
+
+    // First poll records the current disk signature without reloading.
+    editor.update(cx, |editor, cx| {
+        editor.poll_open_document_external_change(cx);
+        assert!(!editor.document_dirty);
+        assert!(editor.clean_baseline_text.is_some());
+        assert!(editor.pending_external_reload.is_none());
+    });
+
+    // A local edit dirties the buffer.
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(5..5, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+        assert!(editor.document_dirty);
+    });
+
+    // External write with a different length guarantees a signature change.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&path, "omega changed externally\n").expect("rewrite fixture");
+    editor.update(cx, |editor, cx| {
+        editor.poll_open_document_external_change(cx);
+        // The dirty branch abandons the baseline and queues a reload prompt.
+        assert!(editor.document_dirty);
+        assert!(editor.clean_baseline_text.is_none());
+        assert!(editor.pending_external_reload.is_some());
+    });
+
+    // Simulate choosing "Keep": the queued reload is dropped, but the
+    // baseline stays abandoned.
+    editor.update(cx, |editor, _cx| {
+        editor.pending_external_reload = None;
+    });
+
+    // With no clean baseline, undoing the local edit must not demote dirty.
+    editor.update(cx, |editor, cx| {
+        editor.undo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "alpha");
+        assert!(editor.document_dirty);
+        assert!(editor.clean_baseline_text.is_none());
+    });
+}
+
+#[gpui::test]
+async fn external_reload_resets_baseline_and_clears_dirty(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    let path = temp_markdown_path("external-reload-resets-baseline");
+    fs::write(&path, "alpha\n").expect("write fixture");
+    let cleanup_path = path.clone();
+    cx.on_quit(move || {
+        let _ = fs::remove_file(&cleanup_path);
+    });
+
+    let source = fs::read_to_string(&path).expect("read fixture");
+    let editor = cx.new(|cx| Editor::from_markdown(cx, source, Some(path.clone())));
+
+    // Prime the watcher signature so the next poll sees a real change.
+    editor.update(cx, |editor, cx| {
+        editor.poll_open_document_external_change(cx);
+        assert!(!editor.document_dirty);
+    });
+
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&path, "omega\n").expect("rewrite fixture");
+    editor.update(cx, |editor, cx| {
+        editor.poll_open_document_external_change(cx);
+    });
+
+    // A clean buffer reloads automatically: the reloaded file becomes the
+    // canonical baseline and the buffer stays clean.
+    editor.update(cx, |editor, cx| {
+        assert_eq!(editor.document.markdown_text(cx), "omega");
+        assert!(!editor.document_dirty);
+        // The buffer was already clean, so no edited-state transition is
+        // queued; render sync may also have consumed any earlier value.
+        assert!(editor.pending_window_edited_state != Some(true));
+        assert!(editor.pending_external_reload.is_none());
+        assert_eq!(editor.clean_baseline_text, Some(editor.last_stable_source_text.clone()));
+        assert_eq!(
+            editor.document_disk_text.as_deref().map(str::trim_end),
+            Some("omega")
+        );
+    });
+
+    // A later edit + undo returns to the new baseline, not the old one.
+    editor.update(cx, |editor, cx| {
+        editor.prepare_undo_capture_from_stable_snapshot(crate::components::UndoCaptureKind::CoalescibleText);
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.replace_text_in_visible_range(5..5, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+        assert!(editor.document_dirty);
+        editor.finalize_pending_undo_capture(cx);
+        editor.undo_document(cx);
+        assert_eq!(editor.document.markdown_text(cx), "omega");
+        assert!(!editor.document_dirty);
+    });
+}
+
+#[gpui::test]
+async fn save_in_source_mode_keeps_toggle_clean(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+
+    let path = temp_markdown_path("save-source-mode-toggle-clean");
+    fs::write(&path, "1) one\n").expect("write fixture");
+    let cleanup_path = path.clone();
+    cx.on_quit(move || {
+        let _ = fs::remove_file(&cleanup_path);
+    });
+
+    let source = fs::read_to_string(&path).expect("read fixture");
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, source.clone(), Some(path.clone()))
+    });
+
+    editor.update(cx, |editor, cx| {
+        assert!(!editor.document_dirty);
+        let block = editor.document.first_root().expect("root").clone();
+        editor.active_entity_id = Some(block.entity_id());
+        block.update(cx, |block, cx| {
+            block.prepare_undo_capture(crate::components::UndoCaptureKind::CoalescibleText, cx);
+            block.replace_text_in_visible_range(3..3, " beta", None, false, cx);
+        });
+        editor.mark_dirty(cx);
+        assert!(editor.document_dirty);
+    });
+
+    // Save from source mode: the written text becomes the new baseline.
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(editor.view_mode == ViewMode::Source);
+    });
+    let saved = cx.update(|window, app_cx| {
+        editor.update(app_cx, |editor, cx| {
+            editor.save_to_existing_path(&path, window, cx)
+        })
+    });
+    assert!(saved);
+    editor.read_with(cx, |editor, _cx| {
+        assert!(!editor.document_dirty);
+        // Render sync consumes the pending edited flag on the next frame, so
+        // only the derived state is asserted here.
+        assert!(editor.pending_window_edited_state != Some(true));
+        assert_eq!(editor.clean_baseline_text, Some(editor.last_stable_source_text.clone()));
+    });
+    let written = fs::read_to_string(&path).expect("read saved file");
+    assert!(written.contains("one beta"), "saved text: {written:?}");
+
+    // Toggling back on a clean buffer adopts the new serialization as the
+    // baseline instead of resurrecting dirty state.
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(!editor.document_dirty);
+        assert_eq!(editor.clean_baseline_text, Some(editor.last_stable_source_text.clone()));
+        assert!(editor.document.markdown_text(cx).contains("one beta"));
     });
 }
 

@@ -91,10 +91,9 @@ impl Editor {
         self.pending_external_reload = None;
         self.workspace_watch.changed_files.remove(&path);
         self.file_path = Some(path);
-        self.document_dirty = false;
-        self.pending_window_edited = false;
-        self.pending_window_edited_clear = false;
-        self.pending_window_title_refresh = true;
+        // The written text is now the buffer's canonical clean baseline.
+        self.clean_baseline_text = Some(normalized_markdown(written_text));
+        self.set_document_dirty(false, cx);
         self.pending_close_after_save = false;
         self.close_dialog_restore_focus = None;
         self.sync_workspace_after_document_path_change(cx);

@@ -131,6 +131,9 @@ impl Editor {
 
         if self.document_dirty {
             self.pending_external_reload = Some(normalized);
+            // An unresolved external change invalidates the clean baseline:
+            // Reload or Keep re-establishes or abandons it explicitly.
+            self.clean_baseline_text = None;
             cx.notify();
         } else {
             self.reload_document_from_external_markdown(normalized, cx);
@@ -181,6 +184,9 @@ impl Editor {
                     }
                 } else {
                     editor.pending_external_reload = None;
+                    // Keep the buffer's text but abandon the baseline so the
+                    // document stays dirty until the next save or reload.
+                    editor.clean_baseline_text = None;
                     cx.notify();
                 }
             });
@@ -228,9 +234,6 @@ impl Editor {
         self.rebuild_image_runtimes(cx);
 
         self.document_disk_text = Some(normalized.clone());
-        self.document_dirty = false;
-        self.pending_window_edited = false;
-        self.pending_window_edited_clear = true;
         self.pending_window_title_refresh = true;
         self.pending_save = false;
         self.pending_save_as = false;
@@ -278,6 +281,9 @@ impl Editor {
         self.last_selection_snapshot_key = None;
         self.bump_document_revision();
         self.refresh_stable_document_snapshot(cx);
+        // The reloaded file is now the buffer's canonical clean baseline.
+        self.clean_baseline_text = Some(self.last_stable_source_text.clone());
+        self.set_document_dirty(false, cx);
         self.invalidate_workspace_outline();
         self.recompute_search_matches(cx);
         cx.notify();

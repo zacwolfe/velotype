@@ -112,8 +112,6 @@ impl Editor {
         self.rebuild_table_runtimes(cx);
         self.rebuild_image_runtimes(cx);
 
-        self.document_dirty = false;
-        self.pending_window_edited = false;
         self.pending_window_title_refresh = true;
         self.pending_save = false;
         self.pending_save_as = false;
@@ -146,6 +144,12 @@ impl Editor {
         self.last_stable_source_text = normalized;
         self.history_restore_in_progress = false;
         self.refresh_stable_document_snapshot(cx);
+        // The replaced document is a new clean baseline when backed by a path.
+        self.clean_baseline_text = self
+            .file_path
+            .as_ref()
+            .map(|_| self.last_stable_source_text.clone());
+        self.set_document_dirty(false, cx);
         self.sync_workspace_after_document_path_change(cx);
         cx.notify();
     }

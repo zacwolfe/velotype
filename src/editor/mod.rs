@@ -134,10 +134,9 @@ pub struct Editor {
     pending_picgo_uploads: HashMap<EntityId, usize>,
     /// Asset folder chosen for this unsaved document's image pastes.
     unsaved_image_assets_dir: Option<PathBuf>,
-    /// Desired native edited indicator, applied when a window is available.
-    pending_window_edited: bool,
-    /// Set when a reload should clear the platform's edited dot too.
-    pending_window_edited_clear: bool,
+    /// Desired native edited indicator applied at the next render frame;
+    /// `None` means nothing is queued.
+    pending_window_edited_state: Option<bool>,
     /// Whether the native title needs rebuilding from path and dirty state.
     pending_window_title_refresh: bool,
     /// Whether the current document has unsaved edits.
@@ -148,6 +147,10 @@ pub struct Editor {
     /// tell a real external edit apart from a timestamp change caused by our
     /// own save.
     document_disk_text: Option<String>,
+    /// Canonical `current_document_source` of a known-clean buffer, captured
+    /// when the buffer becomes clean (open, save, reload). `None` means
+    /// untitled or unknown; the dirty flag never demotes from it.
+    clean_baseline_text: Option<String>,
     /// Signature observed on the previous external-change poll.
     watched_document_signature: Option<FileSignature>,
     /// New disk contents waiting for the user's Reload / Keep choice because
@@ -615,12 +618,12 @@ impl Editor {
             image_paste_prompt_active: false,
             pending_picgo_uploads: HashMap::new(),
             unsaved_image_assets_dir: None,
-            pending_window_edited: false,
-            pending_window_edited_clear: false,
+            pending_window_edited_state: None,
             pending_window_title_refresh: false,
             document_dirty: false,
             file_path,
             document_disk_text,
+            clean_baseline_text: None,
             watched_document_signature: None,
             pending_external_reload: None,
             external_reload_prompt_active: false,
@@ -701,6 +704,12 @@ impl Editor {
         editor.pending_focus = editor.first_focusable_entity_id(cx);
         editor.active_entity_id = editor.pending_focus;
         editor.refresh_stable_document_snapshot(cx);
+        // A backed file opens clean against the canonical serialization of
+        // its loaded text. An untitled buffer has no baseline, so its first
+        // edit keeps it dirty and undo can never clear that.
+        if editor.file_path.is_some() {
+            editor.clean_baseline_text = Some(editor.last_stable_source_text.clone());
+        }
         editor.editor_settings_observer =
             Some(cx.observe_global::<crate::config::EditorSettings>(|_, cx| cx.notify()));
         editor

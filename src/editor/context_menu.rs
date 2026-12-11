@@ -492,6 +492,10 @@ impl Editor {
             self.focus_block(first_cell.entity_id());
         }
         self.mark_dirty(cx);
+        // The dialog insert bypasses a block Changed event, so refresh the
+        // stable snapshot and re-derive the dirty flag from the canonical
+        // baseline here instead.
+        self.finalize_pending_undo_capture(cx);
         self.request_active_block_scroll_into_view(cx);
         cx.notify();
     }

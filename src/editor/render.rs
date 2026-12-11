@@ -778,13 +778,8 @@ impl Editor {
 
     /// Applies a pending native window edited-state update.
     fn sync_window_edited_state(&mut self, window: &mut Window) {
-        if self.pending_window_edited {
-            self.pending_window_edited = false;
-            window.set_window_edited(true);
-        }
-        if self.pending_window_edited_clear {
-            self.pending_window_edited_clear = false;
-            window.set_window_edited(false);
+        if let Some(edited) = self.pending_window_edited_state.take() {
+            window.set_window_edited(edited);
         }
     }
 

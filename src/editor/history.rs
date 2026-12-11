@@ -1,6 +1,5 @@
 //! Undo history and selection snapshot restoration.
 
-use super::file_watch::normalized_markdown;
 use super::*;
 
 impl Editor {
@@ -153,37 +152,51 @@ impl Editor {
             return;
         }
 
-        let Some(pending) = self.pending_undo_capture.take() else {
-            self.refresh_stable_document_snapshot(cx);
-            return;
-        };
+        // Refresh once up front and reuse the materialized value below;
+        // `last_stable_source_text` is exactly the refreshed
+        // `current_document_source`, so no second serialization is needed.
+        self.refresh_stable_document_snapshot(cx);
 
-        let current_source = self.current_document_source(cx);
-        if current_source == pending.snapshot.source_text {
-            self.refresh_stable_document_snapshot(cx);
-            return;
-        }
+        if let Some(pending) = self.pending_undo_capture.take() {
+            if self.last_stable_source_text != pending.snapshot.source_text {
+                // A fresh edit invalidates any forward history available for redo.
+                self.redo_history.clear();
 
-        // A fresh edit invalidates any forward history available for redo.
-        self.redo_history.clear();
-
-        let should_merge = matches!(pending.snapshot.kind, UndoCaptureKind::CoalescibleText)
-            && self.undo_history.last().is_some_and(|entry| {
-                matches!(entry.kind, UndoCaptureKind::CoalescibleText)
-                    && pending
-                        .snapshot
-                        .timestamp
-                        .saturating_duration_since(entry.timestamp)
-                        <= Self::HISTORY_COALESCE_WINDOW
-            });
-        if !should_merge {
-            self.undo_history.push(pending.snapshot);
-            if self.undo_history.len() > Self::HISTORY_LIMIT {
-                let overflow = self.undo_history.len() - Self::HISTORY_LIMIT;
-                self.undo_history.drain(0..overflow);
+                let should_merge = matches!(
+                    pending.snapshot.kind,
+                    UndoCaptureKind::CoalescibleText
+                ) && self.undo_history.last().is_some_and(|entry| {
+                    matches!(entry.kind, UndoCaptureKind::CoalescibleText)
+                        && pending
+                            .snapshot
+                            .timestamp
+                            .saturating_duration_since(entry.timestamp)
+                            <= Self::HISTORY_COALESCE_WINDOW
+                });
+                if !should_merge {
+                    self.undo_history.push(pending.snapshot);
+                    if self.undo_history.len() > Self::HISTORY_LIMIT {
+                        let overflow = self.undo_history.len() - Self::HISTORY_LIMIT;
+                        self.undo_history.drain(0..overflow);
+                    }
+                }
             }
         }
-        self.refresh_stable_document_snapshot(cx);
+
+        // The dirty flag is derived from the refreshed snapshot, so the
+        // baseline sync runs exactly once per finalize.
+        self.sync_dirty_state_with_baseline(cx);
+    }
+
+    /// Derives `document_dirty` by comparing the refreshed
+    /// `last_stable_source_text` against the canonical clean baseline. A
+    /// `None` baseline (untitled or unknown) never demotes the dirty flag.
+    pub(super) fn sync_dirty_state_with_baseline(&mut self, cx: &mut Context<Self>) {
+        let Some(baseline) = self.clean_baseline_text.as_deref() else {
+            return;
+        };
+        let dirty = self.last_stable_source_text != baseline;
+        self.set_document_dirty(dirty, cx);
     }
 
     /// Restores a source-based selection in the active view mode.
@@ -423,8 +436,7 @@ impl Editor {
         self.restore_history_entry(&entry, cx);
         self.history_restore_in_progress = false;
         self.redo_history.push(current);
-        self.mark_dirty(cx);
-        self.sync_dirty_state_with_saved_document(cx);
+        self.sync_dirty_state_with_baseline(cx);
         self.sync_table_axis_visuals(cx);
         self.dismiss_contextual_overlays(cx);
         cx.notify();
@@ -444,34 +456,10 @@ impl Editor {
         self.restore_history_entry(&entry, cx);
         self.history_restore_in_progress = false;
         self.undo_history.push(current);
-        self.mark_dirty(cx);
-        self.sync_dirty_state_with_saved_document(cx);
+        self.sync_dirty_state_with_baseline(cx);
         self.sync_table_axis_visuals(cx);
         self.dismiss_contextual_overlays(cx);
         cx.notify();
     }
 
-    /// Clears the dirty marker when undo or redo restores the last-saved text.
-    ///
-    /// A save records the written text in `document_disk_text`; if history
-    /// navigation returns the document to exactly that text, the buffer is no
-    /// longer unsaved even though the last operation was an edit. Untitled
-    /// buffers have no disk text and therefore stay dirty.
-    fn sync_dirty_state_with_saved_document(&mut self, cx: &mut Context<Self>) {
-        if !self.document_dirty {
-            return;
-        }
-        let Some(disk_text) = self.document_disk_text.as_deref() else {
-            return;
-        };
-        if normalized_markdown(&self.serialized_document_text(cx)) != disk_text {
-            return;
-        }
-
-        self.document_dirty = false;
-        self.pending_window_edited = false;
-        self.pending_window_edited_clear = true;
-        self.pending_window_title_refresh = true;
-        cx.notify();
-    }
 }
