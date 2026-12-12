@@ -6,6 +6,7 @@ use gpui::*;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::theme::ThemeManager;
+use crate::components::actions::{MoveLeft, MoveRight, SelectLeft, SelectRight};
 
 /// Fixed outer height of a settings input, in pixels.
 const SINGLE_LINE_INPUT_HEIGHT: f32 = 36.0;
@@ -14,6 +15,20 @@ const FADE_GRAPHEME_COUNT: usize = 4;
 
 /// Emitted after the field's stored value is replaced.
 pub(crate) struct InputChanged;
+
+/// Registers key bindings so a focused field handles its own navigation keys
+/// under the `"SingleLineInput"` key context instead of letting global or
+/// context-less bindings (for example a user remap of a bare arrow key) consume
+/// the keystroke before `on_key_down` runs. Context-scoped bindings rank above
+/// context-less ones, so the field keeps bare and shift arrows.
+pub(crate) fn install_keybindings(cx: &mut App) {
+    cx.bind_keys(vec![
+        KeyBinding::new("left", MoveLeft, Some("SingleLineInput")),
+        KeyBinding::new("right", MoveRight, Some("SingleLineInput")),
+        KeyBinding::new("shift-left", SelectLeft, Some("SingleLineInput")),
+        KeyBinding::new("shift-right", SelectRight, Some("SingleLineInput")),
+    ]);
+}
 
 /// Controls how unfocused input text is presented when it exceeds the field.
 /// Focused fields always use a clipped, cursor-following viewport so editing
@@ -129,6 +144,20 @@ impl SingleLineInput {
         } else {
             self.selection.end
         }
+    }
+    /// Returns the field's focus target for external focus management.
+    pub(crate) fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+    /// Test-only view of the caret (active selection endpoint) as a UTF-8 offset.
+    #[cfg(test)]
+    pub(crate) fn caret(&self) -> usize {
+        self.cursor()
+    }
+    /// Test-only view of the ordered selection as a UTF-8 byte range.
+    #[cfg(test)]
+    pub(crate) fn selection(&self) -> Range<usize> {
+        self.selection.clone()
     }
     /// Finds the preceding grapheme boundary in source text.
     fn previous(&self, offset: usize) -> usize {
@@ -274,6 +303,34 @@ impl SingleLineInput {
             _ => return,
         }
         cx.stop_propagation();
+    }
+    /// Moves the caret one grapheme left via the `MoveLeft` key binding.
+    fn on_move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let p = if self.selection.is_empty() {
+            self.previous(self.cursor())
+        } else {
+            self.selection.start
+        };
+        self.move_to(p, cx);
+    }
+    /// Moves the caret one grapheme right via the `MoveRight` key binding.
+    fn on_move_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
+        let p = if self.selection.is_empty() {
+            self.next(self.cursor())
+        } else {
+            self.selection.end
+        };
+        self.move_to(p, cx);
+    }
+    /// Extends the selection one grapheme left via the `SelectLeft` binding.
+    fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let p = self.previous(self.cursor());
+        self.select_to(p, cx);
+    }
+    /// Extends the selection one grapheme right via the `SelectRight` binding.
+    fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        let p = self.next(self.cursor());
+        self.select_to(p, cx);
     }
     /// Copies the selected source text, if any.
     fn copy(&self, cx: &mut App) {
@@ -480,6 +537,10 @@ impl Render for SingleLineInput {
             .text_size(px(t.dialog_body_size))
             .cursor_text()
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::on_move_left))
+            .on_action(cx.listener(Self::on_move_right))
+            .on_action(cx.listener(Self::on_select_left))
+            .on_action(cx.listener(Self::on_select_right))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

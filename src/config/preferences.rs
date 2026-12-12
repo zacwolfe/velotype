@@ -3415,6 +3415,7 @@ impl PreferencesWindow {
         cx.clear_key_bindings();
         install_keybindings(cx, &preferences.keybindings);
         bind_preferences_keys(cx);
+        crate::components::single_line_input::install_keybindings(cx);
         crate::app_menu::install_menus(cx);
         cx.update_global::<EditorSettings, _>(|settings, _cx| {
             settings.status_bar_settings.status_bar_enabled = preferences.status_bar.enabled;
@@ -5385,6 +5386,7 @@ fn open_preferences_window_with_state(
         .expect("newly opened preferences window should be updateable");
 
     bind_preferences_keys(cx);
+    crate::components::single_line_input::install_keybindings(cx);
 
     handle
 }
@@ -7485,6 +7487,98 @@ mod tests {
                 );
             })
             .expect("preferences window should expose live font validation");
+    }
+
+    /// Regression: a focused `SingleLineInput` must handle bare arrow keys so
+    /// the caret moves inside the field. The preferences window reserves the
+    /// bare `left`/`right`/`up`/`down` keys as `NoAction` under the
+    /// `"Preferences"` key context for its own navigation; that reservation
+    /// must not swallow the arrows once a text field inside the window holds
+    /// focus. Shift+arrows still extend the selection.
+    #[gpui::test]
+    async fn font_input_bare_arrows_move_the_caret(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        // Mirror the real threat the preferences reservation defends against:
+        // a global (contextless) user keybinding that shadows a bare arrow.
+        cx.update(|cx| {
+            let mut keybindings = std::collections::BTreeMap::new();
+            keybindings.insert(
+                "select_next_window".to_string(),
+                vec!["right".to_string()],
+            );
+            cx.on_action(|_: &crate::components::SelectNextWindow, _| {});
+            crate::components::install_keybindings(cx, &keybindings);
+        });
+        let handle = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        let input = handle
+            .update(cx, |preferences, _window, _cx| {
+                preferences.body_font_input.clone()
+            })
+            .expect("preferences window should be updateable");
+        input.update(cx, |input, cx| input.set_value("Arial", cx));
+        cx.run_until_parked();
+
+        // Render the Theme page that hosts the Body Font field, then focus it.
+        handle
+            .update(cx, |preferences, window, cx| {
+                preferences.enter_nav(PreferencesNav::Theme, window, cx);
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, handle);
+        handle
+            .update(cx, |preferences, window, cx| {
+                let focus = preferences.body_font_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+
+        // The caret starts at the end of "Arial".
+        assert_eq!(
+            input.update(cx, |input, _| input.caret()),
+            5,
+            "caret should start at the end of the value"
+        );
+
+        // Bare Left moves the caret back one grapheme.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("left").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            input.update(cx, |input, _| input.caret()),
+            4,
+            "bare left should move the caret back one grapheme"
+        );
+
+        // Bare Right advances the caret one grapheme.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("right").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            input.update(cx, |input, _| input.caret()),
+            5,
+            "bare right should advance the caret one grapheme"
+        );
+
+        // Shift+Right extends the selection instead of just moving the caret.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("left").unwrap());
+        cx.run_until_parked();
+        cx.dispatch_keystroke(
+            handle.into(),
+            Keystroke::parse("shift-right").unwrap(),
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            input.update(cx, |input, _| input.selection()),
+            4..5,
+            "shift+right should extend the selection by one grapheme"
+        );
     }
 
     #[gpui::test]
