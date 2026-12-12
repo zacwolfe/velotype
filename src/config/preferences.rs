@@ -3414,6 +3414,7 @@ impl PreferencesWindow {
         }
         cx.clear_key_bindings();
         install_keybindings(cx, &preferences.keybindings);
+        bind_preferences_keys(cx);
         crate::app_menu::install_menus(cx);
         cx.update_global::<EditorSettings, _>(|settings, _cx| {
             settings.status_bar_settings.status_bar_enabled = preferences.status_bar.enabled;
@@ -5383,7 +5384,44 @@ fn open_preferences_window_with_state(
         })
         .expect("newly opened preferences window should be updateable");
 
+    bind_preferences_keys(cx);
+
     handle
+}
+
+/// Reserves the keys the preferences window itself needs before any global
+/// user keybinding can swallow them.
+///
+/// GPUI dispatches keymap bindings before an element's `on_key_down` listener
+/// runs, and a binding whose action is handled consumes the keystroke even
+/// while the preferences window is focused. The persisted user overrides are
+/// installed globally (no context) by `install_keybindings`, so a remapped
+/// bare arrow key would otherwise eat nav before the window's listener sees
+/// it. Binding these keys to `NoAction` under the `"Preferences"` key context
+/// outranks the global bindings and keeps the keys for the window's own
+/// navigation and shortcut recorder. This must run after every
+/// `install_keybindings` call: `bind_keys` appends, and a later global install
+/// would re-shadow the reserved keys.
+fn bind_preferences_keys(cx: &mut App) {
+    let reserved = [
+        "tab",
+        "shift-tab",
+        "left",
+        "right",
+        "up",
+        "down",
+        "space",
+        "enter",
+        "escape",
+        "cmd-s",
+        "ctrl-s",
+    ];
+    cx.bind_keys(
+        reserved
+            .into_iter()
+            .map(|key| KeyBinding::new(key, gpui::NoAction, Some("Preferences")))
+            .collect::<Vec<_>>(),
+    );
 }
 
 /// Opens a new preferences window using persisted settings and current global catalogs.
@@ -6611,6 +6649,74 @@ mod tests {
                 "right arrow should move focus off the category list on the {page:?} page"
             );
         }
+    }
+
+    /// Regression: a global user keybinding that shadows a bare key (e.g.
+    /// `select_next_window = ["right"]`) must not swallow the bare keys the
+    /// preferences window handles itself. gpui dispatches keymap bindings
+    /// before element listeners, so without the `Some("Preferences")`
+    /// `NoAction` reservation the global action fires and focus stays on the
+    /// category list.
+    #[gpui::test]
+    async fn prefs_nav_bare_right_survives_global_user_keybinding(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        cx.update(|cx| {
+            let mut keybindings = std::collections::BTreeMap::new();
+            keybindings.insert(
+                "select_next_window".to_string(),
+                vec!["right".to_string()],
+            );
+            cx.on_action(|_: &crate::components::SelectNextWindow, _| {});
+            crate::components::install_keybindings(cx, &keybindings);
+        });
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        // The global `right` binding must not win: a bare right from the
+        // category list enters the Settings page without changing the nav
+        // selection.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+        cx.run_until_parked();
+        assert_eq!(nav_of(cx, window), PreferencesNav::Settings);
+        let key = focused_stop_key(cx, window).unwrap_or_else(|| {
+            panic!(
+                "a bare right should enter the Settings page even when a global user keybinding shadows `right`"
+            )
+        });
+        assert!(
+            matches!(
+                stop_region(cx, window, &key),
+                Some(ScrollRegion::Page(PreferencesNav::Settings))
+            ),
+            "the focused stop {key} should belong to the Settings page, got {:?}",
+            stop_region(cx, window, &key)
+        );
+
+        // The same must hold on the Shortcuts page, whose stops are the
+        // shortcut record/reset buttons.
+        focus_page_from_list(cx, window, 6);
+        assert_eq!(nav_of(cx, window), PreferencesNav::Shortcuts);
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some("prefs-tab-shortcut-0-record"),
+            "a bare right on the Shortcuts page should land on the first record button"
+        );
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some("prefs-tab-shortcut-0-reset"),
+            "the next bare right should land on the first reset button"
+        );
     }
 
     /// Reports 2 and 3: focus must never strand inside a page. Tab cycles
