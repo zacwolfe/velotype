@@ -2321,7 +2321,10 @@ impl PreferencesWindow {
     }
 
     /// Moves keyboard focus sequentially through the registered tab stops, in
-    /// render order, wrapping at both ends. `forward` false retreats. Only stops
+    /// render order. Forward movement wraps at the last stop; backward
+    /// movement from the page's first stop releases focus back to the category
+    /// list instead of wrapping, so every page can always be exited with Tab
+    /// and shift-Tab. `forward` false retreats. Only stops
     /// that are both registered (`tab_handles`) and currently painted
     /// (`tab_stops`) are traversed, so a page only visits its own widgets and
     /// every destination has recorded bounds for `reveal_tab`. With no focused
@@ -2348,6 +2351,13 @@ impl PreferencesWindow {
             .and_then(|focused| keys.iter().position(|key| key == focused))
         {
             Some(pos) if forward => (pos + 1) % keys.len(),
+            Some(0) => {
+                // Backing off the page's first stop releases focus to the
+                // category list instead of wrapping into the last stop, so
+                // shift-Tab can always leave a page.
+                self.focus_category_list(window, cx);
+                return true;
+            }
             Some(pos) => (pos + keys.len() - 1) % keys.len(),
             None if forward => 0,
             None => keys.len() - 1,
@@ -3042,9 +3052,15 @@ impl PreferencesWindow {
 
         if let Some(direction) = FocusDirection::from_key(event.keystroke.key.as_str()) {
             if self.focused_tab_key(window).is_some() {
-                if !self.move_tab_focus(direction, window, cx)
-                    && direction == FocusDirection::Left
-                {
+                let moved = self.move_tab_focus(direction, window, cx);
+                if std::env::var("VELOTYPE_PREFS_KEY_TRACE").is_ok() {
+                    eprintln!(
+                        "[prefs-key-trace] arrow {direction:?} focused={:?} moved={moved} stops={}",
+                        self.focused_tab_key(window),
+                        self.tab_stops.borrow().len()
+                    );
+                }
+                if !moved && direction == FocusDirection::Left {
                     self.focus_category_list(window, cx);
                 }
                 cx.stop_propagation();
@@ -6487,6 +6503,359 @@ mod tests {
             id: "velotype".into(),
             name: "Velotype".into(),
         }]
+    }
+
+    /// Reads the scroll region recorded for a painted tab stop.
+    fn stop_region(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        key: &str,
+    ) -> Option<ScrollRegion> {
+        window
+            .update(cx, |view, _, _| {
+                view.tab_stops.borrow().get(key).and_then(|stop| stop.region)
+            })
+            .expect("preferences window should be updateable")
+    }
+
+    /// Reads the current category-page selection.
+    fn nav_of(cx: &mut TestAppContext, window: WindowHandle<PreferencesWindow>) -> PreferencesNav {
+        window
+            .read_with(cx, |view, _| view.nav)
+            .expect("preferences window should be readable")
+    }
+
+    /// Reads the key of the tab stop currently holding focus. Unlike
+    /// `focused_key`, this also sees dynamically registered stops such as the
+    /// shortcut record/reset buttons, which are absent from `TAB_KEYS`.
+    fn focused_stop_key(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+    ) -> Option<String> {
+        window
+            .update(cx, |view, window, _cx| view.focused_tab_key(window))
+            .expect("preferences window should be updateable")
+    }
+
+    /// Re-anchors focus on the category list and walks down to the page that
+    /// sits `steps` entries into the navigation order, then redraws so the
+    /// page's tab stops are painted.
+    fn focus_page_from_list(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        steps: usize,
+    ) {
+        window
+            .update(cx, |view, window, cx| {
+                view.enter_nav(PreferencesNav::Settings, window, cx);
+                window.focus(&view.focus_handle, cx);
+            })
+            .expect("preferences window should be updateable");
+        for _ in 0..steps {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+        }
+        redraw_preferences(cx, window);
+    }
+
+    /// Report 1: right arrow must move focus from the category list into the
+    /// right-hand page on every page, onto a target owned by that page.
+    #[gpui::test]
+    async fn prefs_nav_right_arrow_enters_every_page(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        let order = PreferencesWindow::nav_order();
+        for (steps, page) in order.iter().enumerate() {
+            if steps == 0 {
+                // Settings is the initial page with the list focused.
+                assert!(
+                    window
+                        .update(cx, |view, window, _cx| view.focus_handle.is_focused(window))
+                        .expect("preferences window should be updateable"),
+                    "the category list should hold focus before entering the page"
+                );
+            } else {
+                focus_page_from_list(cx, window, steps);
+            }
+            assert_eq!(nav_of(cx, window), *page);
+
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+            cx.run_until_parked();
+
+            let focused = focused_stop_key(cx, window);
+            let Some(key) = focused else {
+                panic!(
+                    "right arrow from the category list should enter the {page:?} page, but focus stayed on the list"
+                );
+            };
+            assert!(
+                matches!(stop_region(cx, window, &key), Some(ScrollRegion::Page(nav)) if nav == *page),
+                "focused target {key} on the {page:?} page has region {:?}",
+                stop_region(cx, window, &key)
+            );
+            assert!(
+                !window
+                    .update(cx, |view, window, _cx| view
+                        .focus_handle
+                        .is_focused(window))
+                    .expect("preferences window should be updateable"),
+                "right arrow should move focus off the category list on the {page:?} page"
+            );
+        }
+    }
+
+    /// Reports 2 and 3: focus must never strand inside a page. Tab cycles
+    /// within the page without dropping focus, and both shift-tab from the
+    /// page's first stop and left at the page's left edge release focus back
+    /// to the category list.
+    #[gpui::test]
+    async fn prefs_nav_focus_never_strands_and_releases_to_list(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        let order = PreferencesWindow::nav_order();
+        for (steps, page) in order.iter().enumerate() {
+            focus_page_from_list(cx, window, steps);
+            assert_eq!(nav_of(cx, window), *page);
+
+            // Tab enters the page and cycles over every painted stop without
+            // ever dropping focus.
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+            cx.run_until_parked();
+            let first = focused_stop_key(cx, window).unwrap_or_else(|| {
+                panic!("tab should enter the {page:?} page, but focus stayed on the list")
+            });
+            let total = window
+                .update(cx, |view, _, _| view.tab_stops.borrow().len())
+                .expect("preferences window should be updateable");
+            assert!(total > 0, "the {page:?} page should paint tab stops");
+            for round in 1..total {
+                cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+                cx.run_until_parked();
+                let key = focused_stop_key(cx, window);
+                assert!(
+                    key.is_some(),
+                    "tabbing within the {page:?} page stranded focus after {} of {total} stops (from {first})",
+                    round
+                );
+            }
+
+            // Shift-tab from the page's first stop releases focus back to the
+            // category list instead of wrapping inside the page.
+            // Walk backwards to the first stop first: from a fresh entry we are
+            // on it already, so re-enter the page and press shift-tab once.
+            focus_page_from_list(cx, window, steps);
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+            cx.run_until_parked();
+            assert_eq!(
+                focused_stop_key(cx, window).as_deref(),
+                Some(first.as_str()),
+                "re-entering the {page:?} page should focus its first stop"
+            );
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("shift-tab").unwrap());
+            cx.run_until_parked();
+            assert!(
+                !focused_stop_key(cx, window).is_some()
+                    && window
+                        .update(cx, |view, window, _cx| view
+                            .focus_handle
+                            .is_focused(window))
+                        .expect("preferences window should be updateable"),
+                "shift-tab from the first stop of the {page:?} page should release focus to the category list"
+            );
+
+            // Left at the page's left edge also releases focus to the list.
+            // Tab order is not geometric order, so after entering the page we
+            // may be on a non-leftmost stop; each left press moves strictly
+            // leftward, so walking left at most `total + 1` times must release
+            // focus to the list without ever stranding it.
+            focus_page_from_list(cx, window, steps);
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+            cx.run_until_parked();
+            for press in 1..=total + 1 {
+                cx.dispatch_keystroke(window.into(), Keystroke::parse("left").unwrap());
+                cx.run_until_parked();
+                let released = focused_stop_key(cx, window).is_none();
+                assert!(
+                    released || press <= total,
+                    "left from the {page:?} page never released focus to the list after {press} presses"
+                );
+                if released {
+                    break;
+                }
+            }
+            assert!(
+                focused_stop_key(cx, window).is_none()
+                    && window
+                        .update(cx, |view, window, _cx| view
+                            .focus_handle
+                            .is_focused(window))
+                        .expect("preferences window should be updateable"),
+                "left at the left edge of the {page:?} page should release focus to the category list"
+            );
+        }
+    }
+
+    /// Report 4: on the shortcuts page, left/right must move focus between the
+    /// record and reset buttons of a row.
+    #[gpui::test]
+    async fn prefs_nav_shortcuts_left_right_moves_between_record_and_reset(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        // Settings -> ... -> Shortcuts is six steps down the navigation order.
+        focus_page_from_list(cx, window, 6);
+        assert_eq!(nav_of(cx, window), PreferencesNav::Shortcuts);
+
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some("prefs-tab-shortcut-0-record")
+        );
+        assert_eq!(
+            stop_region(cx, window, "prefs-tab-shortcut-0-record"),
+            Some(ScrollRegion::Page(PreferencesNav::Shortcuts))
+        );
+
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some("prefs-tab-shortcut-0-reset"),
+            "right arrow should move from record to reset on the same row"
+        );
+
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("left").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some("prefs-tab-shortcut-0-record"),
+            "left arrow should move back from reset to record on the same row"
+        );
+    }
+
+    /// Report 5: a focused switch must activate on Space and Enter. Covers the
+    /// settings auto-updates switch and both sidebar visibility switches.
+    #[gpui::test]
+    async fn prefs_nav_space_and_enter_activate_focused_widgets(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        // Settings page: the auto-updates switch toggles with Space and Enter.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some("prefs-tab-auto-updates")
+        );
+        let before = window
+            .read_with(cx, |view, _| view.auto_download_updates)
+            .expect("preferences window should be readable");
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("space").unwrap());
+        cx.run_until_parked();
+        let after = window
+            .read_with(cx, |view, _| view.auto_download_updates)
+            .expect("preferences window should be readable");
+        assert_eq!(
+            after, !before,
+            "space should toggle the focused auto-updates switch"
+        );
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("enter").unwrap());
+        cx.run_until_parked();
+        let restored = window
+            .read_with(cx, |view, _| view.auto_download_updates)
+            .expect("preferences window should be readable");
+        assert_eq!(
+            restored, before,
+            "enter should toggle the focused auto-updates switch back"
+        );
+        assert_eq!(
+            nav_of(cx, window),
+            PreferencesNav::Settings,
+            "activating a widget must not change the page"
+        );
+
+        // Sidebar page: both visibility switches toggle with Space and Enter.
+        focus_page_from_list(cx, window, 5);
+        assert_eq!(nav_of(cx, window), PreferencesNav::Sidebar);
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+        cx.run_until_parked();
+        let key = focused_stop_key(cx, window)
+            .expect("tab should enter the sidebar page");
+        assert!(
+            key == "prefs-tab-sidebar-files-visible" || key == "prefs-tab-sidebar-outline-visible",
+            "expected a sidebar switch, got {key}"
+        );
+        let toggle = |view: &PreferencesWindow| {
+            if key == "prefs-tab-sidebar-files-visible" {
+                view.files_visible
+            } else {
+                view.outline_visible
+            }
+        };
+        let before = window
+            .read_with(cx, |view, _| toggle(view))
+            .expect("preferences window should be readable");
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("space").unwrap());
+        cx.run_until_parked();
+        let after = window
+            .read_with(cx, |view, _| toggle(view))
+            .expect("preferences window should be readable");
+        assert_eq!(
+            after, !before,
+            "space should toggle the focused {key} switch"
+        );
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("enter").unwrap());
+        cx.run_until_parked();
+        let restored = window
+            .read_with(cx, |view, _| toggle(view))
+            .expect("preferences window should be readable");
+        assert_eq!(
+            restored, before,
+            "enter should toggle the focused {key} switch back"
+        );
+        assert_eq!(
+            nav_of(cx, window),
+            PreferencesNav::Sidebar,
+            "activating a widget must not change the page"
+        );
     }
 
     #[test]
