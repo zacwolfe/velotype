@@ -2064,12 +2064,10 @@ impl PreferencesWindow {
                 *handle = input.read(cx).focus_handle(cx).tab_stop(true);
             }
         }
-        if image_paste_behavior == ImagePasteBehavior::UsePicGo {
-            tab_handles.insert(
-                "prefs-tab-image-picgo-url".to_string(),
-                picgo_server_input.read(cx).focus_handle(cx).tab_stop(true),
-            );
-        }
+        tab_handles.insert(
+            "prefs-tab-image-picgo-url".to_string(),
+            picgo_server_input.read(cx).focus_handle(cx).tab_stop(true),
+        );
         Self {
             nav: PreferencesNav::Settings,
             startup_open,
@@ -4069,10 +4067,15 @@ impl PreferencesWindow {
                 PicGoStatus::Unavailable => &strings.preferences_picgo_unavailable,
             };
             content = content
-                .child(self.labeled_row(
-                    &strings.preferences_picgo_server_url,
-                    self.picgo_server_input.clone(),
+                .child(self.field_tab_target(
+                    "prefs-tab-image-picgo-url",
+                    window,
                     theme,
+                    self.labeled_row(
+                        &strings.preferences_picgo_server_url,
+                        self.picgo_server_input.clone(),
+                        theme,
+                    ),
                 ))
                 .child(
                     div()
@@ -5565,7 +5568,7 @@ mod tests {
             "prefs-tab-sidebar-files-visible",
             "prefs-tab-sidebar-outline-visible",
         ];
-        const SHORTCUTS: [&str; 2] = ["prefs-tab-shortcut-0", "prefs-tab-shortcut-1"];
+        const SHORTCUTS: [&str; 2] = ["prefs-tab-shortcut-0-record", "prefs-tab-shortcut-0-reset"];
         const STATUS_BAR: [&str; 2] = [
             "prefs-tab-statusbar-enabled",
             "prefs-tab-statusbar-word-count",
@@ -5739,7 +5742,7 @@ mod tests {
     async fn f9_preferences_tab_during_shortcut_recording_does_not_move_focus(
         cx: &mut TestAppContext,
     ) {
-        const SHORTCUTS: [&str; 2] = ["prefs-tab-shortcut-0", "prefs-tab-shortcut-1"];
+        const SHORTCUTS: [&str; 2] = ["prefs-tab-shortcut-0-record", "prefs-tab-shortcut-0-reset"];
 
         init_preferences_test_app(cx);
         let window = cx.update(|cx| {
@@ -7423,13 +7426,15 @@ mod tests {
         cx.run_until_parked();
         redraw_preferences(cx, window);
         let shortcut_keys: Vec<String> = (0..40)
-            .map(|index| format!("prefs-tab-shortcut-{index}"))
+            .flat_map(|index| {
+                ["record", "reset"].map(|suffix| format!("prefs-tab-shortcut-{index}-{suffix}"))
+            })
             .collect();
         let shortcut_key_refs: Vec<&str> =
             shortcut_keys.iter().map(String::as_str).collect();
         assert_eq!(
             focused_key(cx, window, &shortcut_key_refs).as_deref(),
-            Some("prefs-tab-shortcut-0")
+            Some("prefs-tab-shortcut-0-record")
         );
 
         let handle = window
