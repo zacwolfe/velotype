@@ -2047,7 +2047,11 @@ impl PreferencesWindow {
         }
         for index in 0..crate::components::shortcut_definitions().len() {
             tab_handles.insert(
-                format!("prefs-tab-shortcut-{index}"),
+                format!("prefs-tab-shortcut-{index}-record"),
+                cx.focus_handle().tab_stop(true),
+            );
+            tab_handles.insert(
+                format!("prefs-tab-shortcut-{index}-reset"),
                 cx.focus_handle().tab_stop(true),
             );
         }
@@ -2059,6 +2063,12 @@ impl PreferencesWindow {
             if let Some(handle) = tab_handles.get_mut(key) {
                 *handle = input.read(cx).focus_handle(cx).tab_stop(true);
             }
+        }
+        if image_paste_behavior == ImagePasteBehavior::UsePicGo {
+            tab_handles.insert(
+                "prefs-tab-image-picgo-url".to_string(),
+                picgo_server_input.read(cx).focus_handle(cx).tab_stop(true),
+            );
         }
         Self {
             nav: PreferencesNav::Settings,
@@ -2236,14 +2246,69 @@ impl PreferencesWindow {
     /// Visible tab targets in render order, used as a deterministic fallback
     /// when bounds alone cannot pick a destination.
     fn ordered_tab_keys(&self) -> Vec<String> {
-        TAB_KEYS
-            .iter()
-            .map(|key| key.to_string())
-            .chain(
-                (0..shortcut_definitions().len())
-                    .map(|index| format!("prefs-tab-shortcut-{index}")),
-            )
-            .collect()
+        let mut keys: Vec<String> = TAB_KEYS.iter().map(|key| key.to_string()).collect();
+        if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
+            // The PicGo URL input renders ahead of the paste-action dropdown on
+            // the image page, so its stop belongs there in render order.
+            let key = "prefs-tab-image-picgo-url".to_string();
+            match keys
+                .iter()
+                .position(|existing| existing == "prefs-tab-image-paste-action")
+            {
+                Some(pos) => keys.insert(pos, key),
+                None => keys.push(key),
+            }
+        }
+        keys.extend(
+            (0..shortcut_definitions().len()).flat_map(|index| {
+                [
+                    format!("prefs-tab-shortcut-{index}-record"),
+                    format!("prefs-tab-shortcut-{index}-reset"),
+                ]
+            }),
+        );
+        keys
+    }
+
+    /// Moves keyboard focus sequentially through the registered tab stops, in
+    /// render order, wrapping at both ends. `forward` false retreats. Only stops
+    /// that are both registered (`tab_handles`) and currently painted
+    /// (`tab_stops`) are traversed, so a page only visits its own widgets and
+    /// every destination has recorded bounds for `reveal_tab`. With no focused
+    /// stop, forward starts at the first key and backward at the last.
+    fn move_tab_sequential(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let stops = self.tab_stops.borrow();
+        let keys: Vec<String> = self
+            .ordered_tab_keys()
+            .into_iter()
+            .filter(|key| stops.contains_key(key) && self.tab_handles.contains_key(key))
+            .collect();
+        drop(stops);
+        if keys.is_empty() {
+            return false;
+        }
+        let next = match self
+            .focused_tab_key(window)
+            .as_deref()
+            .and_then(|focused| keys.iter().position(|key| key == focused))
+        {
+            Some(pos) if forward => (pos + 1) % keys.len(),
+            Some(pos) => (pos + keys.len() - 1) % keys.len(),
+            None if forward => 0,
+            None => keys.len() - 1,
+        };
+        let key = keys[next].clone();
+        let Some(handle) = self.tab_handle(&key) else {
+            return false;
+        };
+        window.focus(&handle, cx);
+        self.reveal_tab(&key);
+        true
     }
 
     /// Moves focus to the nearest tab target in `direction`, reporting whether
@@ -2588,11 +2653,22 @@ impl PreferencesWindow {
         };
         let click = ClickEvent::default();
         if let Some(rest) = key.strip_prefix("prefs-tab-shortcut-") {
-            if let Ok(index) = rest.parse::<usize>() {
-                if let Some(definition) = shortcut_definitions().get(index) {
-                    let command = definition.command;
-                    self.begin_recording_shortcut(command, &click, window, cx);
-                    return true;
+            if let Some((index_str, action)) = rest.rsplit_once('-') {
+                if let Ok(index) = index_str.parse::<usize>() {
+                    if let Some(definition) = shortcut_definitions().get(index) {
+                        let command = definition.command;
+                        match action {
+                            "record" => {
+                                self.begin_recording_shortcut(command, &click, window, cx);
+                                return true;
+                            }
+                            "reset" => {
+                                self.reset_shortcut(command, &click, window, cx);
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             return false;
@@ -2886,9 +2962,9 @@ impl PreferencesWindow {
                 return;
             }
             if event.keystroke.modifiers.shift {
-                window.focus_prev(cx);
+                self.move_tab_sequential(false, window, cx);
             } else {
-                window.focus_next(cx);
+                self.move_tab_sequential(true, window, cx);
             }
             cx.notify();
             cx.stop_propagation();
@@ -4424,34 +4500,36 @@ impl PreferencesWindow {
             }
         }
 
-        self.tab_target(
-            &format!("prefs-tab-shortcut-{}", index),
-            window,
-            theme,
-            div()
-                .w_full()
-                .min_h(px(42.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .rounded(px(d.menu_item_radius))
-                .bg(c.dialog_surface)
-                .child(
-                    div()
-                        .min_w(px(144.0))
-                        .text_size(px(t.dialog_body_size))
-                        .text_color(c.dialog_body)
-                        .child(label),
-                )
-                .child(div().flex_1().child(chips))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.0))
-                        .child(Self::shortcut_action_button(
+        let record_key = format!("prefs-tab-shortcut-{index}-record");
+        let reset_key = format!("prefs-tab-shortcut-{index}-reset");
+        div()
+            .w_full()
+            .min_h(px(42.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .rounded(px(d.menu_item_radius))
+            .bg(c.dialog_surface)
+            .child(
+                div()
+                    .min_w(px(144.0))
+                    .text_size(px(t.dialog_body_size))
+                    .text_color(c.dialog_body)
+                    .child(label),
+            )
+            .child(div().flex_1().child(chips))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(self.tab_target(
+                        &record_key,
+                        window,
+                        theme,
+                        Self::shortcut_action_button(
                             ("preferences-shortcut-record", definition.command as u32),
                             strings.preferences_shortcut_record.clone(),
                             theme,
@@ -4459,8 +4537,13 @@ impl PreferencesWindow {
                                 this.begin_recording_shortcut(command, event, window, cx)
                             },
                             cx,
-                        ))
-                        .child(Self::shortcut_action_button(
+                        ),
+                    ))
+                    .child(self.tab_target(
+                        &reset_key,
+                        window,
+                        theme,
+                        Self::shortcut_action_button(
                             ("preferences-shortcut-reset", definition.command as u32),
                             strings.preferences_shortcut_reset.clone(),
                             theme,
@@ -4468,9 +4551,9 @@ impl PreferencesWindow {
                                 this.reset_shortcut(command, event, window, cx)
                             },
                             cx,
-                        )),
-                ),
-        )
+                        ),
+                    )),
+            )
     }
 
     /// Renders categorized shortcut rows and the current validation error.
