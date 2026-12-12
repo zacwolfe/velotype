@@ -621,6 +621,7 @@ impl Editor {
         cx.notify();
     }
 
+    #[cfg(test)]
     fn workspace_section_is_usable(&self, section: WorkspaceSection) -> bool {
         match section {
             WorkspaceSection::Files => {
@@ -636,14 +637,35 @@ impl Editor {
         }
     }
 
+    /// A section may hold keyboard focus even while collapsed: its title bar is
+    /// focusable, highlightable, and Space/Enter-expandable. "Has content" still
+    /// applies, so a section with nothing to show never traps focus.
+    fn workspace_section_is_focusable(&self, section: WorkspaceSection) -> bool {
+        match section {
+            WorkspaceSection::Files => {
+                self.workspace.files_visible && self.workspace.file_tree.is_some()
+            }
+            WorkspaceSection::Outline => {
+                self.workspace.outline_visible && !self.workspace.outline_tree.is_empty()
+            }
+        }
+    }
+
+    fn workspace_section_is_open(&self, section: WorkspaceSection) -> bool {
+        match section {
+            WorkspaceSection::Files => self.workspace.files_section_open,
+            WorkspaceSection::Outline => self.workspace.outline_section_open,
+        }
+    }
+
     fn workspace_active_section(&self) -> Option<WorkspaceSection> {
         self.workspace
             .keyboard_section
-            .filter(|section| self.workspace_section_is_usable(*section))
+            .filter(|section| self.workspace_section_is_focusable(*section))
             .or_else(|| {
                 [WorkspaceSection::Files, WorkspaceSection::Outline]
                     .into_iter()
-                    .find(|section| self.workspace_section_is_usable(*section))
+                    .find(|section| self.workspace_section_is_focusable(*section))
             })
     }
 
@@ -786,6 +808,19 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.workspace.keyboard_section = Some(section);
+        // A collapsed section has no row cursor to place; the title bar itself
+        // carries the highlight, and expanding installs a fresh cursor.
+        if self.workspace_section_is_open(section) {
+            self.ensure_workspace_section_cursor(section);
+        }
+        window.focus(&self.workspace_focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Ensures the section's keyboard cursor points at a row that still exists,
+    /// falling back to the default cursor. Only called for open sections; a
+    /// collapse never clears an existing cursor.
+    fn ensure_workspace_section_cursor(&mut self, section: WorkspaceSection) {
         if self.workspace_keyboard_node(section).is_none()
             || !self
                 .workspace_visible_rows(section)
@@ -797,8 +832,6 @@ impl Editor {
                 self.set_workspace_keyboard_node(section, cursor);
             }
         }
-        window.focus(&self.workspace_focus_handle, cx);
-        cx.notify();
     }
 
     /// Keeps the sidebar keyboard cursor focused after an action that would
@@ -843,10 +876,10 @@ impl Editor {
         self.sync_workspace_models(cx);
 
         let mut sections = Vec::new();
-        if self.workspace_section_is_usable(WorkspaceSection::Files) {
+        if self.workspace_section_is_focusable(WorkspaceSection::Files) {
             sections.push(WorkspaceSection::Files);
         }
-        if self.workspace_section_is_usable(WorkspaceSection::Outline) {
+        if self.workspace_section_is_focusable(WorkspaceSection::Outline) {
             sections.push(WorkspaceSection::Outline);
         }
 
@@ -890,6 +923,18 @@ impl Editor {
         let Some(section) = self.workspace_active_section() else {
             return false;
         };
+        // Focus sits on a collapsed title bar: Space/Enter expands it and stays
+        // on the title bar; the row cursor is installed for the next press.
+        if !self.workspace_section_is_open(section) {
+            self.toggle_workspace_section(section, cx);
+            if self.workspace_section_is_open(section) {
+                self.ensure_workspace_section_cursor(section);
+                self.scroll_workspace_cursor_into_view(section);
+            }
+            self.retain_workspace_keyboard_focus(window, cx);
+            cx.notify();
+            return true;
+        }
         let rows = self.workspace_visible_rows(section);
         let node_id = self
             .workspace_keyboard_node(section)
@@ -954,7 +999,7 @@ impl Editor {
         }
 
         let key = event.keystroke.key.as_str();
-        if key == "enter" {
+        if matches!(key, "enter" | "space") {
             if self.workspace_activate_cursor(window, cx) {
                 cx.stop_propagation();
             }
@@ -979,6 +1024,37 @@ impl Editor {
         let Some(section) = self.workspace_active_section() else {
             return false;
         };
+        if !self.workspace_section_is_open(section) {
+            // Collapsed section: up/down walk the focusable title bars; left
+            // and right have nothing to act on and must not fall through to
+            // row navigation.
+            let focusable: Vec<WorkspaceSection> =
+                [WorkspaceSection::Files, WorkspaceSection::Outline]
+                    .into_iter()
+                    .filter(|section| self.workspace_section_is_focusable(*section))
+                    .collect();
+            return match key {
+                "up" | "down" => {
+                    let Some(current) = focusable.iter().position(|s| *s == section) else {
+                        return false;
+                    };
+                    let step = if key == "down" { 1isize } else { -1 };
+                    let Ok(index) = usize::try_from(current as isize + step) else {
+                        return false;
+                    };
+                    let Some(target) = focusable.get(index) else {
+                        return false;
+                    };
+                    self.workspace.keyboard_section = Some(*target);
+                    if self.workspace_section_is_open(*target) {
+                        self.ensure_workspace_section_cursor(*target);
+                    }
+                    cx.notify();
+                    true
+                }
+                _ => false,
+            };
+        }
         let rows = self.workspace_visible_rows(section);
         if rows.is_empty() {
             return false;
@@ -1077,6 +1153,15 @@ impl Editor {
         self.scroll_workspace_cursor_into_view(section);
         cx.notify();
         true
+    }
+
+    /// True when the section's title bar (rather than one of its rows) carries
+    /// the keyboard focus: the section is the active one and either collapsed
+    /// or has no row cursor installed yet.
+    fn workspace_header_is_focused(&self, section: WorkspaceSection) -> bool {
+        self.workspace_active_section() == Some(section)
+            && (!self.workspace_section_is_open(section)
+                || self.workspace_cursor_row_index(section).is_none())
     }
 
     /// Flat index of the keyboard cursor within a section's visible rows.
@@ -1322,6 +1407,7 @@ impl Editor {
             WorkspaceSection::Outline => "workspace-section-outline",
         };
         let arrow = if is_open { "v" } else { ">" };
+        let header_focused = self.workspace_header_is_focused(section);
         let header_editor = editor.clone();
         let scroll_handle = match section {
             WorkspaceSection::Files => &self.workspace_files_scroll_handle,
@@ -1338,6 +1424,11 @@ impl Editor {
             .items_center()
             .gap(px(6.0))
             .cursor_pointer()
+            .bg(if header_focused {
+                c.selection
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.0)
+            })
             .hover(|this| this.bg(c.dialog_secondary_button_hover))
             .border_b(px(d.dialog_border_width))
             .border_color(c.dialog_border)
@@ -3195,6 +3286,232 @@ mod tests {
         });
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    async fn collapsed_files_title_bar_joins_focus_cycle(cx: &mut gpui::TestAppContext) {
+        init_editor_test_app(cx);
+        let root = std::env::temp_dir().join(format!(
+            "velotype-workspace-collapsed-cycle-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create dir");
+        let path = root.join("note.md");
+        fs::write(&path, "# Heading\n\nbody").expect("write md");
+
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            Editor::from_markdown(cx, "# Heading\n\nbody".to_string(), Some(path.clone()))
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_workspace_root_override(root.clone(), cx);
+            editor.toggle_workspace_drawer(window, cx);
+        });
+
+        editor.update_in(cx, |editor, window, cx| {
+            // Collapsing Files must leave its title bar focusable and
+            // highlightable, never trapping or dropping focus.
+            editor.toggle_workspace_section(WorkspaceSection::Files, cx);
+            assert!(!editor.workspace.files_section_open);
+            assert!(editor.workspace_section_is_focusable(WorkspaceSection::Files));
+            assert!(!editor.workspace_section_is_usable(WorkspaceSection::Files));
+            assert!(editor.workspace_header_is_focused(WorkspaceSection::Files));
+
+            // An existing row cursor survives the collapse even when the
+            // section is re-focused; a collapsed section never installs a row
+            // cursor.
+            editor.workspace.keyboard_file_node = Some(WORKSPACE_PARENT_NODE_ID.to_string());
+            editor.focus_workspace_section(WorkspaceSection::Files, window, cx);
+            assert!(editor.workspace_header_is_focused(WorkspaceSection::Files));
+            assert_eq!(
+                editor.workspace.keyboard_file_node.as_deref(),
+                Some(WORKSPACE_PARENT_NODE_ID)
+            );
+
+            // Focus starts on the collapsed Files title bar, so the cycle
+            // advances through Outline and the document, then wraps back to the
+            // collapsed Files title bar.
+            editor.cycle_workspace_focus(window, cx);
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Outline)
+            );
+            editor.cycle_workspace_focus(window, cx);
+            assert!(!editor.workspace_focus_handle.is_focused(window));
+            editor.cycle_workspace_focus(window, cx);
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Files)
+            );
+            assert!(editor.workspace_focus_handle.is_focused(window));
+            assert!(editor.workspace_header_is_focused(WorkspaceSection::Files));
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    async fn space_and_enter_toggle_the_focused_title_bar(cx: &mut gpui::TestAppContext) {
+        init_editor_test_app(cx);
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            Editor::from_markdown(cx, "# Alpha\n\n## Beta\n\nbody".to_string(), None)
+        });
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.sync_workspace_models(cx);
+            editor.focus_workspace_section(WorkspaceSection::Outline, window, cx);
+            // Collapse the section so focus sits on its title bar.
+            editor.toggle_workspace_section(WorkspaceSection::Outline, cx);
+            assert!(!editor.workspace.outline_section_open);
+            assert!(editor.workspace_header_is_focused(WorkspaceSection::Outline));
+
+            let press = |key: &str| gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).expect("valid keystroke"),
+                is_held: false,
+                prefer_character_input: false,
+            };
+
+            // Space on the focused title bar expands it and keeps focus there.
+            editor.on_workspace_key_down(&press("space"), window, cx);
+            assert!(editor.workspace.outline_section_open);
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Outline)
+            );
+            assert!(editor.workspace_focus_handle.is_focused(window));
+            let cursor_after_expand = editor.workspace.keyboard_outline_node.clone();
+            assert!(cursor_after_expand.is_some(), "expand installs a row cursor");
+            assert!(!editor.workspace_header_is_focused(WorkspaceSection::Outline));
+
+            // Collapsing again returns focus to the title bar; the installed
+            // cursor survives the collapse.
+            editor.toggle_workspace_section(WorkspaceSection::Outline, cx);
+            assert!(!editor.workspace.outline_section_open);
+            assert!(editor.workspace_header_is_focused(WorkspaceSection::Outline));
+            assert_eq!(
+                editor.workspace.keyboard_outline_node,
+                cursor_after_expand,
+                "collapse preserves the installed cursor"
+            );
+
+            // Enter on the focused title bar expands it, reusing the cursor.
+            editor.on_workspace_key_down(&press("enter"), window, cx);
+            assert!(editor.workspace.outline_section_open);
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Outline)
+            );
+            assert!(editor.workspace_focus_handle.is_focused(window));
+            assert_eq!(
+                editor.workspace.keyboard_outline_node,
+                cursor_after_expand,
+                "re-expand reuses the preserved cursor"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn arrow_keys_move_between_collapsed_title_bars(cx: &mut gpui::TestAppContext) {
+        init_editor_test_app(cx);
+        let root = std::env::temp_dir().join(format!(
+            "velotype-workspace-collapsed-arrows-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create dir");
+        let path = root.join("note.md");
+        fs::write(&path, "# Heading\n\nbody").expect("write md");
+
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            Editor::from_markdown(cx, "# Heading\n\nbody".to_string(), Some(path.clone()))
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_workspace_root_override(root.clone(), cx);
+            editor.toggle_workspace_drawer(window, cx);
+            // Both sections collapsed: only the title bars are focusable.
+            editor.toggle_workspace_section(WorkspaceSection::Files, cx);
+            editor.toggle_workspace_section(WorkspaceSection::Outline, cx);
+            editor.workspace.keyboard_section = None;
+        });
+
+        editor.update(cx, |editor, cx| {
+            // Down from no explicit focus lands on the first title bar's
+            // neighbour; neither collapsed section ever installs a row cursor.
+            assert!(editor.workspace_handle_navigation_key("down", cx));
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Outline)
+            );
+            assert!(editor.workspace.keyboard_outline_node.is_none());
+            assert!(editor.workspace.keyboard_file_node.is_none());
+
+            // No wrap past the last title bar.
+            assert!(!editor.workspace_handle_navigation_key("down", cx));
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Outline)
+            );
+
+            // Up walks back to Files, then stops at the first bar.
+            assert!(editor.workspace_handle_navigation_key("up", cx));
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Files)
+            );
+            assert!(!editor.workspace_handle_navigation_key("up", cx));
+
+            // Left/right have nothing to act on while collapsed.
+            assert!(!editor.workspace_handle_navigation_key("left", cx));
+            assert!(!editor.workspace_handle_navigation_key("right", cx));
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Files)
+            );
+        });
+
+        editor.update_in(cx, |editor, window, cx| {
+            // Moving onto an open title bar installs a row cursor for it.
+            editor.toggle_workspace_section(WorkspaceSection::Files, cx);
+            editor.focus_workspace_section(WorkspaceSection::Outline, window, cx);
+            assert!(editor.workspace_handle_navigation_key("up", cx));
+            assert_eq!(
+                editor.workspace.keyboard_section,
+                Some(WorkspaceSection::Files)
+            );
+            assert!(editor.workspace.keyboard_file_node.is_some());
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    async fn collapsed_section_stays_out_of_row_navigation(cx: &mut gpui::TestAppContext) {
+        init_editor_test_app(cx);
+        let (editor, cx) = cx.add_window_view(|_window, cx| {
+            Editor::from_markdown(cx, "# Alpha\n\nbody".to_string(), None)
+        });
+
+        editor.update(cx, |editor, cx| {
+            editor.sync_workspace_models(cx);
+            editor.workspace.outline_section_open = false;
+            editor.workspace.keyboard_section = Some(WorkspaceSection::Outline);
+            editor.workspace.keyboard_outline_node = Some("outline:0".to_string());
+
+            // Left/right must not fall through to row navigation for the
+            // collapsed section; the stale cursor is left untouched.
+            assert!(!editor.workspace_handle_navigation_key("left", cx));
+            assert!(!editor.workspace_handle_navigation_key("right", cx));
+            assert_eq!(
+                editor.workspace.keyboard_outline_node.as_deref(),
+                Some("outline:0")
+            );
+
+            // With no focusable section at all, every key is a no-op.
+            editor.workspace.files_visible = false;
+            editor.workspace.outline_visible = false;
+            for key in ["up", "down", "left", "right"] {
+                assert!(!editor.workspace_handle_navigation_key(key, cx));
+            }
+            assert!(editor.workspace.keyboard_outline_node.is_some());
+        });
     }
 
     #[gpui::test]

@@ -1667,6 +1667,10 @@ pub(crate) struct PreferencesWindow {
     /// Cleared every render so only targets on the visible page take part in
     /// directional focus movement.
     tab_bounds: Rc<RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
+    /// Scroll handles for each page's scrolling container, keyed by the div id
+    /// used in `render`. Created lazily on first `track_scroll` so the focused
+    /// tab can be scrolled into view after a click or arrow-key move.
+    page_scroll_handles: Rc<RefCell<std::collections::HashMap<&'static str, ScrollHandle>>>,
     /// Sets a config root for tests; production always leaves this None.
     config_dirs_override: Option<VelotypeConfigDirs>,
 }
@@ -1823,6 +1827,54 @@ fn dropdown_panel_placement(
         offset,
         max_height: max_height.max(0.0),
     }
+}
+
+/// Computes the scroll offset that reveals `target` inside `viewport` with the
+/// least vertical movement.
+///
+/// Gaps are measured in window space. A target at least as tall as the
+/// viewport minus twice the margin is top-aligned to `viewport.top() + margin`,
+/// which keeps tall rows like the font grid readable instead of ping-ponging
+/// between the edges. Otherwise a target closer than `margin` to either edge
+/// shifts the offset just enough to restore the margin, and a target already
+/// inside both insets is returned unchanged. The returned y never exceeds
+/// `px(0.0)`, so content is never scrolled above its top, and x always passes
+/// through untouched.
+fn reveal_scroll_offset(
+    viewport: Bounds<Pixels>,
+    target: Bounds<Pixels>,
+    offset: Point<Pixels>,
+    margin: Pixels,
+) -> Point<Pixels> {
+    let viewport_height = viewport.size.height.as_f32();
+    let target_height = target.size.height.as_f32();
+    let top_gap = target.origin.y.as_f32() - viewport.origin.y.as_f32();
+    let bottom_gap =
+        viewport.origin.y.as_f32() + viewport_height - (target.origin.y.as_f32() + target_height);
+    let margin = margin.as_f32();
+
+    if target_height >= viewport_height - 2.0 * margin {
+        // Tall target: pin its top edge to the viewport's top margin.
+        return Point {
+            x: offset.x,
+            y: px((offset.y.as_f32() + margin - top_gap).min(0.0)),
+        };
+    }
+    if top_gap < margin {
+        // Target sits above the top inset: scroll up by the deficit.
+        return Point {
+            x: offset.x,
+            y: px((offset.y.as_f32() + margin - top_gap).min(0.0)),
+        };
+    }
+    if bottom_gap < margin {
+        // Target sits below the bottom inset: scroll down by the deficit.
+        return Point {
+            x: offset.x,
+            y: px((offset.y.as_f32() - (margin - bottom_gap)).min(0.0)),
+        };
+    }
+    offset
 }
 
 
@@ -2029,12 +2081,65 @@ impl PreferencesWindow {
             picgo_server_input,
             tab_handles,
             tab_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            page_scroll_handles: Rc::new(RefCell::new(std::collections::HashMap::new())),
             config_dirs_override: None,
         }
     }
 
     fn tab_handle(&self, key: &str) -> Option<FocusHandle> {
         self.tab_handles.get(key).cloned()
+    }
+
+    /// Returns the scroll handle for the page container with the given div id,
+    /// creating (and memoizing) one on first use.
+    fn page_scroll_handle(&self, id: &'static str) -> ScrollHandle {
+        self.page_scroll_handles
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(ScrollHandle::new)
+            .clone()
+    }
+
+    /// Scrolls the page scroller that owns the tab target `key` so the target
+    /// comes into view. Only the rendered page has a memoized scroll handle,
+    /// and the owning viewport is the innermost (smallest-area) one whose
+    /// bounds contain the target's center. A target that was never painted, or
+    /// that no rendered scroller contains, is a silent no-op. The offset is
+    /// applied without clamping here: gpui re-clamps it during the next
+    /// prepaint, so no timers or notifications are needed.
+    fn reveal_tab(&self, key: &str) {
+        let target = self
+            .tab_bounds
+            .borrow()
+            .get(key)
+            .copied()
+            .filter(|bounds| bounds.size.width > px(0.0) && bounds.size.height > px(0.0));
+        let Some(target) = target else {
+            return;
+        };
+        let handles = self.page_scroll_handles.borrow();
+        let mut best: Option<(f32, &ScrollHandle)> = None;
+        for handle in handles.values() {
+            let viewport = handle.bounds();
+            if viewport.size.height <= px(0.0) || !viewport.contains(&target.center()) {
+                continue;
+            }
+            let area = viewport.size.width.as_f32() * viewport.size.height.as_f32();
+            let better = match best {
+                None => true,
+                Some((best_area, _)) => area < best_area,
+            };
+            if better {
+                best = Some((area, handle));
+            }
+        }
+        let Some((_, handle)) = best else {
+            return;
+        };
+        let next = reveal_scroll_offset(handle.bounds(), target, handle.offset(), px(24.0));
+        if next != handle.offset() {
+            handle.set_offset(next);
+        }
     }
 
     /// Tab key of the widget that currently holds keyboard focus, if any.
@@ -2105,6 +2210,7 @@ impl PreferencesWindow {
             return false;
         };
         window.focus(&handle, cx);
+        self.reveal_tab(&destination);
         cx.notify();
         true
     }
@@ -2124,6 +2230,7 @@ impl PreferencesWindow {
             return false;
         };
         window.focus(&handle, cx);
+        self.reveal_tab(&key);
         cx.notify();
         true
     }
@@ -2178,6 +2285,7 @@ impl PreferencesWindow {
             return false;
         };
         window.focus(&handle, cx);
+        self.reveal_tab(key);
         cx.notify();
         true
     }
@@ -3722,6 +3830,7 @@ impl PreferencesWindow {
             .min_h(px(0.0))
             .min_w(px(0.0))
             .overflow_y_scroll()
+            .track_scroll(&self.page_scroll_handle("preferences-theme-scroll"))
             .flex()
             .flex_col()
             .gap(px(18.))
@@ -4272,6 +4381,7 @@ impl PreferencesWindow {
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
+            .track_scroll(&self.page_scroll_handle("preferences-shortcuts-scroll"))
             .flex()
             .flex_col()
             .gap(px(18.0))
@@ -4811,6 +4921,7 @@ impl Render for PreferencesWindow {
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.page_scroll_handle("preferences-settings-scroll"))
                                     .child(self.render_settings_page(&theme, &strings, window, cx))
                                     .into_any_element(),
                                 PreferencesNav::File => div()
@@ -4821,6 +4932,7 @@ impl Render for PreferencesWindow {
                                     .min_h(px(0.0))
                                     .min_w(px(0.0))
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.page_scroll_handle("preferences-file-scroll"))
                                     .pr(px(4.0))
                                     .flex()
                                     .flex_col()
@@ -4859,6 +4971,7 @@ impl Render for PreferencesWindow {
                                     .min_h(px(0.0))
                                     .min_w(px(0.0))
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.page_scroll_handle("preferences-image-scroll"))
                                     .pr(px(4.0))
                                     .child(self.render_image_page(&theme, &strings, window, cx))
                                     .into_any_element(),
@@ -4877,6 +4990,7 @@ impl Render for PreferencesWindow {
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.page_scroll_handle("preferences-sidebar-scroll"))
                                     .child(self.render_sidebar_page(&theme, &strings, window, cx))
                                     .into_any_element(),
                                 PreferencesNav::Shortcuts => div()
@@ -5055,8 +5169,8 @@ mod tests {
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
-        dropdown_panel_placement, focus_ring_color, nav_border_color, Theme, DROPDOWN_PANEL_GAP,
-        Bounds, Point, px, Size,
+        dropdown_panel_placement, focus_ring_color, nav_border_color, reveal_scroll_offset, Theme,
+        DROPDOWN_PANEL_GAP, Bounds, Point, px, Size,
     };
     use crate::components::SaveDocument;
     use crate::config::VelotypeConfigDirs;
@@ -6908,6 +7022,86 @@ mod tests {
         };
         let placement = dropdown_panel_placement(trigger, 300.0, 1000.0, 400.0, 50.0);
         assert!(placement.max_height < 300.0);
+    }
+
+    #[test]
+    fn test_reveal_scroll_offset_visible_target_unchanged() {
+        let viewport = Bounds {
+            origin: Point { x: px(0.0), y: px(100.0) },
+            size: Size { width: px(400.0), height: px(300.0) },
+        };
+        let target = Bounds {
+            origin: Point { x: px(20.0), y: px(200.0) },
+            size: Size { width: px(100.0), height: px(30.0) },
+        };
+        let offset = Point { x: px(0.0), y: px(-50.0) };
+        assert_eq!(reveal_scroll_offset(viewport, target, offset, px(24.0)), offset);
+    }
+
+    #[test]
+    fn test_reveal_scroll_offset_below_fold_restores_bottom_margin() {
+        let viewport = Bounds {
+            origin: Point { x: px(0.0), y: px(100.0) },
+            size: Size { width: px(400.0), height: px(300.0) },
+        };
+        // Target straddles the bottom edge: bottom_gap is -20, under the margin.
+        let target = Bounds {
+            origin: Point { x: px(20.0), y: px(390.0) },
+            size: Size { width: px(100.0), height: px(30.0) },
+        };
+        let offset = Point { x: px(0.0), y: px(-50.0) };
+        let next = reveal_scroll_offset(viewport, target, offset, px(24.0));
+        // Scrolling down by the deficit keeps x and moves y further negative.
+        assert_eq!(next, Point { x: px(0.0), y: px(-94.0) });
+        assert!(next.y < offset.y);
+        // Applying the new offset shifts the target up by 44, so the bottom
+        // gap becomes exactly the margin: -20 - (-94 - -50) == 24.
+        let shifted_bottom_gap = (viewport.origin.y.as_f32() + viewport.size.height.as_f32())
+            - (target.origin.y.as_f32()
+                + target.size.height.as_f32()
+                + (next.y.as_f32() - offset.y.as_f32()));
+        assert_eq!(shifted_bottom_gap, 24.0);
+    }
+
+    #[test]
+    fn test_reveal_scroll_offset_above_fold_restores_top_margin() {
+        let viewport = Bounds {
+            origin: Point { x: px(0.0), y: px(100.0) },
+            size: Size { width: px(400.0), height: px(300.0) },
+        };
+        // Target sits above the viewport: top_gap is -40 with the offset at -200.
+        let target = Bounds {
+            origin: Point { x: px(20.0), y: px(60.0) },
+            size: Size { width: px(100.0), height: px(30.0) },
+        };
+        let offset = Point { x: px(0.0), y: px(-200.0) };
+        let next = reveal_scroll_offset(viewport, target, offset, px(24.0));
+        // Scrolling back up by the deficit is smaller in magnitude than offset.
+        assert_eq!(next, Point { x: px(0.0), y: px(-136.0) });
+        assert!(next.y > offset.y);
+        // Applying the new offset shifts the target down by 64, so the top
+        // gap becomes exactly the margin: -40 + 64 == 24.
+        let shifted_top_gap = (target.origin.y.as_f32() + (next.y.as_f32() - offset.y.as_f32()))
+            - viewport.origin.y.as_f32();
+        assert_eq!(shifted_top_gap, 24.0);
+    }
+
+    #[test]
+    fn test_reveal_scroll_offset_tall_target_pins_top_and_clamps() {
+        let viewport = Bounds {
+            origin: Point { x: px(0.0), y: px(100.0) },
+            size: Size { width: px(400.0), height: px(300.0) },
+        };
+        // Taller than the viewport height minus twice the margin (252), so
+        // the tall-target branch wins: top-aligned to viewport.top() + margin.
+        let target = Bounds {
+            origin: Point { x: px(20.0), y: px(110.0) },
+            size: Size { width: px(100.0), height: px(400.0) },
+        };
+        let offset = Point { x: px(0.0), y: px(30.0) };
+        let next = reveal_scroll_offset(viewport, target, offset, px(24.0));
+        // 30 + 24 - 10 = 44 would overshoot the top; the clamp pins it to 0.
+        assert_eq!(next, Point { x: px(0.0), y: px(0.0) });
     }
 
     #[gpui::test]
