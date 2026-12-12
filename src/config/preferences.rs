@@ -1529,6 +1529,42 @@ enum PreferencesNav {
     StatusBar,
 }
 
+/// One scrollable region whose offset the keyboard reveal logic owns. Every
+/// preferences page gets a `Page` region today; a `Dropdown` variant can be
+/// added later for the theme dropdown overlay list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollRegion {
+    /// The value panel of a preferences page.
+    Page(PreferencesNav),
+}
+
+impl ScrollRegion {
+    /// Stable div id (and scroll-handle key) of the region's scrolling
+    /// container. Shared by the builder, the tab-stop recording, and the
+    /// reveal logic so the three can never drift apart.
+    fn id(&self) -> &'static str {
+        match self {
+            ScrollRegion::Page(PreferencesNav::Settings) => "preferences-settings-scroll",
+            ScrollRegion::Page(PreferencesNav::File) => "preferences-file-scroll",
+            ScrollRegion::Page(PreferencesNav::Theme) => "preferences-theme-scroll",
+            ScrollRegion::Page(PreferencesNav::Image) => "preferences-image-scroll",
+            ScrollRegion::Page(PreferencesNav::Editor) => "preferences-editor-scroll",
+            ScrollRegion::Page(PreferencesNav::Sidebar) => "preferences-sidebar-scroll",
+            ScrollRegion::Page(PreferencesNav::Shortcuts) => "preferences-shortcuts-scroll",
+            ScrollRegion::Page(PreferencesNav::StatusBar) => "preferences-statusbar-scroll",
+        }
+    }
+}
+
+/// Window-space bounds of one tab target plus the scroll region that owns it,
+/// recorded while the target's page renders. `reveal_tab` uses the region to
+/// find the scroller handle without consulting `self.nav`.
+#[derive(Clone, Copy, Debug)]
+struct TabStop {
+    bounds: Bounds<Pixels>,
+    region: Option<ScrollRegion>,
+}
+
 /// Non-uploading connectivity check for the configured local PicGo Server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PicGoStatus {
@@ -1663,14 +1699,22 @@ pub(crate) struct PreferencesWindow {
     /// Editable PicGo Server URL.
     picgo_server_input: Entity<SingleLineInput>,
     tab_handles: std::collections::HashMap<String, FocusHandle>,
-    /// Last painted window-space bounds of each tab target, keyed by tab key.
-    /// Cleared every render so only targets on the visible page take part in
-    /// directional focus movement.
-    tab_bounds: Rc<RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
+    /// Last painted window-space bounds of each tab target, keyed by tab key,
+    /// plus the scroll region that owns the target. Cleared every render so
+    /// only targets on the visible page take part in directional focus
+    /// movement and reveal.
+    tab_stops: Rc<RefCell<std::collections::HashMap<String, TabStop>>>,
+    /// Region whose container is being built right now. `tab_frame` records
+    /// it on each tab stop so `reveal_tab` can find the scroller handle from
+    /// the stop instead of consulting `self.nav`.
+    active_scroll_region: Rc<RefCell<Option<ScrollRegion>>>,
     /// Scroll handles for each page's scrolling container, keyed by the div id
     /// used in `render`. Created lazily on first `track_scroll` so the focused
     /// tab can be scrolled into view after a click or arrow-key move.
     page_scroll_handles: Rc<RefCell<std::collections::HashMap<&'static str, ScrollHandle>>>,
+    /// Last painted window-space bounds of the category list, used as the
+    /// spatial origin when Right moves focus from the list into the page.
+    nav_list_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// Sets a config root for tests; production always leaves this None.
     config_dirs_override: Option<VelotypeConfigDirs>,
 }
@@ -1877,20 +1921,14 @@ fn reveal_scroll_offset(
     offset
 }
 
-/// Maps a page to the id of its scrollable container, if any. The id is the
-/// same string the page renderer passes to `page_scroll_handle`, so
-/// `reveal_tab` can never drift from the rendered scrollers. Pages without a
-/// scrollable value panel return `None`.
-fn page_scroll_id(nav: PreferencesNav) -> Option<&'static str> {
-    match nav {
-        PreferencesNav::Settings => Some("preferences-settings-scroll"),
-        PreferencesNav::File => Some("preferences-file-scroll"),
-        PreferencesNav::Theme => Some("preferences-theme-scroll"),
-        PreferencesNav::Image => Some("preferences-image-scroll"),
-        PreferencesNav::Sidebar => Some("preferences-sidebar-scroll"),
-        PreferencesNav::Shortcuts => Some("preferences-shortcuts-scroll"),
-        PreferencesNav::Editor | PreferencesNav::StatusBar => None,
-    }
+/// Maps a page to the id of its scrollable container. The id is the same
+/// string `ScrollRegion::id` returns and the page builder passes to
+/// `page_scroll_handle`, so `reveal_tab` can never drift from the rendered
+/// scrollers. Every nav variant has a scroller, even when its content never
+/// overflows.
+#[cfg(test)]
+fn page_scroll_id(nav: PreferencesNav) -> &'static str {
+    ScrollRegion::Page(nav).id()
 }
 
 /// High-contrast keyboard focus ring colour for the given background fill.
@@ -2095,8 +2133,10 @@ impl PreferencesWindow {
             ui_font_input,
             picgo_server_input,
             tab_handles,
-            tab_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            tab_stops: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            active_scroll_region: Rc::new(RefCell::new(None)),
             page_scroll_handles: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            nav_list_bounds: Rc::new(RefCell::new(None)),
             config_dirs_override: None,
         }
     }
@@ -2115,29 +2155,57 @@ impl PreferencesWindow {
             .clone()
     }
 
-    /// Scrolls the active page's scroller so the tab target `key` comes into
-    /// view. The page named by `self.nav` owns exactly one scroller, keyed by
-    /// `page_scroll_id`; vertical scrolling is delegated to
-    /// `reveal_scroll_offset`. A target that was never painted, that lives on
-    /// a page without a scroller, or whose center falls outside the scroller's
-    /// horizontal span is a silent no-op. The offset is applied without
-    /// clamping here: gpui re-clamps it during the next prepaint, so no timers
-    /// or notifications are needed.
+    /// Builds the single scrolling container for the page that owns `region`.
+    /// `region` becomes the active scroll region while `body` is built, so
+    /// every `tab_frame` created inside it records the region on its tab stop;
+    /// the previous active region is restored afterwards, so builders can
+    /// nest or run in sequence without leaking state. The scroll styling is
+    /// applied directly to the `Div` returned by `body`, so the page's rows
+    /// stay the scroller's direct children: gpui measures `overflow_y_scroll`
+    /// content height from direct laid-out children, and extra nesting makes
+    /// every scroll offset clamp back to 0.
+    fn scroll_region(
+        &self,
+        region: ScrollRegion,
+        body: impl FnOnce(&Self) -> Div,
+    ) -> impl IntoElement {
+        let previous = self.active_scroll_region.borrow_mut().replace(region);
+        let body = body(self);
+        *self.active_scroll_region.borrow_mut() = previous;
+        body.id(region.id())
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .overflow_y_scroll()
+            .pr(px(4.0))
+            .track_scroll(&self.page_scroll_handle(region.id()))
+    }
+
+    /// Scrolls the owning region's scroller so the tab target `key` comes
+    /// into view. The scroll handle comes from the `ScrollRegion` recorded on
+    /// the target's `TabStop` at build time, so reveal never consults
+    /// `self.nav`; vertical scrolling is delegated to `reveal_scroll_offset`.
+    /// A target that was never painted, has no recorded region, or whose
+    /// center falls outside the scroller's horizontal span is a silent no-op.
+    /// The offset is applied without clamping here: gpui re-clamps it during
+    /// the next prepaint, so no timers or notifications are needed.
     fn reveal_tab(&self, key: &str) {
-        let Some(id) = page_scroll_id(self.nav) else {
-            return;
-        };
-        let target = self
-            .tab_bounds
+        let stop = self
+            .tab_stops
             .borrow()
             .get(key)
             .copied()
-            .filter(|bounds| bounds.size.width > px(0.0) && bounds.size.height > px(0.0));
-        let Some(target) = target else {
+            .filter(|stop| stop.bounds.size.width > px(0.0) && stop.bounds.size.height > px(0.0));
+        let Some(stop) = stop else {
             return;
         };
+        let Some(region) = stop.region else {
+            return;
+        };
+        let target = stop.bounds;
         // Clone the handle out so the map borrow is dropped before set_offset.
-        let Some(handle) = self.page_scroll_handles.borrow().get(id).cloned() else {
+        let Some(handle) = self.page_scroll_handles.borrow().get(region.id()).cloned() else {
             return;
         };
         let viewport = handle.bounds();
@@ -2192,18 +2260,18 @@ impl PreferencesWindow {
         // Focus can land on a target whose bounds were never painted (the first
         // frame, or a widget from a page that is no longer on screen). Recover
         // to a visible target instead of letting the arrows go dead.
-        let current = self.tab_bounds.borrow().get(&current_key).copied();
+        let current = self.tab_stops.borrow().get(&current_key).map(|stop| stop.bounds);
         let Some(current) = current else {
             return self.recover_tab_focus(&current_key, direction, window, cx);
         };
         let destination = {
-            let bounds = self.tab_bounds.borrow();
+            let stops = self.tab_stops.borrow();
             let mut best: Option<((bool, f32), &str)> = None;
-            for (key, rect) in bounds.iter() {
+            for (key, stop) in stops.iter() {
                 if key == &current_key {
                     continue;
                 }
-                let Some(rank) = direction.rank(current, *rect) else {
+                let Some(rank) = direction.rank(current, stop.bounds) else {
                     continue;
                 };
                 let better = match best {
@@ -2230,22 +2298,50 @@ impl PreferencesWindow {
         true
     }
 
-    /// Moves focus from the category list into the first visible widget.
-    fn focus_first_tab_target(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let bounds = self.tab_bounds.borrow();
-        let Some(key) = self
-            .ordered_tab_keys()
-            .into_iter()
-            .find(|key| bounds.contains_key(key))
-        else {
+    /// Moves focus from the category list into the pane. The destination is
+    /// the tab stop on the active page whose recorded bounds sit nearest the
+    /// category list spatially (minimum `FocusDirection::Right` rank), not
+    /// simply the first key in the page's key list. Stops without recorded
+    /// bounds are skipped, and the target is revealed through its recorded
+    /// scroll region exactly like `move_tab_focus`.
+    fn focus_nearest_tab_target(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(origin) = *self.nav_list_bounds.borrow() else {
             return false;
         };
-        drop(bounds);
-        let Some(handle) = self.tab_handle(&key) else {
+        let active = ScrollRegion::Page(self.nav);
+        let destination = {
+            let stops = self.tab_stops.borrow();
+            let mut best: Option<((bool, f32), &str)> = None;
+            for (key, stop) in stops.iter() {
+                if stop.region != Some(active) {
+                    continue;
+                }
+                if stop.bounds.size.width <= px(0.0) || stop.bounds.size.height <= px(0.0) {
+                    continue;
+                }
+                let Some(rank) = FocusDirection::Right.rank(origin, stop.bounds) else {
+                    continue;
+                };
+                let better = match best {
+                    None => true,
+                    Some((best_rank, _)) => {
+                        rank.partial_cmp(&best_rank) == Some(std::cmp::Ordering::Less)
+                    }
+                };
+                if better {
+                    best = Some((rank, key.as_str()));
+                }
+            }
+            best.map(|(_, key)| key.to_string())
+        };
+        let Some(destination) = destination else {
+            return false;
+        };
+        let Some(handle) = self.tab_handle(&destination) else {
             return false;
         };
         window.focus(&handle, cx);
-        self.reveal_tab(&key);
+        self.reveal_tab(&destination);
         cx.notify();
         true
     }
@@ -2265,7 +2361,7 @@ impl PreferencesWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let bounds = self.tab_bounds.borrow();
+        let stops = self.tab_stops.borrow();
         let keys = self.ordered_tab_keys();
         let Some(current_idx) = keys.iter().position(|k| k == current) else {
             return false;
@@ -2275,13 +2371,13 @@ impl PreferencesWindow {
             FocusDirection::Right | FocusDirection::Down => {
                 keys.iter()
                     .skip(current_idx + 1)
-                    .find(|&k| bounds.contains_key(k))
+                    .find(|&k| stops.contains_key(k))
             }
             FocusDirection::Left | FocusDirection::Up => {
                 keys.iter()
                     .take(current_idx)
                     .rev()
-                    .find(|&k| bounds.contains_key(k))
+                    .find(|&k| stops.contains_key(k))
             }
         };
 
@@ -2290,12 +2386,12 @@ impl PreferencesWindow {
         // fall back to any other painted target so the arrows keep working.
         let key = key.or_else(|| {
             keys.iter()
-                .find(|k| k.as_str() != current && bounds.contains_key(k.as_str()))
+                .find(|k| k.as_str() != current && stops.contains_key(k.as_str()))
         });
         let Some(key) = key else {
             return false;
         };
-        drop(bounds);
+        drop(stops);
         let Some(handle) = self.tab_handle(key) else {
             return false;
         };
@@ -2332,13 +2428,20 @@ impl PreferencesWindow {
             }
         }
         let wrapper = wrapper.child(content);
-        let bounds = self.tab_bounds.clone();
+        let bounds = self.tab_stops.clone();
+        let region = self.active_scroll_region.borrow().clone();
         let bound_key = key.to_string();
         div()
             .child(wrapper)
             .on_children_prepainted(move |child_bounds, _window, _cx| {
                 if let Some(child) = child_bounds.first() {
-                    bounds.borrow_mut().insert(bound_key.clone(), *child);
+                    bounds.borrow_mut().insert(
+                        bound_key.clone(),
+                        TabStop {
+                            bounds: *child,
+                            region,
+                        },
+                    );
                 }
             })
     }
@@ -2821,7 +2924,7 @@ impl PreferencesWindow {
             }
             if direction == FocusDirection::Right
                 && self.focus_handle.is_focused(window)
-                && self.focus_first_tab_target(window, cx)
+                && self.focus_nearest_tab_target(window, cx)
             {
                 cx.stop_propagation();
                 return;
@@ -3748,7 +3851,7 @@ impl PreferencesWindow {
         strings: &crate::i18n::I18nStrings,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let dropdown = div()
             .w_full()
             .min_w(px(0.0))
@@ -3838,18 +3941,9 @@ impl PreferencesWindow {
                 )
             });
         div()
-            .id("preferences-theme-scroll")
-            .w_full()
-            .h_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .min_w(px(0.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.page_scroll_handle("preferences-theme-scroll"))
             .flex()
             .flex_col()
             .gap(px(18.))
-            .pr(px(4.0))
             .child(self.labeled_row(&strings.preferences_local_theme, dropdown, theme))
             .child(
                 div()
@@ -4390,17 +4484,7 @@ impl PreferencesWindow {
         let c = &theme.colors;
         let d = &theme.dimensions;
         let t = &theme.typography;
-        let mut content = div()
-            .id("preferences-shortcuts-scroll")
-            .w_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.page_scroll_handle("preferences-shortcuts-scroll"))
-            .flex()
-            .flex_col()
-            .gap(px(18.0))
-            .pr(px(4.0));
+        let mut content = div().flex().flex_col().gap(px(18.0));
 
         let categories = [
             ShortcutCategory::File,
@@ -4774,7 +4858,7 @@ impl Render for PreferencesWindow {
             SharedString::from(format!("Velotype - {}", strings.preferences_window_title));
         window.set_window_title(window_title.as_ref());
         // Rebuilt below by each visible tab target during prepaint.
-        self.tab_bounds.borrow_mut().clear();
+        self.tab_stops.borrow_mut().clear();
         let titlebar_height = custom_titlebar_height(window, d);
 
         let nav_list_focused = self.focus_handle.is_focused(window);
@@ -4800,11 +4884,17 @@ impl Render for PreferencesWindow {
                     .justify_end()
                     .border_r(px(d.dialog_border_width))
                     .border_color(c.dialog_border)
-                    .child(
+                    .child({
+                        let nav_bounds = self.nav_list_bounds.clone();
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
+                            .on_children_prepainted(move |child_bounds, _window, _cx| {
+                                if let Some(child) = child_bounds.first() {
+                                    *nav_bounds.borrow_mut() = Some(*child);
+                                }
+                            })
                             .child(self.nav_button(
                                 "preferences-nav-settings",
                                 strings.preferences_nav_settings.clone(),
@@ -4876,8 +4966,8 @@ impl Render for PreferencesWindow {
                                 &theme,
                                 Self::set_nav_status_bar,
                                 cx,
-                            )),
-                    ),
+                            ))
+                    }),
             )
             .child(
                 div()
@@ -4929,106 +5019,72 @@ impl Render for PreferencesWindow {
                                         }
                                     }),
                             )
-                            .child(match self.nav {
-                                PreferencesNav::Settings => div()
-                                    .id("preferences-settings-scroll")
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.page_scroll_handle("preferences-settings-scroll"))
-                                    .child(self.render_settings_page(&theme, &strings, window, cx))
-                                    .into_any_element(),
-                                PreferencesNav::File => div()
-                                    .id("preferences-file-scroll")
-                                    .w_full()
-                                    .h_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .min_w(px(0.0))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.page_scroll_handle("preferences-file-scroll"))
-                                    .pr(px(4.0))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(20.0))
-                                    .child(self.render_startup_page(
-                                        &theme,
-                                        &strings,
-                                        window,
-                                        cx,
-                                    ))
-                                    .child(self.render_foreground_page(
-                                        &theme,
-                                        &strings,
-                                        window,
-                                        cx,
-                                    ))
-                                    .child(self.render_single_instance_page(
-                                        &theme,
-                                        &strings,
-                                        window,
-                                        cx,
-                                    ))
-                                    .into_any_element(),
-                                PreferencesNav::Theme => div()
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .child(self.render_theme_page(&theme, &strings, window, cx))
-                                    .into_any_element(),
-                                PreferencesNav::Image => div()
-                                    .id("preferences-image-scroll")
-                                    .w_full()
-                                    .h_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .min_w(px(0.0))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.page_scroll_handle("preferences-image-scroll"))
-                                    .pr(px(4.0))
-                                    .child(self.render_image_page(&theme, &strings, window, cx))
-                                    .into_any_element(),
-                                PreferencesNav::Editor => div()
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(self.render_editor_page(&theme, &strings, window, cx))
-                                    .into_any_element(),
-                                PreferencesNav::Sidebar => div()
-                                    .id("preferences-sidebar-scroll")
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.page_scroll_handle("preferences-sidebar-scroll"))
-                                    .child(self.render_sidebar_page(&theme, &strings, window, cx))
-                                    .into_any_element(),
-                                PreferencesNav::Shortcuts => div()
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .child(self.render_shortcuts_page(&theme, &strings, window, cx))
-                                    .into_any_element(),
-                                PreferencesNav::StatusBar => div()
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(self.render_status_bar_page(
-                                        &theme,
-                                        &strings,
-                                        window,
-                                        cx,
-                                    ))
-                                    .into_any_element(),
-                            }),
+                            .child(self.scroll_region(ScrollRegion::Page(self.nav), |this| {
+                                match this.nav {
+                                    PreferencesNav::Settings => {
+                                        this.render_settings_page(&theme, &strings, window, cx)
+                                    }
+                                    PreferencesNav::File => div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(20.0))
+                                        .child(this.render_startup_page(
+                                            &theme,
+                                            &strings,
+                                            window,
+                                            cx,
+                                        ))
+                                        .child(this.render_foreground_page(
+                                            &theme,
+                                            &strings,
+                                            window,
+                                            cx,
+                                        ))
+                                        .child(this.render_single_instance_page(
+                                            &theme,
+                                            &strings,
+                                            window,
+                                            cx,
+                                        )),
+                                    PreferencesNav::Theme => {
+                                        this.render_theme_page(&theme, &strings, window, cx)
+                                    }
+                                    PreferencesNav::Image => {
+                                        this.render_image_page(&theme, &strings, window, cx)
+                                    }
+                                    PreferencesNav::Editor => div()
+                                        .w_full()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(this.render_editor_page(
+                                            &theme,
+                                            &strings,
+                                            window,
+                                            cx,
+                                        )),
+                                    PreferencesNav::Sidebar => {
+                                        this.render_sidebar_page(&theme, &strings, window, cx)
+                                    }
+                                    PreferencesNav::Shortcuts => {
+                                        this.render_shortcuts_page(&theme, &strings, window, cx)
+                                    }
+                                    PreferencesNav::StatusBar => div()
+                                        .w_full()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(this.render_status_bar_page(
+                                            &theme,
+                                            &strings,
+                                            window,
+                                            cx,
+                                        )),
+                                }
+                            })),
                     )
                     .child(
                         div()
@@ -5179,7 +5235,7 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 mod tests {
     use super::{
         AppPreferences, DEFAULT_PICGO_SERVER_URL, EditorSettings, ImagePasteBehavior,
-        PreferencesNav, PreferencesWindow, SearchPreferences, StartupOpenPreference,
+        PreferencesNav, PreferencesWindow, ScrollRegion, SearchPreferences, StartupOpenPreference,
         StatusBarPreferences, WorkspacePreferences,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
@@ -5678,7 +5734,7 @@ mod tests {
         redraw_preferences(cx, window);
 
         let rendered = window
-            .read_with(cx, |view, _| view.tab_bounds.borrow().len())
+            .read_with(cx, |view, _| view.tab_stops.borrow().len())
             .expect("preferences window should be readable");
         assert!(
             rendered >= SETTINGS.len(),
@@ -5920,7 +5976,7 @@ mod tests {
         redraw_preferences(cx, window);
         window
             .update(cx, |view, _, _| {
-                view.tab_bounds.borrow_mut().remove("prefs-tab-theme");
+                view.tab_stops.borrow_mut().remove("prefs-tab-theme");
             })
             .expect("preferences window should be updateable");
         assert_eq!(
@@ -5980,7 +6036,7 @@ mod tests {
         redraw_preferences(cx, window);
         window
             .update(cx, |view, _, _| {
-                view.tab_bounds.borrow_mut().remove("prefs-tab-theme");
+                view.tab_stops.borrow_mut().remove("prefs-tab-theme");
             })
             .expect("preferences window should be updateable");
 
@@ -5992,7 +6048,7 @@ mod tests {
 
         let painted: Vec<String> = window
             .update(cx, |view, _, _| {
-                view.tab_bounds.borrow().keys().cloned().collect()
+                view.tab_stops.borrow().keys().cloned().collect()
             })
             .expect("preferences window should be updateable");
         let painted_keys: Vec<&str> = painted.iter().map(String::as_str).collect();
@@ -7331,11 +7387,11 @@ mod tests {
         let (target, viewport) = window
             .read_with(cx, |view, _| {
                 (
-                    *view
-                        .tab_bounds
+                    view.tab_stops
                         .borrow()
                         .get(&focused)
-                        .expect("focused widget should be painted"),
+                        .expect("focused widget should be painted")
+                        .bounds,
                     view.page_scroll_handle("preferences-shortcuts-scroll").bounds(),
                 )
             })
@@ -7351,30 +7407,127 @@ mod tests {
     fn page_scroll_id_covers_every_nav_variant() {
         assert_eq!(
             page_scroll_id(PreferencesNav::Settings),
-            Some("preferences-settings-scroll")
+            "preferences-settings-scroll"
         );
         assert_eq!(
             page_scroll_id(PreferencesNav::File),
-            Some("preferences-file-scroll")
+            "preferences-file-scroll"
         );
         assert_eq!(
             page_scroll_id(PreferencesNav::Theme),
-            Some("preferences-theme-scroll")
+            "preferences-theme-scroll"
         );
         assert_eq!(
             page_scroll_id(PreferencesNav::Image),
-            Some("preferences-image-scroll")
+            "preferences-image-scroll"
+        );
+        assert_eq!(
+            page_scroll_id(PreferencesNav::Editor),
+            "preferences-editor-scroll"
         );
         assert_eq!(
             page_scroll_id(PreferencesNav::Sidebar),
-            Some("preferences-sidebar-scroll")
+            "preferences-sidebar-scroll"
         );
         assert_eq!(
             page_scroll_id(PreferencesNav::Shortcuts),
-            Some("preferences-shortcuts-scroll")
+            "preferences-shortcuts-scroll"
         );
-        assert_eq!(page_scroll_id(PreferencesNav::Editor), None);
-        assert_eq!(page_scroll_id(PreferencesNav::StatusBar), None);
+        assert_eq!(
+            page_scroll_id(PreferencesNav::StatusBar),
+            "preferences-statusbar-scroll"
+        );
+    }
+
+    #[gpui::test]
+    async fn theme_arrow_down_scrolls_focused_widget_into_view(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        // Settings, File, Theme
+        for _ in 0..2 {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Theme
+        );
+        redraw_preferences(cx, window);
+
+        // Right from the category list enters the first widget on the page.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        let theme_keys: [&str; 4] = [
+            "prefs-tab-theme",
+            "prefs-tab-font-body",
+            "prefs-tab-font-code",
+            "prefs-tab-font-ui",
+        ];
+        assert_eq!(
+            focused_key(cx, window, &theme_keys).as_deref(),
+            Some("prefs-tab-theme")
+        );
+
+        let handle = window
+            .read_with(cx, |view, _| {
+                view.page_scroll_handles
+                    .borrow()
+                    .get("preferences-theme-scroll")
+                    .cloned()
+            })
+            .expect("preferences window should be readable")
+            .expect("theme page should register its scroll handle");
+
+        // Walk down past the fold; the shared scroller must actually scroll.
+        for _ in 0..10 {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+            redraw_preferences(cx, window);
+        }
+
+        assert!(
+            handle.offset().y < px(0.0),
+            "focused theme widget should be scrolled into view, offset stayed at {:?}",
+            handle.offset()
+        );
+
+        // The focused widget sits inside the visible viewport (sub-pixel slack).
+        let focused = window
+            .update(cx, |view, window, _cx| view.focused_tab_key(window))
+            .expect("preferences window should be readable")
+            .expect("a theme widget should still be focused");
+        let (target, viewport) = window
+            .read_with(cx, |view, _| {
+                (
+                    view.tab_stops
+                        .borrow()
+                        .get(&focused)
+                        .expect("focused widget should be painted")
+                        .bounds,
+                    view.page_scroll_handle("preferences-theme-scroll").bounds(),
+                )
+            })
+            .expect("preferences window should be readable");
+        assert!(
+            target.top() >= viewport.top() - px(0.5)
+                && target.bottom() <= viewport.bottom() + px(0.5),
+            "focused widget {focused} at {target:?} should sit inside viewport {viewport:?}"
+        );
     }
 
     #[gpui::test]
@@ -7399,13 +7552,14 @@ mod tests {
                 cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
                 cx.run_until_parked();
             }
+            // Return focus to the category list so Right re-enters the pane.
+            window
+                .update(cx, |view, window, cx| window.focus(&view.focus_handle, cx))
+                .expect("preferences window should be updateable");
             redraw_preferences(cx, window);
             let (nav, id) = window
                 .read_with(cx, |view, _| (view.nav, page_scroll_id(view.nav)))
                 .expect("preferences window should be readable");
-            let Some(id) = id else {
-                continue;
-            };
             let bounds = window
                 .read_with(cx, |view, _| {
                     view.page_scroll_handles
@@ -7418,6 +7572,59 @@ mod tests {
             assert!(
                 bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
                 "{nav:?} scroller {id} should have positive bounds after render, got {bounds:?}"
+            );
+
+            // Right from the category list must enter the pane spatially, on
+            // a stop belonging to the active page's scroll region.
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+            cx.run_until_parked();
+            redraw_preferences(cx, window);
+            let entered = window
+                .update(cx, |view, window, _cx| view.focused_tab_key(window))
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| panic!("{nav:?} should accept focus entry via Right"));
+            let entry_region = window
+                .read_with(cx, |view, _| {
+                    view.tab_stops
+                        .borrow()
+                        .get(&entered)
+                        .and_then(|stop| stop.region)
+                })
+                .expect("preferences window should be readable");
+            assert_eq!(
+                entry_region,
+                Some(ScrollRegion::Page(nav)),
+                "{nav:?}: Right should enter a stop of this page, focused {entered}"
+            );
+
+            // Walk far enough that reveal must engage; the focused widget
+            // stays inside the scroller's viewport.
+            for _ in 0..12 {
+                cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+                cx.run_until_parked();
+                redraw_preferences(cx, window);
+            }
+            let focused = window
+                .update(cx, |view, window, _cx| view.focused_tab_key(window))
+                .expect("preferences window should be readable")
+                .expect("a page widget should still be focused");
+            let (target, viewport) = window
+                .read_with(cx, |view, _| {
+                    (
+                        view.tab_stops
+                            .borrow()
+                            .get(&focused)
+                            .map(|stop| stop.bounds),
+                        view.page_scroll_handle(id).bounds(),
+                    )
+                })
+                .expect("preferences window should be readable");
+            let target = target
+                .unwrap_or_else(|| panic!("{nav:?}: focused widget {focused} should be painted"));
+            assert!(
+                target.top() >= viewport.top() - px(0.5)
+                    && target.bottom() <= viewport.bottom() + px(0.5),
+                "{nav:?}: focused widget {focused} at {target:?} should sit inside viewport {viewport:?}"
             );
         }
 
