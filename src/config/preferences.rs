@@ -7619,6 +7619,205 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn f18_every_page_tab_traversal_is_exact(cx: &mut TestAppContext) {
+        let settings: [&str; 2] = ["prefs-tab-auto-updates", "prefs-tab-associate"];
+        let file: [&str; 3] = [
+            "prefs-tab-startup-open",
+            "prefs-tab-foreground",
+            "prefs-tab-single-instance",
+        ];
+        let theme: [&str; 4] = [
+            "prefs-tab-theme",
+            "prefs-tab-font-body",
+            "prefs-tab-font-code",
+            "prefs-tab-font-ui",
+        ];
+        let image: [&str; 3] = [
+            "prefs-tab-image-paste-action",
+            "prefs-tab-image-reveal-on-click",
+            "prefs-tab-image-reveal-diagram-source",
+        ];
+        let editor: [&str; 3] = [
+            "prefs-tab-editor-reveal-source-on-focus",
+            "prefs-tab-editor-show-table-headers",
+            "prefs-tab-editor-tables-as-markdown",
+        ];
+        let sidebar: [&str; 2] = [
+            "prefs-tab-sidebar-files-visible",
+            "prefs-tab-sidebar-outline-visible",
+        ];
+        let shortcut_keys: Vec<String> = (0..crate::components::shortcut_definitions().len())
+            .flat_map(|index| {
+                ["record", "reset"].map(|suffix| format!("prefs-tab-shortcut-{index}-{suffix}"))
+            })
+            .collect();
+        assert_eq!(
+            crate::components::shortcut_definitions().len(),
+            67,
+            "shortcut registry changed; review the Shortcuts page traversal list"
+        );
+        assert_eq!(
+            shortcut_keys.len(),
+            2 * crate::components::shortcut_definitions().len(),
+            "each shortcut row must contribute a record and a reset stop"
+        );
+        let status_bar: [&str; 5] = [
+            "prefs-tab-statusbar-enabled",
+            "prefs-tab-statusbar-word-count",
+            "prefs-tab-statusbar-cursor-position",
+            "prefs-tab-statusbar-sidebar-toggle",
+            "prefs-tab-statusbar-mode-switch",
+        ];
+        let picgo_image: Vec<String> = [
+            "prefs-tab-image-picgo-url",
+            "prefs-tab-image-paste-action",
+            "prefs-tab-image-reveal-on-click",
+            "prefs-tab-image-reveal-diagram-source",
+        ]
+        .iter()
+        .map(|key| (*key).to_string())
+        .collect();
+
+        let pages: Vec<(&str, Vec<String>)> = vec![
+            ("Settings", settings.iter().map(|k| (*k).to_string()).collect()),
+            ("File", file.iter().map(|k| (*k).to_string()).collect()),
+            ("Theme", theme.iter().map(|k| (*k).to_string()).collect()),
+            ("Image", image.iter().map(|k| (*k).to_string()).collect()),
+            (
+                "Editor",
+                editor.iter().map(|k| (*k).to_string()).collect(),
+            ),
+            ("Sidebar", sidebar.iter().map(|k| (*k).to_string()).collect()),
+            ("Shortcuts", shortcut_keys.clone()),
+            ("StatusBar", status_bar.iter().map(|k| (*k).to_string()).collect()),
+        ];
+
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        let nav = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable")
+        };
+        let focus_root = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |view, window, cx| window.focus(&view.focus_handle, cx))
+                .expect("preferences window should be updateable");
+            redraw_preferences(cx, window);
+        };
+        // Walks one page: records the focus after every tab, asserts the exact
+        // sequence, then asserts one more tab wraps to the first stop.
+        let walk_page = |cx: &mut TestAppContext, page_name: &str, expected: &[String]| {
+            focus_root(cx);
+            let refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+            let mut observed: Vec<Option<String>> = Vec::new();
+            for _ in 0..expected.len() {
+                cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+                cx.run_until_parked();
+                observed.push(focused_key(cx, window, &refs));
+                redraw_preferences(cx, window);
+            }
+            let expected_refs: Vec<Option<String>> = expected.iter().cloned().map(Some).collect();
+            assert_eq!(
+                observed, expected_refs,
+                "{page_name} tab traversal should match the expected order"
+            );
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+            cx.run_until_parked();
+            assert_eq!(
+                focused_key(cx, window, &refs).as_deref(),
+                Some(expected[0].as_str()),
+                "{page_name} tab should wrap back to the first stop"
+            );
+            redraw_preferences(cx, window);
+        };
+
+        // Part A: every page of a default preferences window, in nav order.
+        let order = PreferencesWindow::nav_order();
+        assert_eq!(order.len(), pages.len());
+        for (index, (page_name, expected)) in pages.iter().enumerate() {
+            assert_eq!(
+                nav(cx),
+                order[index],
+                "{page_name} should be the page reached in nav order"
+            );
+            walk_page(cx, page_name, expected);
+
+            // Down from the page advances to the next page in nav order.
+            focus_root(cx);
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+            if index + 1 < order.len() {
+                assert_eq!(
+                    nav(cx),
+                    order[index + 1],
+                    "down from {page_name} should reach the next page"
+                );
+            }
+        }
+
+        // Part B: with the PicGo behavior enabled, the URL field becomes the
+        // first stop of the Image page and is traversed when shown.
+        let picgo_preferences = AppPreferences {
+            image_paste_behavior: super::ImagePasteBehavior::UsePicGo,
+            ..AppPreferences::default()
+        };
+        let picgo_window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                picgo_preferences,
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        picgo_window
+            .update(cx, |view, window, cx| window.focus(&view.focus_handle, cx))
+            .expect("preferences window should be updateable");
+        for _ in 0..3 {
+            cx.dispatch_keystroke(picgo_window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            picgo_window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Image
+        );
+        redraw_preferences(cx, picgo_window);
+        let picgo_refs: Vec<&str> = picgo_image.iter().map(String::as_str).collect();
+        let mut picgo_observed: Vec<Option<String>> = Vec::new();
+        for _ in 0..picgo_image.len() {
+            cx.dispatch_keystroke(picgo_window.into(), Keystroke::parse("tab").unwrap());
+            cx.run_until_parked();
+            picgo_observed.push(focused_key(cx, picgo_window, &picgo_refs));
+            redraw_preferences(cx, picgo_window);
+        }
+        let picgo_expected: Vec<Option<String>> = picgo_image.iter().cloned().map(Some).collect();
+        assert_eq!(
+            picgo_observed, picgo_expected,
+            "PicGo Image page tab traversal should match the expected order"
+        );
+        cx.dispatch_keystroke(picgo_window.into(), Keystroke::parse("tab").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            focused_key(cx, picgo_window, &picgo_refs).as_deref(),
+            Some("prefs-tab-image-picgo-url"),
+            "PicGo Image page tab should wrap back to the URL field"
+        );
+        redraw_preferences(cx, picgo_window);
+    }
+
+    #[gpui::test]
     async fn f18_every_scrollable_page_renders_with_positive_bounds(
         cx: &mut TestAppContext,
     ) {
