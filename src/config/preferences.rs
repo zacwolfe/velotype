@@ -1877,6 +1877,21 @@ fn reveal_scroll_offset(
     offset
 }
 
+/// Maps a page to the id of its scrollable container, if any. The id is the
+/// same string the page renderer passes to `page_scroll_handle`, so
+/// `reveal_tab` can never drift from the rendered scrollers. Pages without a
+/// scrollable value panel return `None`.
+fn page_scroll_id(nav: PreferencesNav) -> Option<&'static str> {
+    match nav {
+        PreferencesNav::Settings => Some("preferences-settings-scroll"),
+        PreferencesNav::File => Some("preferences-file-scroll"),
+        PreferencesNav::Theme => Some("preferences-theme-scroll"),
+        PreferencesNav::Image => Some("preferences-image-scroll"),
+        PreferencesNav::Sidebar => Some("preferences-sidebar-scroll"),
+        PreferencesNav::Shortcuts => Some("preferences-shortcuts-scroll"),
+        PreferencesNav::Editor | PreferencesNav::StatusBar => None,
+    }
+}
 
 /// High-contrast keyboard focus ring colour for the given background fill.
 ///
@@ -2100,14 +2115,18 @@ impl PreferencesWindow {
             .clone()
     }
 
-    /// Scrolls the page scroller that owns the tab target `key` so the target
-    /// comes into view. Only the rendered page has a memoized scroll handle,
-    /// and the owning viewport is the innermost (smallest-area) one whose
-    /// bounds contain the target's center. A target that was never painted, or
-    /// that no rendered scroller contains, is a silent no-op. The offset is
-    /// applied without clamping here: gpui re-clamps it during the next
-    /// prepaint, so no timers or notifications are needed.
+    /// Scrolls the active page's scroller so the tab target `key` comes into
+    /// view. The page named by `self.nav` owns exactly one scroller, keyed by
+    /// `page_scroll_id`; vertical scrolling is delegated to
+    /// `reveal_scroll_offset`. A target that was never painted, that lives on
+    /// a page without a scroller, or whose center falls outside the scroller's
+    /// horizontal span is a silent no-op. The offset is applied without
+    /// clamping here: gpui re-clamps it during the next prepaint, so no timers
+    /// or notifications are needed.
     fn reveal_tab(&self, key: &str) {
+        let Some(id) = page_scroll_id(self.nav) else {
+            return;
+        };
         let target = self
             .tab_bounds
             .borrow()
@@ -2117,26 +2136,22 @@ impl PreferencesWindow {
         let Some(target) = target else {
             return;
         };
-        let handles = self.page_scroll_handles.borrow();
-        let mut best: Option<(f32, &ScrollHandle)> = None;
-        for handle in handles.values() {
-            let viewport = handle.bounds();
-            if viewport.size.height <= px(0.0) || !viewport.contains(&target.center()) {
-                continue;
-            }
-            let area = viewport.size.width.as_f32() * viewport.size.height.as_f32();
-            let better = match best {
-                None => true,
-                Some((best_area, _)) => area < best_area,
-            };
-            if better {
-                best = Some((area, handle));
-            }
-        }
-        let Some((_, handle)) = best else {
+        // Clone the handle out so the map borrow is dropped before set_offset.
+        let Some(handle) = self.page_scroll_handles.borrow().get(id).cloned() else {
             return;
         };
-        let next = reveal_scroll_offset(handle.bounds(), target, handle.offset(), px(24.0));
+        let viewport = handle.bounds();
+        if viewport.size.height <= px(0.0) {
+            // The page has not been painted yet; nothing to scroll into view.
+            return;
+        }
+        // Only vertical motion is owned here: a target whose center falls
+        // outside the scroller's horizontal span is not ours to scroll.
+        let center_x = target.center().x;
+        if center_x < viewport.origin.x || center_x > viewport.origin.x + viewport.size.width {
+            return;
+        }
+        let next = reveal_scroll_offset(viewport, target, handle.offset(), px(24.0));
         if next != handle.offset() {
             handle.set_offset(next);
         }
@@ -5169,8 +5184,8 @@ mod tests {
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
-        dropdown_panel_placement, focus_ring_color, nav_border_color, reveal_scroll_offset, Theme,
-        DROPDOWN_PANEL_GAP, Bounds, Point, px, Size,
+        dropdown_panel_placement, focus_ring_color, nav_border_color, page_scroll_id,
+        reveal_scroll_offset, Theme, DROPDOWN_PANEL_GAP, Bounds, Point, px, Size,
     };
     use crate::components::SaveDocument;
     use crate::config::VelotypeConfigDirs;
@@ -7235,5 +7250,185 @@ mod tests {
             .read_with(cx, |view, _| view.outline_visible)
             .expect("preferences window should be readable");
         assert_ne!(outline_after, outline_before);
+    }
+
+    #[gpui::test]
+    async fn f17_arrow_down_scrolls_focused_widget_into_view(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        // Settings, File, Theme, Image, Editor, Sidebar, Shortcuts
+        for _ in 0..6 {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Shortcuts
+        );
+        redraw_preferences(cx, window);
+
+        // Right from the category list enters the first widget on the page.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("right").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        let shortcut_keys: Vec<String> = (0..40)
+            .map(|index| format!("prefs-tab-shortcut-{index}"))
+            .collect();
+        let shortcut_key_refs: Vec<&str> =
+            shortcut_keys.iter().map(String::as_str).collect();
+        assert_eq!(
+            focused_key(cx, window, &shortcut_key_refs).as_deref(),
+            Some("prefs-tab-shortcut-0")
+        );
+
+        let handle = window
+            .read_with(cx, |view, _| {
+                view.page_scroll_handles
+                    .borrow()
+                    .get("preferences-shortcuts-scroll")
+                    .cloned()
+            })
+            .expect("preferences window should be readable")
+            .expect("shortcuts page should register its scroll handle");
+        assert_eq!(handle.offset().y, px(0.0));
+
+        // Walk far enough down the shortcuts list that focus passes the fold.
+        for _ in 0..15 {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+            redraw_preferences(cx, window);
+        }
+
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Shortcuts
+        );
+        let offset = handle.offset();
+        assert!(
+            offset.y < px(0.0),
+            "focused widget should be scrolled into view, offset stayed at {offset:?}"
+        );
+
+        // The focused widget sits inside the visible viewport (sub-pixel slack).
+        let focused = window
+            .update(cx, |view, window, _cx| view.focused_tab_key(window))
+            .expect("preferences window should be readable")
+            .expect("a shortcuts widget should still be focused");
+        let (target, viewport) = window
+            .read_with(cx, |view, _| {
+                (
+                    *view
+                        .tab_bounds
+                        .borrow()
+                        .get(&focused)
+                        .expect("focused widget should be painted"),
+                    view.page_scroll_handle("preferences-shortcuts-scroll").bounds(),
+                )
+            })
+            .expect("preferences window should be readable");
+        assert!(
+            target.top() >= viewport.top() - px(0.5)
+                && target.bottom() <= viewport.bottom() + px(0.5),
+            "focused widget {focused} at {target:?} should sit inside viewport {viewport:?}"
+        );
+    }
+
+    #[test]
+    fn page_scroll_id_covers_every_nav_variant() {
+        assert_eq!(
+            page_scroll_id(PreferencesNav::Settings),
+            Some("preferences-settings-scroll")
+        );
+        assert_eq!(
+            page_scroll_id(PreferencesNav::File),
+            Some("preferences-file-scroll")
+        );
+        assert_eq!(
+            page_scroll_id(PreferencesNav::Theme),
+            Some("preferences-theme-scroll")
+        );
+        assert_eq!(
+            page_scroll_id(PreferencesNav::Image),
+            Some("preferences-image-scroll")
+        );
+        assert_eq!(
+            page_scroll_id(PreferencesNav::Sidebar),
+            Some("preferences-sidebar-scroll")
+        );
+        assert_eq!(
+            page_scroll_id(PreferencesNav::Shortcuts),
+            Some("preferences-shortcuts-scroll")
+        );
+        assert_eq!(page_scroll_id(PreferencesNav::Editor), None);
+        assert_eq!(page_scroll_id(PreferencesNav::StatusBar), None);
+    }
+
+    #[gpui::test]
+    async fn f18_every_scrollable_page_renders_with_positive_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        // Walk the full nav order once, checking each page's scroller.
+        for step in 0..8 {
+            if step > 0 {
+                cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+                cx.run_until_parked();
+            }
+            redraw_preferences(cx, window);
+            let (nav, id) = window
+                .read_with(cx, |view, _| (view.nav, page_scroll_id(view.nav)))
+                .expect("preferences window should be readable");
+            let Some(id) = id else {
+                continue;
+            };
+            let bounds = window
+                .read_with(cx, |view, _| {
+                    view.page_scroll_handles
+                        .borrow()
+                        .get(id)
+                        .map(|handle| handle.bounds())
+                })
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| panic!("{nav:?} should register its scroll handle"));
+            assert!(
+                bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
+                "{nav:?} scroller {id} should have positive bounds after render, got {bounds:?}"
+            );
+        }
+
+        // One more step cycles back to the first page.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+        cx.run_until_parked();
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Settings
+        );
     }
 }
