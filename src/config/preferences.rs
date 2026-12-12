@@ -1530,12 +1530,14 @@ enum PreferencesNav {
 }
 
 /// One scrollable region whose offset the keyboard reveal logic owns. Every
-/// preferences page gets a `Page` region today; a `Dropdown` variant can be
-/// added later for the theme dropdown overlay list.
+/// preferences page gets a `Page` region, and the floating dropdown overlay
+/// gets a `Dropdown` region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollRegion {
     /// The value panel of a preferences page.
     Page(PreferencesNav),
+    /// The floating dropdown overlay list.
+    Dropdown,
 }
 
 impl ScrollRegion {
@@ -1552,6 +1554,7 @@ impl ScrollRegion {
             ScrollRegion::Page(PreferencesNav::Sidebar) => "preferences-sidebar-scroll",
             ScrollRegion::Page(PreferencesNav::Shortcuts) => "preferences-shortcuts-scroll",
             ScrollRegion::Page(PreferencesNav::StatusBar) => "preferences-statusbar-scroll",
+            ScrollRegion::Dropdown => DROPDOWN_OVERLAY_ID,
         }
     }
 }
@@ -1653,6 +1656,9 @@ pub(crate) struct PreferencesWindow {
     image_dropdown_open: bool,
     /// Last painted window-space bounds of each dropdown trigger, indexed by `DropdownSlot`.
     dropdown_trigger_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; DROPDOWN_SLOT_COUNT]>>,
+    /// Last painted window-space bounds of the open dropdown's rows, in row
+    /// order inside the overlay list.
+    dropdown_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     dropdown_highlight: usize,
     /// Command awaiting a replacement keystroke.
     recording_shortcut: Option<ShortcutCommand>,
@@ -2108,6 +2114,7 @@ impl PreferencesWindow {
             dropdown_trigger_bounds: Rc::new(
                 RefCell::new([None; DROPDOWN_SLOT_COUNT]),
             ),
+            dropdown_row_bounds: Rc::new(RefCell::new(Vec::new())),
             saved_reveal_diagram_source_on_double_click: preferences
                 .reveal_diagram_source_on_double_click,
             saved_files_visible: preferences.workspace.files_visible,
@@ -2180,13 +2187,22 @@ impl PreferencesWindow {
         let previous = self.active_scroll_region.borrow_mut().replace(region);
         let body = body(self);
         *self.active_scroll_region.borrow_mut() = previous;
-        body.id(region.id())
+        self.scroll_container(region, body)
             .w_full()
             .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .overflow_y_scroll()
             .pr(px(4.0))
+    }
+
+    /// Applies the shared scrolling-container styling: the region's stable id,
+    /// vertical overflow scrolling, and the memoized scroll handle. Pages and
+    /// the dropdown overlay both route through here so their div id, scroller,
+    /// and reveal logic can never drift apart.
+    fn scroll_container(&self, region: ScrollRegion, container: Div) -> gpui::Stateful<Div> {
+        container
+            .id(region.id())
+            .overflow_y_scroll()
             .track_scroll(&self.page_scroll_handle(region.id()))
     }
 
@@ -2228,6 +2244,42 @@ impl PreferencesWindow {
             return;
         }
         let next = reveal_scroll_offset(viewport, target, handle.offset(), px(24.0));
+        if next != handle.offset() {
+            handle.set_offset(next);
+        }
+    }
+
+    /// Scrolls the dropdown overlay's scroller so the highlighted row comes
+    /// into view, using the row bounds recorded by the overlay list's prepaint
+    /// hook and the insets math in `reveal_scroll_offset`. A missing handle,
+    /// an unpainted overlay, or a zero-size row is a silent no-op.
+    fn reveal_dropdown_row(&self) {
+        let Some(row) = self
+            .dropdown_row_bounds
+            .borrow()
+            .get(self.dropdown_highlight)
+            .copied()
+        else {
+            return;
+        };
+        if row.size.width <= px(0.0) || row.size.height <= px(0.0) {
+            return;
+        }
+        // Clone the handle out so the map borrow is dropped before set_offset.
+        let Some(handle) = self
+            .page_scroll_handles
+            .borrow()
+            .get(ScrollRegion::Dropdown.id())
+            .cloned()
+        else {
+            return;
+        };
+        let viewport = handle.bounds();
+        if viewport.size.height <= px(0.0) {
+            // The overlay has not been painted yet; nothing to scroll into view.
+            return;
+        }
+        let next = reveal_scroll_offset(viewport, row, handle.offset(), px(4.0));
         if next != handle.offset() {
             handle.set_offset(next);
         }
@@ -2912,12 +2964,14 @@ impl PreferencesWindow {
                 match event.keystroke.key.as_str() {
                     "up" => {
                         self.move_dropdown_highlight(-1);
+                        self.reveal_dropdown_row();
                         cx.notify();
                         cx.stop_propagation();
                         return;
                     }
                     "down" => {
                         self.move_dropdown_highlight(1);
+                        self.reveal_dropdown_row();
                         cx.notify();
                         cx.stop_propagation();
                         return;
@@ -3576,13 +3630,11 @@ impl PreferencesWindow {
             top_inset,
         );
 
-        let mut panel = div()
-            .id(DROPDOWN_OVERLAY_ID)
+        let panel = div()
             .absolute()
             .left(px(placement.left))
             .w(px(placement.width))
             .max_h(px(placement.max_height))
-            .overflow_y_scroll()
             .p(px(DROPDOWN_PANEL_PADDING))
             .flex()
             .flex_col()
@@ -3597,6 +3649,7 @@ impl PreferencesWindow {
                 cx.stop_propagation()
             })
             .child(list);
+        let mut panel = self.scroll_container(ScrollRegion::Dropdown, panel);
 
         if placement.above {
             panel = panel.bottom(px(viewport_height - placement.offset));
@@ -3606,7 +3659,25 @@ impl PreferencesWindow {
         Some(panel.into_any_element())
     }
 
+    /// Builds the open dropdown's row list and records every row's painted
+    /// bounds so `reveal_dropdown_row` can scroll the highlight into view.
     fn open_dropdown_list(
+        &self,
+        theme: &Theme,
+        strings: &crate::i18n::I18nStrings,
+        cx: &mut Context<Self>,
+    ) -> Option<(DropdownSlot, usize, Div)> {
+        let (slot, row_count, list) = self.build_dropdown_list(theme, strings, cx)?;
+        let rows = self.dropdown_row_bounds.clone();
+        let list = list.on_children_prepainted(move |child_bounds, _window, _cx| {
+            let mut rows = rows.borrow_mut();
+            rows.clear();
+            rows.extend_from_slice(&child_bounds);
+        });
+        Some((slot, row_count, list))
+    }
+
+    fn build_dropdown_list(
         &self,
         theme: &Theme,
         strings: &crate::i18n::I18nStrings,
@@ -7815,6 +7886,84 @@ mod tests {
             "PicGo Image page tab should wrap back to the URL field"
         );
         redraw_preferences(cx, picgo_window);
+    }
+
+    #[gpui::test]
+    async fn f19_dropdown_highlight_scrolls_overlay_rows_into_view(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        // 80 themes vastly exceed the overlay's max height, so walking the
+        // highlight down the list must scroll the overlay scroller.
+        let theme_options: Vec<ThemeCatalogEntry> = (0..80)
+            .map(|i| ThemeCatalogEntry {
+                id: format!("theme-{i}"),
+                name: format!("Theme {i}"),
+            })
+            .collect();
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                theme_options,
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        // Navigate to Theme page (two "down" presses on Settings page body).
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+        cx.run_until_parked();
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+        cx.run_until_parked();
+
+        window.update(cx, |view, _, _| {
+            view.theme_dropdown_open = true;
+            view.reset_dropdown_highlight();
+        }).expect("window should be updateable");
+        // Paint the overlay once so its rows record bounds.
+        redraw_preferences(cx, window);
+
+        for _ in 0..60 {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+            redraw_preferences(cx, window);
+        }
+
+        window.read_with(cx, |view, _| {
+            assert_eq!(view.dropdown_highlight, 60);
+            let handle = view
+                .page_scroll_handles
+                .borrow()
+                .get("preferences-dropdown-overlay")
+                .cloned()
+                .expect("dropdown overlay should have a tracked scroll handle");
+            assert!(
+                handle.offset().y < px(0.0),
+                "highlighted row should be scrolled into view, overlay offset was {:?}",
+                handle.offset()
+            );
+            assert!(
+                handle.bounds().size.height < px(60.0 * 36.0),
+                "overlay viewport should be height-constrained, got {:?}",
+                handle.bounds().size.height
+            );
+            // If the recorded row list is empty here, the prepaint wiring is
+            // broken, not the assertion.
+            let rows = view.dropdown_row_bounds.borrow();
+            let row = rows
+                .get(60)
+                .copied()
+                .expect("row bounds should be recorded for every dropdown row");
+            let viewport = handle.bounds();
+            assert!(
+                row.origin.y >= viewport.origin.y - px(1.0),
+                "row 60 top should sit inside the overlay viewport: {row:?} vs {viewport:?}"
+            );
+            assert!(
+                row.origin.y + row.size.height
+                    <= viewport.origin.y + viewport.size.height + px(1.0),
+                "row 60 bottom should sit inside the overlay viewport: {row:?} vs {viewport:?}"
+            );
+        }).expect("window should be readable");
     }
 
     #[gpui::test]
