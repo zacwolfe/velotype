@@ -8164,6 +8164,127 @@ mod tests {
         );
     }
 
+    /// Report 20: arrow keys alone must reach every mutating widget on every
+    /// preferences page. Shortcuts is skipped on purpose: its Record/Reset
+    /// pair sits side by side, so geometric Down ordering is ambiguous.
+    #[gpui::test]
+    async fn f20_arrow_keys_walk_every_stop_on_each_page(cx: &mut TestAppContext) {
+        let pages: [(PreferencesNav, &[&str]); 7] = [
+            (PreferencesNav::Settings, &["prefs-tab-auto-updates", "prefs-tab-associate"]),
+            (
+                PreferencesNav::File,
+                &["prefs-tab-startup-open", "prefs-tab-foreground", "prefs-tab-single-instance"],
+            ),
+            (
+                PreferencesNav::Theme,
+                &["prefs-tab-theme", "prefs-tab-font-body", "prefs-tab-font-code", "prefs-tab-font-ui"],
+            ),
+            (
+                PreferencesNav::Image,
+                &[
+                    "prefs-tab-image-paste-action",
+                    "prefs-tab-image-reveal-on-click",
+                    "prefs-tab-image-reveal-diagram-source",
+                ],
+            ),
+            (
+                PreferencesNav::Editor,
+                &[
+                    "prefs-tab-editor-reveal-source-on-focus",
+                    "prefs-tab-editor-show-table-headers",
+                    "prefs-tab-editor-tables-as-markdown",
+                ],
+            ),
+            (
+                PreferencesNav::Sidebar,
+                &["prefs-tab-sidebar-files-visible", "prefs-tab-sidebar-outline-visible"],
+            ),
+            (
+                PreferencesNav::StatusBar,
+                &[
+                    "prefs-tab-statusbar-enabled",
+                    "prefs-tab-statusbar-word-count",
+                    "prefs-tab-statusbar-cursor-position",
+                    "prefs-tab-statusbar-sidebar-toggle",
+                    "prefs-tab-statusbar-mode-switch",
+                ],
+            ),
+        ];
+
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        let nav = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable")
+        };
+        let press = |cx: &mut TestAppContext, key: &str| {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse(key).unwrap());
+            cx.run_until_parked();
+        };
+        let order = PreferencesWindow::nav_order();
+
+        for (page, stops) in pages {
+            let index = order
+                .iter()
+                .position(|nav| *nav == page)
+                .expect("page should appear in nav order");
+            focus_page_from_list(cx, window, index);
+            assert_eq!(nav(cx), page, "should be on the {page:?} page");
+
+            // Right from the category list enters the first stop.
+            press(cx, "right");
+            assert_eq!(
+                focused_key(cx, window, stops).as_deref(),
+                Some(stops[0]),
+                "right should enter the first stop of the {page:?} page"
+            );
+
+            // Down walks the remaining stops in order.
+            for (k, stop) in stops.iter().enumerate().skip(1) {
+                press(cx, "down");
+                redraw_preferences(cx, window);
+                assert_eq!(
+                    focused_key(cx, window, stops).as_deref(),
+                    Some(*stop),
+                    "down #{k} on the {page:?} page should reach {stop}"
+                );
+            }
+
+            // Down on the last stop holds position and must not change the
+            // category.
+            press(cx, "down");
+            redraw_preferences(cx, window);
+            assert_eq!(
+                focused_key(cx, window, stops).as_deref(),
+                Some(stops[stops.len() - 1]),
+                "down on the last {page:?} stop should hold position"
+            );
+            assert_eq!(nav(cx), page, "down on the last {page:?} stop must not change the category");
+
+            // Up returns through every stop back to the first.
+            for stop in stops.iter().rev().skip(1) {
+                press(cx, "up");
+                redraw_preferences(cx, window);
+                assert_eq!(
+                    focused_key(cx, window, stops).as_deref(),
+                    Some(*stop),
+                    "up on the {page:?} page should return through every stop"
+                );
+            }
+
+        }
+    }
+
     #[gpui::test]
     async fn f18_every_page_tab_traversal_is_exact(cx: &mut TestAppContext) {
         let settings: [&str; 2] = ["prefs-tab-auto-updates", "prefs-tab-associate"];
