@@ -5667,15 +5667,22 @@ impl Render for PreferencesWindow {
                                         .w_full()
                                         .flex()
                                         .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .min_h(relative(1.0))
-                                        .child(this.render_image_page(
-                                            &theme,
-                                            &strings,
-                                            window,
-                                            cx,
-                                        )),
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex_shrink_0()
+                                                .min_h(relative(1.0))
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(this.render_image_page(
+                                                    &theme,
+                                                    &strings,
+                                                    window,
+                                                    cx,
+                                                )),
+                                        ),
                                     PreferencesNav::Editor => div()
                                         .w_full()
                                         .h_full()
