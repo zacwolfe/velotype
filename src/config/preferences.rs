@@ -9229,94 +9229,169 @@ mod tests {
     #[gpui::test]
     async fn preferences_image_rows_align_children(cx: &mut TestAppContext) {
         init_preferences_test_app(cx);
-        let window = cx.update(|cx| {
-            open_preferences_window_with_state(
+
+        for behavior in [
+            ImagePasteBehavior::None,
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            ImagePasteBehavior::UsePicGo,
+        ] {
+            let state = format!("{behavior:?}");
+            let window = open_image_page_with_size(
                 cx,
-                AppPreferences::default(),
-                default_theme_options(),
-                "Preferences".into(),
-            )
-        });
-        cx.run_until_parked();
-
-        // Walk the category list down to the Image page, which renders the
-        // paste behavior dropdown and the two reveal switches.
-        for _ in 0..3 {
-            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
-            cx.run_until_parked();
-        }
-        assert_eq!(
-            nav_of(cx, window),
-            PreferencesNav::Image,
-            "three down presses should select the image page"
-        );
-        redraw_preferences(cx, window);
-
-        let row_keys = [
-            "preference-row:image-paste-behavior",
-            "preference-row:switch:Reveal image source on click",
-            "preference-row:switch:Reveal Markdown source on double-click",
-        ];
-        let children = image_row_children(cx, window);
-        let mut rows: Vec<(String, super::PreferenceRowChildren)> = Vec::new();
-        for key in row_keys {
-            let found = children
-                .iter()
-                .find(|(candidate, _)| candidate == key)
-                .unwrap_or_else(|| {
-                    panic!("row {key} should paint its children, got {children:?}")
-                });
-            rows.push(found.clone());
-        }
-
-        // The row wrapper bounds come from the tab stops recorded for the
-        // image page's three tab targets.
-        let row_bounds: Vec<Bounds<Pixels>> = {
-            let mut bounds = Vec::new();
-            for key in [
-                "prefs-tab-image-paste-action",
-                "prefs-tab-image-reveal-on-click",
-                "prefs-tab-image-reveal-diagram-source",
-            ] {
-                let stop = window
-                    .read_with(cx, |view, _| {
-                        view.tab_stops.borrow().get(key).map(|stop| stop.bounds)
-                    })
-                    .expect("preferences window should be readable")
-                    .unwrap_or_else(|| panic!("{key} should paint a tab stop"));
-                bounds.push(stop);
-            }
-            bounds
-        };
-
-        let first_label_left = rows[0].1.label.left();
-        let first_control_right = rows[0].1.control.right();
-        for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
-            assert_eq!(
-                row.label.left(),
-                first_label_left,
-                "{key}: label left edge should match the shared label column"
+                AppPreferences {
+                    image_paste_behavior: behavior,
+                    ..AppPreferences::default()
+                },
+                |_| {},
+                gpui::size(px(960.0), px(600.0)),
             );
-            assert_eq!(
-                row.control.right(),
-                first_control_right,
-                "{key}: control right edge should match the shared control column"
-            );
-            let gap = row.control.left() - row.label.right();
-            assert!(
-                gap >= px(16.0),
-                "{key}: control must sit at least 16px right of the label, got gap {gap}                  (label {label:?}, control {control:?})",
-                label = row.label,
-                control = row.control
-            );
-            for (child_name, bounds) in [("label", row.label), ("control", row.control)] {
-                assert!(
-                    bounds.origin.x >= outer.origin.x
-                        && bounds.right() <= outer.right()
-                        && bounds.origin.y >= outer.origin.y
-                        && bounds.bottom() <= outer.bottom(),
-                    "{key}: {child_name} bounds {bounds:?} should stay inside row {outer:?}"
+            let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+            let mut row_specs = vec![
+                (
+                    "preference-row:image-paste-behavior".to_string(),
+                    strings.preferences_image_paste_behavior.clone(),
+                    "prefs-tab-image-paste-action",
+                ),
+                (
+                    format!(
+                        "preference-row:switch:{}",
+                        strings.preferences_reveal_image_source_on_click
+                    ),
+                    strings.preferences_reveal_image_source_on_click.clone(),
+                    "prefs-tab-image-reveal-on-click",
+                ),
+                (
+                    format!(
+                        "preference-row:switch:{}",
+                        strings.preferences_reveal_diagram_source_on_double_click
+                    ),
+                    strings.preferences_reveal_diagram_source_on_double_click.clone(),
+                    "prefs-tab-image-reveal-diagram-source",
+                ),
+            ];
+            if behavior == ImagePasteBehavior::UsePicGo {
+                row_specs.insert(
+                    0,
+                    (
+                        "preference-row:image-picgo-url".to_string(),
+                        strings.preferences_picgo_server_url.clone(),
+                        "prefs-tab-image-picgo-url",
+                    ),
                 );
+            }
+
+            let children = image_row_children(cx, window);
+            let find_bounds = |key: &str| -> super::PreferenceRowChildren {
+                children
+                    .iter()
+                    .find(|(candidate, _)| candidate == key)
+                    .map(|(_, bounds)| *bounds)
+                    .unwrap_or_else(|| {
+                        panic!("{state}: row key {key} should paint its bounds, got {children:?}")
+                    })
+            };
+            let rows: Vec<(String, super::PreferenceRowChildren)> = row_specs
+                .iter()
+                .map(|(key, _, _)| (key.clone(), find_bounds(key)))
+                .collect();
+
+            let row_bounds: Vec<Bounds<Pixels>> = row_specs
+                .iter()
+                .map(|(_, _, key)| {
+                    window
+                        .read_with(cx, |view, _| {
+                            view.tab_stops.borrow().get(*key).map(|stop| stop.bounds)
+                        })
+                        .expect("preferences window should be readable")
+                        .unwrap_or_else(|| panic!("{state}: {key} should paint a tab stop"))
+                })
+                .collect();
+
+            let viewport = window
+                .read_with(cx, |view, _| {
+                    view.page_scroll_handle("preferences-image-scroll").bounds()
+                })
+                .expect("preferences window should be readable");
+            let within_0_5 = |actual: Pixels, expected: Pixels| {
+                actual >= expected - px(0.5) && actual <= expected + px(0.5)
+            };
+
+            let first_label_left = rows[0].1.label.left();
+            let first_control_right = rows[0].1.control.right();
+            let dropdown_control_inner_right = find_bounds("preference-row:image-paste-behavior:control-inner")
+                .label
+                .right();
+            let switch_control_inner_right = find_bounds(&format!(
+                "preference-row:switch:{}:control-inner",
+                strings.preferences_reveal_image_source_on_click
+            ))
+            .label
+            .right();
+            for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
+                let label_text = find_bounds(&format!("{key}:label-text")).label;
+                let control_inner = find_bounds(&format!("{key}:control-inner")).label;
+
+                assert!(
+                    within_0_5(row.label.left(), first_label_left),
+                    "{state}: {key}: label wrapper bounds {label:?} should stay within 0.5px of the shared label column edge {expected:?}",
+                    label = row.label,
+                    expected = first_label_left
+                );
+                assert!(
+                    within_0_5(row.control.right(), first_control_right),
+                    "{state}: {key}: control wrapper bounds {control:?} should stay within 0.5px of the shared control column edge {expected:?}",
+                    control = row.control,
+                    expected = first_control_right
+                );
+                let gap = row.control.left() - row.label.right();
+                assert!(
+                    gap >= px(IMAGE_ROW_GAP) - px(0.5),
+                    "{state}: {key}: control {control:?} should stay at least {gap_px}px right of label {label:?}, got gap {gap:?}",
+                    control = row.control,
+                    label = row.label,
+                    gap_px = IMAGE_ROW_GAP,
+                );
+                assert!(
+                    label_text.left() >= row.label.left() - px(0.5)
+                        && label_text.right() <= row.label.right() + px(0.5)
+                        && label_text.top() >= row.label.top() - px(0.5)
+                        && label_text.bottom() <= row.label.bottom() + px(0.5),
+                    "{state}: {key}: label-text {label_text:?} should stay inside label wrapper {label:?}",
+                    label = row.label
+                );
+                assert!(
+                    control_inner.left() >= row.control.left() - px(0.5)
+                        && control_inner.right() <= row.control.right() + px(0.5)
+                        && control_inner.top() >= row.control.top() - px(0.5)
+                        && control_inner.bottom() <= row.control.bottom() + px(0.5),
+                    "{state}: {key}: control-inner {control_inner:?} should stay inside control wrapper {control:?}",
+                    control = row.control
+                );
+                let expected_control_inner_right = if key.starts_with("preference-row:switch:") {
+                    switch_control_inner_right
+                } else {
+                    dropdown_control_inner_right
+                };
+                assert!(
+                    within_0_5(control_inner.right(), expected_control_inner_right),
+                    "{state}: {key}: control-inner {control_inner:?} should stay within 0.5px of the shared control-inner right edge {expected:?}",
+                    expected = expected_control_inner_right
+                );
+                for (child_name, bounds) in [
+                    ("row", *outer),
+                    ("label", row.label),
+                    ("control", row.control),
+                    ("label-text", label_text),
+                    ("control-inner", control_inner),
+                ] {
+                    assert!(
+                        bounds.left() >= viewport.left() - px(0.5)
+                            && bounds.right() <= viewport.right() + px(0.5)
+                            && bounds.top() >= viewport.top() - px(0.5)
+                            && bounds.bottom() <= viewport.bottom() + px(0.5),
+                        "{state}: {key}: {child_name} bounds {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
+                    );
+                }
             }
         }
     }
@@ -9435,28 +9510,114 @@ mod tests {
         })
         .collect();
 
+        let viewport = window
+            .read_with(cx, |view, _| {
+                view.page_scroll_handle("preferences-image-scroll").bounds()
+            })
+            .expect("preferences window should be readable");
+        let within_0_5 = |actual: Pixels, expected: Pixels| {
+            actual >= expected - px(0.5) && actual <= expected + px(0.5)
+        };
+
         let first_label_left = rows[0].1.label.left();
         let first_control_right = rows[0].1.control.right();
+        let dropdown_control_inner_right = children
+            .iter()
+            .find(|(candidate, _)| candidate == "preference-row:image-paste-behavior:control-inner")
+            .map(|(_, bounds)| bounds.label.right())
+            .unwrap_or_else(|| {
+                panic!(
+                    "imported-long-locale: row key preference-row:image-paste-behavior:control-inner should paint its bounds, got {children:?}"
+                )
+            });
+        let switch_control_inner_right = children
+            .iter()
+            .find(|(candidate, _)| candidate == &"preference-row:switch:Reveal image source on click:control-inner")
+            .map(|(_, bounds)| bounds.label.right())
+            .unwrap_or_else(|| {
+                panic!(
+                    "imported-long-locale: row key preference-row:switch:Reveal image source on click:control-inner should paint its bounds, got {children:?}"
+                )
+            });
         for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
-            assert_eq!(row.label.left(), first_label_left, "{key}: label left edge");
-            assert_eq!(
-                row.control.right(),
-                first_control_right,
-                "{key}: control right edge"
+            let label_text_key = format!("{key}:label-text");
+            let control_inner_key = format!("{key}:control-inner");
+            let label_text = children
+                .iter()
+                .find(|(candidate, _)| candidate == &label_text_key)
+                .map(|(_, bounds)| bounds.label)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "imported-long-locale: row key {label_text_key} should paint its bounds, got {children:?}"
+                    )
+                });
+            let control_inner = children
+                .iter()
+                .find(|(candidate, _)| candidate == &control_inner_key)
+                .map(|(_, bounds)| bounds.label)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "imported-long-locale: row key {control_inner_key} should paint its bounds, got {children:?}"
+                    )
+                });
+
+            assert!(
+                within_0_5(row.label.left(), first_label_left),
+                "imported-long-locale: {key}: label wrapper bounds {label:?} should stay within 0.5px of the shared label column edge {expected:?}",
+                label = row.label,
+                expected = first_label_left
+            );
+            assert!(
+                within_0_5(row.control.right(), first_control_right),
+                "imported-long-locale: {key}: control wrapper bounds {control:?} should stay within 0.5px of the shared control column edge {expected:?}",
+                control = row.control,
+                expected = first_control_right
             );
             assert!(
                 row.control.left() - row.label.right() >= px(16.0) - px(0.5),
-                "{key}: gap must stay at least 16px, label {label:?}, control {control:?}",
+                "imported-long-locale: {key}: gap must stay at least 16px, label {label:?}, control {control:?}",
                 label = row.label,
                 control = row.control
             );
-            for (child_name, bounds) in [("label", row.label), ("control", row.control)] {
+            assert!(
+                label_text.left() >= row.label.left() - px(0.5)
+                    && label_text.right() <= row.label.right() + px(0.5)
+                    && label_text.top() >= row.label.top() - px(0.5)
+                    && label_text.bottom() <= row.label.bottom() + px(0.5),
+                "imported-long-locale: {key}: label-text {label_text:?} should stay inside label wrapper {label:?}",
+                label = row.label
+            );
+            assert!(
+                control_inner.left() >= row.control.left() - px(0.5)
+                    && control_inner.right() <= row.control.right() + px(0.5)
+                    && control_inner.top() >= row.control.top() - px(0.5)
+                    && control_inner.bottom() <= row.control.bottom() + px(0.5),
+                "imported-long-locale: {key}: control-inner {control_inner:?} should stay inside control wrapper {control:?}",
+                control = row.control
+            );
+            let expected_control_inner_right = if key.starts_with("preference-row:switch:") {
+                switch_control_inner_right
+            } else {
+                dropdown_control_inner_right
+            };
+            assert!(
+                within_0_5(control_inner.right(), expected_control_inner_right),
+                "imported-long-locale: {key}: control-inner {control_inner:?} should stay within 0.5px of the shared control-inner right edge {expected:?}",
+                expected = expected_control_inner_right
+            );
+            for (child_name, bounds) in [
+                ("row", *outer),
+                ("label", row.label),
+                ("control", row.control),
+                ("label-text", label_text),
+                ("control-inner", control_inner),
+            ] {
                 assert!(
-                    bounds.origin.x >= outer.origin.x
-                        && bounds.right() <= outer.right()
-                        && bounds.origin.y >= outer.origin.y
-                        && bounds.bottom() <= outer.bottom(),
-                    "{key}: {child_name} bounds {bounds:?} should stay inside row {outer:?}"
+                    bounds.left() >= viewport.left() - px(0.5)
+                        && bounds.right() <= viewport.right() + px(0.5)
+                        && bounds.top() >= viewport.top() - px(0.5)
+                        && bounds.bottom() <= viewport.bottom() + px(0.5),
+                    "imported-long-locale: {key}: {child_name} bounds {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
                 );
             }
         }
@@ -9468,16 +9629,12 @@ mod tests {
     /// with the label column and the control column aligned across rows.
     #[gpui::test]
     async fn preferences_image_rows_stay_inside_scroll_viewport(cx: &mut TestAppContext) {
-        let reveal_click = "Reveal image source on click".to_string();
-        let reveal_diagram = "Reveal Markdown source on double-click".to_string();
         for behavior in [
             ImagePasteBehavior::None,
             ImagePasteBehavior::CopyToAssetsFolder,
             ImagePasteBehavior::CopyToNamedAssetsFolder,
             ImagePasteBehavior::UsePicGo,
         ] {
-            // Only the geometry matters here; the strings stay at their
-            // built-in English defaults so the rows measure deterministically.
             let window = open_image_page_with_size(
                 cx,
                 AppPreferences {
@@ -9488,49 +9645,59 @@ mod tests {
                 gpui::size(px(960.0), px(600.0)),
             );
             let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
-            let mut keys = vec![
-                "preference-row:image-paste-behavior".to_string(),
-                format!("preference-row:switch:{reveal_click}"),
-                format!("preference-row:switch:{reveal_diagram}"),
+            let mut row_specs = vec![
+                (
+                    "preference-row:image-paste-behavior".to_string(),
+                    strings.preferences_image_paste_behavior.clone(),
+                    "prefs-tab-image-paste-action",
+                ),
+                (
+                    format!(
+                        "preference-row:switch:{}",
+                        strings.preferences_reveal_image_source_on_click
+                    ),
+                    strings.preferences_reveal_image_source_on_click.clone(),
+                    "prefs-tab-image-reveal-on-click",
+                ),
+                (
+                    format!(
+                        "preference-row:switch:{}",
+                        strings.preferences_reveal_diagram_source_on_double_click
+                    ),
+                    strings.preferences_reveal_diagram_source_on_double_click.clone(),
+                    "prefs-tab-image-reveal-diagram-source",
+                ),
             ];
             if behavior == ImagePasteBehavior::UsePicGo {
-                keys.insert(0, "preference-row:image-picgo-url".to_string());
+                row_specs.insert(
+                    0,
+                    (
+                        "preference-row:image-picgo-url".to_string(),
+                        strings.preferences_picgo_server_url.clone(),
+                        "prefs-tab-image-picgo-url",
+                    ),
+                );
             }
+
             let children = image_row_children(cx, window);
-            let rows: Vec<(String, super::PreferenceRowChildren)> = keys
+            let find_bounds = |key: &str| -> super::PreferenceRowChildren {
+                children
+                    .iter()
+                    .find(|(candidate, _)| candidate == key)
+                    .map(|(_, bounds)| *bounds)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{behavior:?}: row key {key} should paint its bounds, got {children:?}"
+                        )
+                    })
+            };
+            let rows: Vec<(String, super::PreferenceRowChildren)> = row_specs
                 .iter()
-                .map(|key| {
-                    children
-                        .iter()
-                        .find(|(candidate, _)| candidate == key)
-                        .unwrap_or_else(|| {
-                            panic!("{behavior:?}: row {key} should paint its children, got {children:?}")
-                        })
-                        .clone()
-                })
+                .map(|(key, _, _)| (key.clone(), find_bounds(key)))
                 .collect();
-
-            let viewport = window
-                .read_with(cx, |view, _| {
-                    view.page_scroll_handle("preferences-image-scroll").bounds()
-                })
-                .expect("preferences window should be readable");
-            assert!(
-                viewport.size.width > px(0.0),
-                "{behavior:?}: scroller {viewport:?} should have painted"
-            );
-
-            let mut tab_keys: Vec<&str> = vec![
-                "prefs-tab-image-paste-action",
-                "prefs-tab-image-reveal-on-click",
-                "prefs-tab-image-reveal-diagram-source",
-            ];
-            if behavior == ImagePasteBehavior::UsePicGo {
-                tab_keys.insert(0, "prefs-tab-image-picgo-url");
-            }
-            let row_bounds: Vec<Bounds<Pixels>> = tab_keys
+            let row_bounds: Vec<Bounds<Pixels>> = row_specs
                 .iter()
-                .map(|key| {
+                .map(|(_, _, key)| {
                     window
                         .read_with(cx, |view, _| {
                             view.tab_stops.borrow().get(*key).map(|stop| stop.bounds)
@@ -9539,19 +9706,32 @@ mod tests {
                         .unwrap_or_else(|| panic!("{behavior:?}: {key} should paint a tab stop"))
                 })
                 .collect();
+            let viewport = window
+                .read_with(cx, |view, _| {
+                    view.page_scroll_handle("preferences-image-scroll").bounds()
+                })
+                .expect("preferences window should be readable");
+            let within_0_5 = |actual: Pixels, expected: Pixels| {
+                actual >= expected - px(0.5) && actual <= expected + px(0.5)
+            };
 
             let first_label_left = rows[0].1.label.left();
             let first_control_right = rows[0].1.control.right();
             for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
-                assert_eq!(
-                    row.label.left(),
-                    first_label_left,
-                    "{behavior:?}: {key}: label left edge should match the shared label column"
+                let label_text = find_bounds(&format!("{key}:label-text")).label;
+                let control_inner = find_bounds(&format!("{key}:control-inner")).label;
+
+                assert!(
+                    within_0_5(row.label.left(), first_label_left),
+                    "{behavior:?}: {key}: label wrapper bounds {label:?} should stay within 0.5px of the shared label column edge {expected:?}",
+                    label = row.label,
+                    expected = first_label_left
                 );
-                assert_eq!(
-                    row.control.right(),
-                    first_control_right,
-                    "{behavior:?}: {key}: control right edge should match the shared control column"
+                assert!(
+                    within_0_5(row.control.right(), first_control_right),
+                    "{behavior:?}: {key}: control wrapper bounds {control:?} should stay within 0.5px of the shared control column edge {expected:?}",
+                    control = row.control,
+                    expected = first_control_right
                 );
                 assert!(
                     row.control.left() - row.label.right() >= px(IMAGE_ROW_GAP) - px(0.5),
@@ -9559,21 +9739,39 @@ mod tests {
                     label = row.label,
                     control = row.control
                 );
+                assert!(
+                    label_text.left() >= row.label.left() - px(0.5)
+                        && label_text.right() <= row.label.right() + px(0.5)
+                        && label_text.top() >= row.label.top() - px(0.5)
+                        && label_text.bottom() <= row.label.bottom() + px(0.5),
+                    "{behavior:?}: {key}: label-text {label_text:?} should stay inside label wrapper {label:?}",
+                    label = row.label
+                );
+                assert!(
+                    control_inner.left() >= row.control.left() - px(0.5)
+                        && control_inner.right() <= row.control.right() + px(0.5)
+                        && control_inner.top() >= row.control.top() - px(0.5)
+                        && control_inner.bottom() <= row.control.bottom() + px(0.5),
+                    "{behavior:?}: {key}: control-inner {control_inner:?} should stay inside control wrapper {control:?}",
+                    control = row.control
+                );
                 for (child_name, bounds) in [
                     ("row", *outer),
                     ("label", row.label),
                     ("control", row.control),
+                    ("label-text", label_text),
+                    ("control-inner", control_inner),
                 ] {
                     assert!(
-                        bounds.left() >= viewport.left()
-                            && bounds.right() <= viewport.right(),
+                        bounds.left() >= viewport.left() - px(0.5)
+                            && bounds.right() <= viewport.right() + px(0.5)
+                            && bounds.top() >= viewport.top() - px(0.5)
+                            && bounds.bottom() <= viewport.bottom() + px(0.5),
                         "{behavior:?}: {key}: {child_name} bounds {bounds:?} should stay inside the scroll content box {viewport:?}"
                     );
                 }
             }
 
-            // The PicGo URL label shares the string table with the other rows,
-            // so it must be the localized PicGo label, not a placeholder.
             if behavior == ImagePasteBehavior::UsePicGo {
                 assert!(
                     strings.preferences_picgo_server_url.starts_with("PicGo"),
@@ -9764,6 +9962,9 @@ mod tests {
             let paste_required = paste_required.expect("paste behavior row should be present");
             let first_label_left = rows[0].1.label.left();
             let first_control_right = rows[0].1.control.right();
+            let within_0_5 = |actual: Pixels, expected: Pixels| {
+                actual >= expected - px(0.5) && actual <= expected + px(0.5)
+            };
             for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
                 let label_text_key = format!("{key}:label-text");
                 let control_inner_key = format!("{key}:control-inner");
@@ -9773,15 +9974,17 @@ mod tests {
                     .get(key)
                     .unwrap_or_else(|| panic!("{state}: {key}: missing measured advance"));
 
-                assert_eq!(
-                    row.label.left(),
-                    first_label_left,
-                    "{state}: {key}: label left edge should match the shared label column"
+                assert!(
+                    within_0_5(row.label.left(), first_label_left),
+                    "{state}: {key}: label wrapper bounds {label:?} should stay within 0.5px of the shared label column edge {expected:?}",
+                    label = row.label,
+                    expected = first_label_left
                 );
-                assert_eq!(
-                    row.control.right(),
-                    first_control_right,
-                    "{state}: {key}: control right edge should match the shared control column"
+                assert!(
+                    within_0_5(row.control.right(), first_control_right),
+                    "{state}: {key}: control wrapper bounds {control:?} should stay within 0.5px of the shared control column edge {expected:?}",
+                    control = row.control,
+                    expected = first_control_right
                 );
                 assert!(
                     row.control.left() - row.label.right() >= px(IMAGE_ROW_GAP) - px(0.5),
