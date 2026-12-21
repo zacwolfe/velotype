@@ -5663,9 +5663,19 @@ impl Render for PreferencesWindow {
                                     PreferencesNav::Theme => {
                                         this.render_theme_page(&theme, &strings, window, cx)
                                     }
-                                    PreferencesNav::Image => {
-                                        this.render_image_page(&theme, &strings, window, cx)
-                                    }
+                                    PreferencesNav::Image => div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .min_h(relative(1.0))
+                                        .child(this.render_image_page(
+                                            &theme,
+                                            &strings,
+                                            window,
+                                            cx,
+                                        )),
                                     PreferencesNav::Editor => div()
                                         .w_full()
                                         .h_full()
