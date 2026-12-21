@@ -1565,6 +1565,14 @@ impl ScrollRegion {
     }
 }
 
+/// Painted window-space bounds of a preference row's direct children, in
+/// child order: the label and then the right-aligned control.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PreferenceRowChildren {
+    label: Bounds<Pixels>,
+    control: Bounds<Pixels>,
+}
+
 /// Window-space bounds of one tab target plus the scroll region that owns it,
 /// recorded while the target's page renders. `reveal_tab` uses the region to
 /// find the scroller handle without consulting `self.nav`.
@@ -1716,6 +1724,11 @@ pub(crate) struct PreferencesWindow {
     /// only targets on the visible page take part in directional focus
     /// movement and reveal.
     tab_stops: Rc<RefCell<std::collections::HashMap<String, TabStop>>>,
+    /// Last painted window-space bounds of each preference row's label and
+    /// control children, keyed by the row's stable debug selector.
+    preference_row_children: Rc<
+        RefCell<std::collections::HashMap<String, PreferenceRowChildren>>,
+    >,
     /// Region whose container is being built right now. `tab_frame` records
     /// it on each tab stop so `reveal_tab` can find the scroller handle from
     /// the stop instead of consulting `self.nav`.
@@ -2155,6 +2168,7 @@ impl PreferencesWindow {
             picgo_server_input,
             tab_handles,
             tab_stops: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            preference_row_children: Rc::new(RefCell::new(std::collections::HashMap::new())),
             active_scroll_region: Rc::new(RefCell::new(None)),
             page_scroll_handles: Rc::new(RefCell::new(std::collections::HashMap::new())),
             nav_list_bounds: Rc::new(RefCell::new(None)),
@@ -3878,14 +3892,23 @@ impl PreferencesWindow {
 
     /// Builds a fixed-width preference row with a left-aligned body label, a
     /// minimum gap, and a right-aligned control that never shrinks or grows.
+    /// The label and control child bounds are recorded under `debug_key` so
+    /// tests can assert on the painted children, not just the wrapper.
     fn preference_row(
+        debug_key: &str,
         label: &str,
         control: impl IntoElement,
         theme: &Theme,
         width: f32,
+        row_children: &Rc<RefCell<std::collections::HashMap<String, PreferenceRowChildren>>>,
     ) -> Div {
         let c = &theme.colors;
         let t = &theme.typography;
+        let recorded = row_children.clone();
+        let key_for_label = format!("preference-row:{debug_key}:label");
+        let key_for_control = format!("preference-row:{debug_key}:control");
+        let key_for_record = format!("preference-row:{debug_key}");
+        let control_selector = key_for_control.clone();
         div()
             .w(px(width))
             .flex()
@@ -3897,9 +3920,26 @@ impl PreferencesWindow {
                     .min_w(px(0.0))
                     .text_size(px(t.dialog_body_size))
                     .text_color(c.dialog_body)
+                    .debug_selector(move || key_for_label.clone())
                     .child(SharedString::from(label.to_string())),
             )
-            .child(div().flex_shrink_0().child(control))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .debug_selector(move || control_selector.clone())
+                    .child(control),
+            )
+            .on_children_prepainted(move |child_bounds, _window, _cx| {
+                let (Some(label), Some(control)) =
+                    (child_bounds.first().copied(), child_bounds.get(1).copied())
+                else {
+                    return;
+                };
+                recorded.borrow_mut().insert(
+                    key_for_record.clone(),
+                    PreferenceRowChildren { label, control },
+                );
+            })
     }
 
     /// Renders the draft startup document policy dropdown.
@@ -3911,11 +3951,19 @@ impl PreferencesWindow {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        Self::switch_row_with_width(label, checked, on_click, theme, cx, PREFERENCE_ROW_WIDTH)
+        self.switch_row_with_width(
+            label,
+            checked,
+            on_click,
+            theme,
+            cx,
+            PREFERENCE_ROW_WIDTH,
+        )
     }
 
     /// Renders a switch row at an explicit fixed row width.
     fn switch_row_with_width(
+        &self,
         label: &str,
         checked: bool,
         on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
@@ -3924,6 +3972,7 @@ impl PreferencesWindow {
         width: f32,
     ) -> Div {
         Self::preference_row(
+            &format!("switch:{label}"),
             label,
             Switch::new(ElementId::Name(
                 format!("preferences-toggle-{}", label).into(),
@@ -3932,6 +3981,7 @@ impl PreferencesWindow {
             .on_click(cx.listener(on_click)),
             theme,
             width,
+            &self.preference_row_children,
         )
     }
 
@@ -4258,6 +4308,7 @@ impl PreferencesWindow {
                     self.track_dropdown_trigger(
                         DropdownSlot::Image,
                         Self::preference_row(
+                            "image-paste-behavior",
                             &strings.preferences_image_paste_behavior,
                             Self::row_dropdown_button(
                                 "preferences-image-dropdown",
@@ -4271,6 +4322,7 @@ impl PreferencesWindow {
                             ),
                             theme,
                             row_width,
+                            &self.preference_row_children,
                         ),
                     ),
                 ))
@@ -4278,7 +4330,7 @@ impl PreferencesWindow {
                     "prefs-tab-image-reveal-on-click",
                     window,
                     theme,
-                    Self::switch_row_with_width(
+                    self.switch_row_with_width(
                         &strings.preferences_reveal_image_source_on_click,
                         self.reveal_image_source_on_click,
                         |this, _, window, cx| this.toggle_reveal_image_source_on_click(window, cx),
@@ -4291,7 +4343,7 @@ impl PreferencesWindow {
                     "prefs-tab-image-reveal-diagram-source",
                     window,
                     theme,
-                    Self::switch_row_with_width(
+                    self.switch_row_with_width(
                         &strings.preferences_reveal_diagram_source_on_double_click,
                         self.reveal_diagram_source_on_double_click,
                         |this, _, window, cx| {
@@ -5005,14 +5057,12 @@ impl PreferencesWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let c = &theme.colors;
-        let t = &theme.typography;
-
         let switch_row = |label: &str,
                           checked: bool,
                           on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
                           cx: &mut Context<Self>| {
             Self::preference_row(
+                &format!("status-bar:{label}"),
                 label,
                 Switch::new(ElementId::Name(
                     format!("preferences-toggle-{}", label).into(),
@@ -5021,6 +5071,7 @@ impl PreferencesWindow {
                 .on_click(cx.listener(on_click)),
                 theme,
                 PREFERENCE_ROW_WIDTH,
+                &self.preference_row_children,
             )
         };
 
@@ -5109,6 +5160,7 @@ impl Render for PreferencesWindow {
         window.set_window_title(window_title.as_ref());
         // Rebuilt below by each visible tab target during prepaint.
         self.tab_stops.borrow_mut().clear();
+        self.preference_row_children.borrow_mut().clear();
         let titlebar_height = custom_titlebar_height(window, d);
 
         let nav_list_focused = self.focus_handle.is_focused(window);
@@ -5529,7 +5581,7 @@ mod tests {
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
         dropdown_panel_placement, focus_ring_color, nav_border_color, page_scroll_id,
-        reveal_scroll_offset, Theme, DROPDOWN_PANEL_GAP, Bounds, Point, px, Size,
+        reveal_scroll_offset, DROPDOWN_PANEL_GAP, Bounds, Pixels, Point, px, Size,
     };
     use crate::components::SaveDocument;
     use crate::config::VelotypeConfigDirs;
@@ -8838,5 +8890,120 @@ mod tests {
                 .expect("preferences window should be readable"),
             PreferencesNav::Settings
         );
+    }
+
+    /// Collects the painted child bounds of every preference row on the image
+    /// page, keyed by the row's stable debug key.
+    fn image_row_children(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+    ) -> Vec<(String, super::PreferenceRowChildren)> {
+        window
+            .read_with(cx, |view, _| {
+                view.preference_row_children
+                    .borrow()
+                    .iter()
+                    .map(|(key, bounds)| (key.clone(), *bounds))
+                    .collect::<Vec<_>>()
+            })
+            .expect("preferences window should be readable")
+    }
+
+    /// Painted child bounds of the three image page rows must share one label
+    /// column and one right-aligned control column, keep the 16px gap, and stay
+    /// inside the fixed row width.
+    #[gpui::test]
+    async fn preferences_image_rows_align_children(cx: &mut TestAppContext) {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+
+        // Walk the category list down to the Image page, which renders the
+        // paste behavior dropdown and the two reveal switches.
+        for _ in 0..3 {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            nav_of(cx, window),
+            PreferencesNav::Image,
+            "three down presses should select the image page"
+        );
+        redraw_preferences(cx, window);
+
+        let row_keys = [
+            "preference-row:image-paste-behavior",
+            "preference-row:switch:Reveal image source on click",
+            "preference-row:switch:Reveal Markdown source on double-click",
+        ];
+        let children = image_row_children(cx, window);
+        let mut rows: Vec<(String, super::PreferenceRowChildren)> = Vec::new();
+        for key in row_keys {
+            let found = children
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .unwrap_or_else(|| {
+                    panic!("row {key} should paint its children, got {children:?}")
+                });
+            rows.push(found.clone());
+        }
+
+        // The row wrapper bounds come from the tab stops recorded for the
+        // image page's three tab targets.
+        let row_bounds: Vec<Bounds<Pixels>> = {
+            let mut bounds = Vec::new();
+            for key in [
+                "prefs-tab-image-paste-action",
+                "prefs-tab-image-reveal-on-click",
+                "prefs-tab-image-reveal-diagram-source",
+            ] {
+                let stop = window
+                    .read_with(cx, |view, _| {
+                        view.tab_stops.borrow().get(key).map(|stop| stop.bounds)
+                    })
+                    .expect("preferences window should be readable")
+                    .unwrap_or_else(|| panic!("{key} should paint a tab stop"));
+                bounds.push(stop);
+            }
+            bounds
+        };
+
+        let first_label_left = rows[0].1.label.left();
+        let first_control_right = rows[0].1.control.right();
+        for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
+            assert_eq!(
+                row.label.left(),
+                first_label_left,
+                "{key}: label left edge should match the shared label column"
+            );
+            assert_eq!(
+                row.control.right(),
+                first_control_right,
+                "{key}: control right edge should match the shared control column"
+            );
+            let gap = row.control.left() - row.label.right();
+            assert!(
+                gap >= px(16.0),
+                "{key}: control must sit at least 16px right of the label, got gap {gap}                  (label {label:?}, control {control:?})",
+                label = row.label,
+                control = row.control
+            );
+            for (child_name, bounds) in [("label", row.label), ("control", row.control)] {
+                assert!(
+                    bounds.origin.x >= outer.origin.x
+                        && bounds.right() <= outer.right()
+                        && bounds.origin.y >= outer.origin.y
+                        && bounds.bottom() <= outer.bottom(),
+                    "{key}: {child_name} bounds {bounds:?} should stay inside row {outer:?}"
+                );
+            }
+        }
     }
 }
