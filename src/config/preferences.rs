@@ -4060,13 +4060,16 @@ impl PreferencesWindow {
 
     /// The single row and control-column geometry every Image page row shares.
     ///
-    /// The row width is the larger of the label+gap+control measurement and
-    /// `IMAGE_ROW_MIN_WIDTH`, capped by the scrollable content box so the page
-    /// never paints outside its viewport. The control column starts from the
-    /// measured trigger width, but shrinks when needed so the label can keep
-    /// room; it never goes below zero. Every state of the page (None, the
-    /// widest option, and `UsePicGo`) produces the same geometry, so label left
-    /// edges and control right edges coincide.
+    /// `row_width` is computed from the measured label+gap+control budget,
+    /// floored by `IMAGE_ROW_MIN_WIDTH`, and capped by the scrollable content
+    /// box so the row never paints outside the Image viewport. The control
+    /// column is budgeted after reserving space for the widest label: it keeps
+    /// the measured width when the union fits, shrinks to
+    /// `(row_width - max_label_width - IMAGE_ROW_GAP).max(0.0)` when the row is
+    /// capped, and falls back to a non-negative floor when the label itself is
+    /// longer than the row. Every state of the page (None, the widest option,
+    /// and `UsePicGo`) produces the same geometry, so label left edges and
+    /// control right edges coincide.
     fn image_row_geometry(
         label_widths: &[(&str, f32)],
         control_width: f32,
@@ -4087,13 +4090,9 @@ impl PreferencesWindow {
         let row_width = (max_label_width + IMAGE_ROW_GAP + control_width)
             .max(IMAGE_ROW_MIN_WIDTH)
             .min(available_content_width);
-        let control_width = if control_width <= row_width {
-            control_width
-        } else {
-            control_width
-                .min((IMAGE_CONTROL_MIN_WIDTH).min(row_width * 0.5))
-                .max(0.0)
-        };
+        let available_control = (row_width - max_label_width - IMAGE_ROW_GAP).max(0.0);
+        let floor = IMAGE_CONTROL_MIN_WIDTH.min(row_width * 0.5).max(0.0);
+        let control_width = control_width.min(available_control).max(floor);
         ImageRowGeometry {
             row_width,
             control_width,
@@ -4598,7 +4597,7 @@ impl PreferencesWindow {
                             "preferences-image-dropdown",
                             current_option,
                             theme,
-                            control_width,
+                            geometry.control_width,
                             Self::toggle_image_dropdown,
                             cx,
                         ),
@@ -4646,7 +4645,7 @@ impl PreferencesWindow {
                     geometry,
                     div()
                         .flex_shrink_0()
-                        .w(px(control_width))
+                        .w(px(geometry.control_width))
                         .min_w(px(0.0))
                         .child(self.picgo_server_input.clone()),
                     theme,
