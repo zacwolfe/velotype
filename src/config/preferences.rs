@@ -9551,4 +9551,170 @@ mod tests {
             }
         }
     }
+
+    #[gpui::test]
+    async fn preferences_image_row_child_bounds_stay_inside_their_widgets(cx: &mut TestAppContext) {
+        for behavior in [
+            ImagePasteBehavior::None,
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            ImagePasteBehavior::UsePicGo,
+        ] {
+            let state = format!("{behavior:?}");
+            let window = open_image_page(
+                cx,
+                AppPreferences {
+                    image_paste_behavior: behavior,
+                    ..AppPreferences::default()
+                },
+                |_| {},
+            );
+            let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+            let mut row_keys = vec![
+                "preference-row:image-paste-behavior".to_string(),
+                format!(
+                    "preference-row:switch:{}",
+                    strings.preferences_reveal_image_source_on_click
+                ),
+                format!(
+                    "preference-row:switch:{}",
+                    strings.preferences_reveal_diagram_source_on_double_click
+                ),
+            ];
+            let mut tab_keys = vec![
+                "prefs-tab-image-paste-action".to_string(),
+                "prefs-tab-image-reveal-on-click".to_string(),
+                "prefs-tab-image-reveal-diagram-source".to_string(),
+            ];
+            if behavior == ImagePasteBehavior::UsePicGo {
+                row_keys.insert(0, "preference-row:image-picgo-url".to_string());
+                tab_keys.insert(0, "prefs-tab-image-picgo-url".to_string());
+            }
+
+            let children = image_row_children(cx, window);
+            let find_bounds = |key: &str| -> super::PreferenceRowChildren {
+                children
+                    .iter()
+                    .find(|(candidate, _)| candidate == key)
+                    .map(|(_, bounds)| *bounds)
+                    .unwrap_or_else(|| {
+                        panic!("{state}: row key {key} should paint its bounds, got {children:?}")
+                    })
+            };
+            let rows: Vec<(String, super::PreferenceRowChildren)> = row_keys
+                .iter()
+                .map(|key| (key.clone(), find_bounds(key)))
+                .collect();
+
+            let viewport = window
+                .read_with(cx, |view, _| {
+                    view.page_scroll_handle("preferences-image-scroll").bounds()
+                })
+                .expect("preferences window should be readable");
+            assert!(
+                viewport.size.width > px(0.0),
+                "{state}: scroller {viewport:?} should have painted"
+            );
+
+            let row_bounds: Vec<Bounds<Pixels>> = tab_keys
+                .iter()
+                .map(|key| {
+                    window
+                        .read_with(cx, |view, _| {
+                            view.tab_stops.borrow().get(key).map(|stop| stop.bounds)
+                        })
+                        .expect("preferences window should be readable")
+                        .unwrap_or_else(|| panic!("{state}: {key} should paint a tab stop"))
+                })
+                .collect();
+            assert_eq!(
+                rows.len(),
+                row_bounds.len(),
+                "{state}: row key list and tab-stop list should stay aligned"
+            );
+
+            let first_label_left = rows[0].1.label.left();
+            let first_control_right = rows[0].1.control.right();
+            let mut control_inner_rights = Vec::new();
+            for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
+                let label_text_key = format!("{key}:label-text");
+                let control_inner_key = format!("{key}:control-inner");
+                let label_text = find_bounds(&label_text_key).label;
+                let control_inner = find_bounds(&control_inner_key).label;
+
+                assert!(
+                    row.label.left() >= first_label_left - px(0.5)
+                        && row.label.left() <= first_label_left + px(0.5),
+                    "{state}: {key}: label left edge {label_left:?} should match the shared label column {first_label_left:?}",
+                    label_left = row.label.left()
+                );
+                assert!(
+                    row.control.right() >= first_control_right - px(0.5)
+                        && row.control.right() <= first_control_right + px(0.5),
+                    "{state}: {key}: control right edge {control_right:?} should match the shared control column {first_control_right:?}",
+                    control_right = row.control.right()
+                );
+                assert!(
+                    row.control.left() >= row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+                    "{state}: {key}: control {control:?} should stay at least {gap}px right of label {label:?}",
+                    control = row.control,
+                    label = row.label,
+                    gap = IMAGE_ROW_GAP,
+                );
+
+                assert!(
+                    label_text.left() >= row.label.left() - px(0.5)
+                        && label_text.right() <= row.label.right() + px(0.5)
+                        && label_text.top() >= row.label.top() - px(0.5)
+                        && label_text.bottom() <= row.label.bottom() + px(0.5),
+                    "{state}: {key}: label-text {label_text:?} should stay inside label wrapper {label:?}",
+                    label = row.label
+                );
+                assert!(
+                    control_inner.left() >= row.control.left() - px(0.5)
+                        && control_inner.right() <= row.control.right() + px(0.5)
+                        && control_inner.top() >= row.control.top() - px(0.5)
+                        && control_inner.bottom() <= row.control.bottom() + px(0.5),
+                    "{state}: {key}: control-inner {control_inner:?} should stay inside control wrapper {control:?}",
+                    control = row.control
+                );
+
+                for (child_name, bounds) in [
+                    ("row", *outer),
+                    ("label", row.label),
+                    ("control", row.control),
+                    ("label-text", label_text),
+                    ("control-inner", control_inner),
+                ] {
+                    assert!(
+                        bounds.left() >= viewport.left() - px(0.5)
+                            && bounds.right() <= viewport.right() + px(0.5),
+                        "{state}: {key}: {child_name} bounds {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
+                    );
+                }
+
+                control_inner_rights.push((key.clone(), control_inner.right()));
+            }
+
+            if behavior == ImagePasteBehavior::UsePicGo {
+                let picgo_right = control_inner_rights[0].1;
+                let dropdown_right = control_inner_rights[1].1;
+                assert!(
+                    dropdown_right >= picgo_right - px(0.5)
+                        && dropdown_right <= picgo_right + px(0.5),
+                    "{state}: {dropdown_key}: control-inner right edge {dropdown_right:?} should match PicGo input right edge {picgo_right:?}",
+                    dropdown_key = control_inner_rights[1].0,
+                );
+
+                let first_switch_right = control_inner_rights[2].1;
+                let second_switch_right = control_inner_rights[3].1;
+                assert!(
+                    first_switch_right >= second_switch_right - px(0.5)
+                        && first_switch_right <= second_switch_right + px(0.5),
+                    "{state}: {first_switch_key}: control-inner right edge {first_switch_right:?} should match {second_switch_key} control-inner right edge {second_switch_right:?}",
+                    first_switch_key = control_inner_rights[2].0,
+                    second_switch_key = control_inner_rights[3].0,
+                );
+            }
+        }
+    }
 }
