@@ -11346,6 +11346,408 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn preferences_image_row_long_picgo_label_keeps_paste_label(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let state = "image-row-long-picgo-label-keeps-paste-label";
+        let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+        let ui_font = cx.update(|cx| FontSettings::ui_font(cx));
+        let dialog_border_width = theme.dimensions.dialog_border_width;
+        let paste_row_key = "preference-row:image-paste-behavior";
+        let paste_row_frame_key = "prefs-tab-image-paste-action";
+
+        let baseline_window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::CopyToNamedAssetsFolder,
+                ..AppPreferences::default()
+            },
+            |manager| {
+                manager.rewrite_strings_for_test(|strings| {
+                    strings.preferences_image_paste_behavior = "Paste".into();
+                    strings.preferences_image_paste_none = "None".into();
+                    strings.preferences_image_paste_copy_to_document_folder = "Copy".into();
+                    strings.preferences_image_paste_copy_to_assets_folder = "Assets".into();
+                    strings.preferences_image_paste_copy_to_named_assets_folder = "Named".into();
+                    strings.preferences_image_paste_picgo = "Go".into();
+                });
+            },
+            gpui::size(px(720.0), px(480.0)),
+        );
+        redraw_preferences(cx, baseline_window);
+
+        let baseline_strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+        let baseline_rows = image_row_children(cx, baseline_window);
+        let baseline_row_frame = baseline_window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get(paste_row_frame_key)
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{state}: {paste_row_frame_key} should paint a row frame, got {baseline_rows:?}"
+                )
+            });
+        let baseline_row_width = baseline_row_frame.size.width.as_f32();
+        let short_option_labels = super::PreferencesWindow::image_paste_option_labels(&baseline_strings);
+        let mut widest_trigger = 0.0_f32;
+        for option_label in &short_option_labels {
+            let advance = baseline_window
+                .update(cx, |_, window, _| {
+                    super::PreferencesWindow::text_advance_width(option_label, window, &theme, &ui_font)
+                })
+                .expect("preferences window should be updateable");
+            let trigger_width = advance
+                + 2.0 * IMAGE_TRIGGER_PADDING_X
+                + IMAGE_TRIGGER_GAP
+                + IMAGE_TRIGGER_CARET_WIDTH
+                + 2.0 * dialog_border_width;
+            widest_trigger = widest_trigger.max(trigger_width);
+        }
+        assert!(
+            widest_trigger <= IMAGE_CONTROL_MIN_WIDTH,
+            "{state}: widest trigger width {widest_trigger:.2}px from short option labels {short_option_labels:?} should stay at or below IMAGE_CONTROL_MIN_WIDTH {IMAGE_CONTROL_MIN_WIDTH:.2}px"
+        );
+
+        let mut picgo_label = None;
+        let mut picgo_advance = 0.0_f32;
+        for repeat in 0..=400 {
+            let candidate = format!("PicGo server URL{}", "x".repeat(repeat));
+            let advance = baseline_window
+                .update(cx, |_, window, _| {
+                    super::PreferencesWindow::text_advance_width(&candidate, window, &theme, &ui_font)
+                })
+                .expect("preferences window should be updateable");
+            if advance > baseline_row_width {
+                picgo_advance = advance;
+                picgo_label = Some(candidate);
+                break;
+            }
+        }
+        let picgo_label = picgo_label.unwrap_or_else(|| {
+            panic!(
+                "{state}: could not find a PicGo label that exceeds the baseline row width {baseline_row_width:.2}px"
+            )
+        });
+
+        let mut paste_label = None;
+        let mut window = None;
+        let mut paste_advance = 0.0_f32;
+        let mut paste_row_width = 0.0_f32;
+        for repeat in 0..=120 {
+            let candidate = format!("Paste{}", "x".repeat(repeat));
+            let advance = baseline_window
+                .update(cx, |_, window, _| {
+                    super::PreferencesWindow::text_advance_width(&candidate, window, &theme, &ui_font)
+                })
+                .expect("preferences window should be updateable");
+            let search_window = open_image_page_with_size(
+                cx,
+                AppPreferences {
+                    image_paste_behavior: ImagePasteBehavior::CopyToNamedAssetsFolder,
+                    ..AppPreferences::default()
+                },
+                {
+                    let candidate = candidate.clone();
+                    let picgo_label = picgo_label.clone();
+                    move |manager| {
+                        manager.rewrite_strings_for_test(|strings| {
+                            strings.preferences_image_paste_behavior = candidate.clone();
+                            strings.preferences_picgo_server_url = picgo_label.clone();
+                            strings.preferences_image_paste_none = "None".into();
+                            strings.preferences_image_paste_copy_to_document_folder = "Copy".into();
+                            strings.preferences_image_paste_copy_to_assets_folder = "Assets".into();
+                            strings.preferences_image_paste_copy_to_named_assets_folder = "Named".into();
+                            strings.preferences_image_paste_picgo = "Go".into();
+                        });
+                    }
+                },
+                gpui::size(px(720.0), px(480.0)),
+            );
+            redraw_preferences(cx, search_window);
+            let search_row_frame = search_window
+                .read_with(cx, |view, _| {
+                    view.tab_stops
+                        .borrow()
+                        .get(paste_row_frame_key)
+                        .map(|stop| stop.bounds)
+                })
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{state}: {paste_row_frame_key} should paint a row frame for candidate {candidate:?}"
+                    )
+                });
+            let search_row_width = search_row_frame.size.width.as_f32();
+            if advance > 0.0
+                && advance + IMAGE_ROW_GAP + widest_trigger <= search_row_width
+                && advance + IMAGE_ROW_GAP + IMAGE_CONTROL_MIN_WIDTH > search_row_width
+            {
+                paste_advance = advance;
+                paste_row_width = search_row_width;
+                paste_label = Some(candidate);
+                window = Some(search_window);
+                break;
+            }
+        }
+        let paste_label = paste_label.unwrap_or_else(|| {
+            panic!(
+                "{state}: could not find a paste-behavior label that fits beside widest trigger {widest_trigger:.2}px but not beside IMAGE_CONTROL_MIN_WIDTH {IMAGE_CONTROL_MIN_WIDTH:.2}px within row width {baseline_row_width:.2}px"
+            )
+        });
+
+        assert!(
+            paste_advance > 0.0,
+            "{state}: paste label {paste_label:?} should measure to a positive width, got {paste_advance:.2}px"
+        );
+        assert!(
+            picgo_advance > 0.0,
+            "{state}: PicGo label {picgo_label:?} should measure to a positive width, got {picgo_advance:.2}px"
+        );
+        assert!(
+            widest_trigger <= IMAGE_CONTROL_MIN_WIDTH,
+            "{state}: widest trigger width {widest_trigger:.2}px should stay at or below IMAGE_CONTROL_MIN_WIDTH {IMAGE_CONTROL_MIN_WIDTH:.2}px"
+        );
+        assert!(
+            paste_advance + IMAGE_ROW_GAP + widest_trigger <= paste_row_width,
+            "{state}: paste label {paste_label:?} with advance {paste_advance:.2}px should fit beside the measured widest trigger {widest_trigger:.2}px within row width {paste_row_width:.2}px"
+        );
+        assert!(
+            paste_advance + IMAGE_ROW_GAP + IMAGE_CONTROL_MIN_WIDTH > paste_row_width,
+            "{state}: paste label {paste_label:?} with advance {paste_advance:.2}px should not fit beside IMAGE_CONTROL_MIN_WIDTH {IMAGE_CONTROL_MIN_WIDTH:.2}px within row width {paste_row_width:.2}px"
+        );
+        assert!(
+            picgo_advance > paste_advance,
+            "{state}: PicGo label {picgo_label:?} with advance {picgo_advance:.2}px should exceed paste label {paste_label:?} with advance {paste_advance:.2}px"
+        );
+        assert!(
+            picgo_advance + IMAGE_ROW_GAP + widest_trigger > paste_row_width,
+            "{state}: PicGo label {picgo_label:?} with advance {picgo_advance:.2}px should overflow row width {paste_row_width:.2}px when paired with the widest trigger {widest_trigger:.2}px"
+        );
+
+        let window = window.unwrap_or_else(|| {
+            panic!(
+                "{state}: could not find a paste-behavior label that fits beside widest trigger {widest_trigger:.2}px but not beside IMAGE_CONTROL_MIN_WIDTH {IMAGE_CONTROL_MIN_WIDTH:.2}px within row width {baseline_row_width:.2}px"
+            )
+        });
+        redraw_preferences(cx, window);
+
+        let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+        let rows = image_row_children(cx, window);
+        let find_row = |key: &str| -> super::PreferenceRowChildren {
+            rows.iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("{state}: row key {key} should paint its bounds, got {rows:?}"))
+        };
+        let paste_row_frame = window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get(paste_row_frame_key)
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{state}: {paste_row_frame_key} should paint a row frame, got {rows:?}"
+                )
+            });
+        let row_width = paste_row_frame.size.width.as_f32();
+        assert!(
+            (row_width - paste_row_width).abs() <= 0.5,
+            "{state}: {paste_row_key} row width {row_width:.2}px should match the candidate-search row width {paste_row_width:.2}px even with the long PicGo label {picgo_label:?}"
+        );
+        let paste_row = find_row(paste_row_key);
+        let paste_label_text_key = format!("{paste_row_key}:label-text");
+        let paste_control_inner_key = format!("{paste_row_key}:control-inner");
+        let paste_label_text = image_row_child_bounds(&rows, &paste_label_text_key, state);
+        let paste_control_inner = image_row_child_bounds(&rows, &paste_control_inner_key, state);
+        let paste_label_advance = window
+            .update(cx, |_, window, _| {
+                super::PreferencesWindow::text_advance_width(
+                    &strings.preferences_image_paste_behavior,
+                    window,
+                    &theme,
+                    &ui_font,
+                )
+            })
+            .expect("preferences window should be updateable");
+        let picgo_advance = window
+            .update(cx, |_, window, _| {
+                super::PreferencesWindow::text_advance_width(
+                    &strings.preferences_picgo_server_url,
+                    window,
+                    &theme,
+                    &ui_font,
+                )
+            })
+            .expect("preferences window should be updateable");
+        assert!(
+            paste_label_advance > 0.0,
+            "{state}: {paste_row_key}: label text {label:?} should measure to a positive width, got {paste_label_advance:.2}px",
+            label = strings.preferences_image_paste_behavior,
+        );
+        assert!(
+            picgo_advance > 0.0,
+            "{state}: preference-row:image-picgo-url label text {label:?} should measure to a positive width, got {picgo_advance:.2}px",
+            label = strings.preferences_picgo_server_url,
+        );
+        assert!(
+            paste_label_advance + IMAGE_ROW_GAP + widest_trigger <= row_width,
+            "{state}: {paste_row_key}: label text {label:?} with advance {paste_label_advance:.2}px should fit beside the measured widest trigger {widest_trigger:.2}px within the row width {row_width:.2}px",
+            label = strings.preferences_image_paste_behavior,
+        );
+        assert!(
+            paste_label_advance + IMAGE_ROW_GAP + IMAGE_CONTROL_MIN_WIDTH > row_width,
+            "{state}: {paste_row_key}: label text {label:?} with advance {paste_label_advance:.2}px should not fit beside IMAGE_CONTROL_MIN_WIDTH {IMAGE_CONTROL_MIN_WIDTH:.2}px within the row width {row_width:.2}px",
+            label = strings.preferences_image_paste_behavior,
+        );
+        assert!(
+            picgo_advance > paste_label_advance,
+            "{state}: preference-row:image-picgo-url label text {picgo_label:?} with advance {picgo_advance:.2}px should exceed {paste_row_key} label text {paste_label:?} with advance {paste_label_advance:.2}px",
+            picgo_label = strings.preferences_picgo_server_url,
+            paste_label = strings.preferences_image_paste_behavior,
+        );
+        assert!(
+            picgo_advance + IMAGE_ROW_GAP + widest_trigger > row_width,
+            "{state}: preference-row:image-picgo-url label text {picgo_label:?} with advance {picgo_advance:.2}px should overflow the row width {row_width:.2}px when paired with the widest trigger {widest_trigger:.2}px",
+            picgo_label = strings.preferences_picgo_server_url,
+        );
+        assert!(
+            paste_row.label.size.width >= px(paste_label_advance) - px(0.5),
+            "{state}: {paste_row_key}:label wrapper {label:?} should accommodate the measured label advance {paste_label_advance:.2}px",
+            label = paste_row.label,
+        );
+        assert!(
+            paste_label_text.left() >= paste_row.label.left() - px(0.5)
+                && paste_label_text.right() <= paste_row.label.right() + px(0.5)
+                && paste_label_text.top() >= paste_row.label.top() - px(0.5)
+                && paste_label_text.bottom() <= paste_row.label.bottom() + px(0.5),
+            "{state}: {paste_row_key}:label-text bounds {paste_label_text:?} should paint inside label wrapper {label:?}",
+            label = paste_row.label,
+        );
+        assert!(
+            paste_control_inner.left() >= paste_row.control.left() - px(0.5)
+                && paste_control_inner.right() <= paste_row.control.right() + px(0.5)
+                && paste_control_inner.top() >= paste_row.control.top() - px(0.5)
+                && paste_control_inner.bottom() <= paste_row.control.bottom() + px(0.5),
+            "{state}: {paste_row_key}:control-inner bounds {paste_control_inner:?} should paint inside control wrapper {control:?}",
+            control = paste_row.control,
+        );
+        assert!(
+            paste_row.control.left() >= paste_row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+            "{state}: {paste_row_key}:control wrapper {control:?} should start at least {gap}px after label wrapper {label:?}",
+            control = paste_row.control,
+            label = paste_row.label,
+            gap = IMAGE_ROW_GAP,
+        );
+        assert!(
+            paste_row.control.size.width + px(0.5) >= px(widest_trigger),
+            "{state}: {paste_row_key}:control width {control:?} should cover the measured trigger width {widest_trigger:.2}px",
+            control = paste_row.control.size.width,
+        );
+        assert!(
+            paste_row.control.size.width <= px(row_width - paste_label_advance - IMAGE_ROW_GAP) + px(0.5),
+            "{state}: {paste_row_key}:control width {control:?} should not exceed the available width from row width {row_width:.2}px and label advance {paste_label_advance:.2}px",
+            control = paste_row.control.size.width,
+        );
+        let viewport = window
+            .read_with(cx, |view, _| view.page_scroll_handle("preferences-image-scroll").bounds())
+            .expect("preferences window should be readable");
+        for (row_name, bounds) in [
+            ("paste row frame", paste_row_frame),
+            ("paste label wrapper", paste_row.label),
+            ("paste control wrapper", paste_row.control),
+            ("paste label-text", paste_label_text),
+            ("paste control-inner", paste_control_inner),
+        ] {
+            assert!(
+                bounds.left() >= viewport.left() - px(0.5)
+                    && bounds.right() <= viewport.right() + px(0.5)
+                    && bounds.top() >= viewport.top() - px(0.5)
+                    && bounds.bottom() <= viewport.bottom() + px(0.5),
+                "{state}: {row_name} bounds {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
+            );
+        }
+
+        let switch_row_specs = [
+            (
+                format!(
+                    "preference-row:switch:{}",
+                    strings.preferences_reveal_image_source_on_click
+                ),
+                "prefs-tab-image-reveal-on-click",
+            ),
+            (
+                format!(
+                    "preference-row:switch:{}",
+                    strings.preferences_reveal_diagram_source_on_double_click
+                ),
+                "prefs-tab-image-reveal-diagram-source",
+            ),
+        ];
+        for (switch_row_key, switch_row_frame_key) in switch_row_specs {
+            let switch_row = find_row(&switch_row_key);
+            let switch_label_text = image_row_child_bounds(&rows, &format!("{switch_row_key}:label-text"), state);
+            let switch_control_inner = image_row_child_bounds(&rows, &format!("{switch_row_key}:control-inner"), state);
+            let switch_row_frame = window
+                .read_with(cx, |view, _| {
+                    view.tab_stops
+                        .borrow()
+                        .get(switch_row_frame_key)
+                        .map(|stop| stop.bounds)
+                })
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{state}: {switch_row_frame_key} should paint a row frame, got {rows:?}"
+                    )
+                });
+            assert!(
+                switch_row.label.left().as_f32() >= paste_row.label.left().as_f32() - 0.5
+                    && switch_row.label.left().as_f32() <= paste_row.label.left().as_f32() + 0.5,
+                "{state}: {switch_row_key}:label left edge {switch_left:?} should match {paste_row_key}:label left edge {paste_left:?}",
+                switch_left = switch_row.label.left(),
+                paste_left = paste_row.label.left(),
+            );
+            assert!(
+                switch_control_inner.right().as_f32() >= paste_control_inner.right().as_f32() - 0.5
+                    && switch_control_inner.right().as_f32() <= paste_control_inner.right().as_f32() + 0.5,
+                "{state}: {switch_row_key}:control-inner right edge {switch_right:?} should match {paste_row_key}:control-inner right edge {paste_right:?}",
+                switch_right = switch_control_inner.right(),
+                paste_right = paste_control_inner.right(),
+            );
+            assert!(
+                switch_row.control.left() >= switch_row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+                "{state}: {switch_row_key}:control wrapper {control:?} should start at least {gap}px after label wrapper {label:?}",
+                control = switch_row.control,
+                label = switch_row.label,
+                gap = IMAGE_ROW_GAP,
+            );
+            for (row_name, bounds) in [
+                ("switch row frame", switch_row_frame),
+                ("switch label wrapper", switch_row.label),
+                ("switch control wrapper", switch_row.control),
+                ("switch label-text", switch_label_text),
+                ("switch control-inner", switch_control_inner),
+            ] {
+                assert!(
+                    bounds.left() >= viewport.left() - px(0.5)
+                        && bounds.right() <= viewport.right() + px(0.5)
+                        && bounds.top() >= viewport.top() - px(0.5)
+                        && bounds.bottom() <= viewport.bottom() + px(0.5),
+                    "{state}: {switch_row_key}: {row_name} bounds {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
+                );
+            }
+        }
+    }
+
     /// Walks the category list to the Image page after `prepare` has installed
     /// whatever strings the test needs, then returns the preference window.
     fn open_image_page(
