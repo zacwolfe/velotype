@@ -2028,6 +2028,12 @@ fn is_save_shortcut(key: &Keystroke) -> bool {
     expected && key.key.eq_ignore_ascii_case("s")
 }
 
+#[derive(Clone, Copy)]
+enum ImageRowControlKind {
+    Dropdown,
+    Switch,
+}
+
 impl PreferencesWindow {
     /// Builds the draft, saved baselines, and subscribed font inputs from preferences.
     fn new(
@@ -4096,64 +4102,59 @@ impl PreferencesWindow {
     /// `row_width` is computed from the largest per-row
     /// `label_width + IMAGE_ROW_GAP + desired_control_width` sum, floored by
     /// `IMAGE_ROW_MIN_WIDTH`, and capped by the scrollable content box so the
-    /// rows never paint outside the Image viewport. Each row then resolves its
-    /// own control width from that shared row width: the paste-behavior dropdown
-    /// and PicGo URL input share the measured dropdown width, while the reveal
-    /// switches use `IMAGE_SWITCH_WIDTH`. Every state of the page (None, the
-    /// widest option, and `UsePicGo`) produces the same row width, so label
-    /// left edges and control right edges coincide.
+    /// rows never paint outside the Image viewport. Each row is classified as a
+    /// dropdown or switch up front, the shared row width is still measured from
+    /// every row's label plus desired control width, and the dropdown/PicGo and
+    /// switch control widths are then resolved from their own label
+    /// reservations. Every state of the page (None, the widest option, and
+    /// `UsePicGo`) produces the same row width, so label left edges and control
+    /// right edges coincide.
     fn image_row_geometry(
-        row_specs: &[(&str, f32, f32)],
+        row_specs: &[(ImageRowControlKind, &str, f32, f32)],
         window: &Window,
         theme: &Theme,
         font: &Font,
     ) -> ImageRowGeometry {
         let row_specs = row_specs
             .iter()
-            .map(|(label, measured_label_width, desired_control_width)| {
+            .map(|(kind, label, measured_label_width, desired_control_width)| {
                 let label_width = if *measured_label_width > 0.0 {
                     *measured_label_width
                 } else {
                     Self::text_advance_width(label, window, theme, font)
                 };
-                (label_width, *desired_control_width)
+                (*kind, label_width, *desired_control_width)
             })
             .collect::<Vec<_>>();
         let available_content_width = Self::panel_content_width(window, theme);
         let row_width = row_specs
             .iter()
-            .map(|(label_width, desired_control_width)| {
+            .map(|(_, label_width, desired_control_width)| {
                 label_width + IMAGE_ROW_GAP + desired_control_width
             })
-            .fold(IMAGE_ROW_MIN_WIDTH, f32::max)
+            .fold(0.0_f32, f32::max)
+            .max(IMAGE_ROW_MIN_WIDTH)
             .min(available_content_width);
         let dropdown_label_width = row_specs
             .iter()
-            .filter(|(_, desired_control_width)| {
-                (*desired_control_width - IMAGE_SWITCH_WIDTH).abs() >= f32::EPSILON
-            })
-            .map(|(label_width, _)| *label_width)
+            .filter(|(kind, _, _)| matches!(*kind, ImageRowControlKind::Dropdown))
+            .map(|(_, label_width, _)| *label_width)
             .fold(0.0_f32, f32::max);
         let switch_label_width = row_specs
             .iter()
-            .filter(|(_, desired_control_width)| {
-                (*desired_control_width - IMAGE_SWITCH_WIDTH).abs() < f32::EPSILON
-            })
-            .map(|(label_width, _)| *label_width)
+            .filter(|(kind, _, _)| matches!(*kind, ImageRowControlKind::Switch))
+            .map(|(_, label_width, _)| *label_width)
             .fold(0.0_f32, f32::max);
+        let dropdown_desired_control_width = row_specs
+            .iter()
+            .find_map(|(kind, _, desired_control_width)| {
+                matches!(*kind, ImageRowControlKind::Dropdown).then_some(*desired_control_width)
+            })
+            .unwrap_or(IMAGE_CONTROL_MIN_WIDTH);
         let dropdown_control_width = Self::image_row_control_width(
             row_width,
             dropdown_label_width,
-            row_specs
-                .iter()
-                .find_map(|(_, desired_control_width)| {
-                    if (*desired_control_width - IMAGE_SWITCH_WIDTH).abs() >= f32::EPSILON {
-                        Some(*desired_control_width)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(IMAGE_CONTROL_MIN_WIDTH),
+            dropdown_desired_control_width,
             IMAGE_CONTROL_MIN_WIDTH,
         );
         let switch_control_width = Self::image_row_control_width(
@@ -4663,16 +4664,19 @@ impl PreferencesWindow {
         let dropdown_control_width = Self::image_control_width(strings, theme, window, &ui_font);
         let row_specs = [
             (
+                ImageRowControlKind::Dropdown,
                 strings.preferences_image_paste_behavior.as_str(),
                 0.0_f32,
                 dropdown_control_width,
             ),
             (
+                ImageRowControlKind::Switch,
                 strings.preferences_reveal_image_source_on_click.as_str(),
                 0.0_f32,
                 IMAGE_SWITCH_WIDTH,
             ),
             (
+                ImageRowControlKind::Switch,
                 strings
                     .preferences_reveal_diagram_source_on_double_click
                     .as_str(),
@@ -4680,6 +4684,7 @@ impl PreferencesWindow {
                 IMAGE_SWITCH_WIDTH,
             ),
             (
+                ImageRowControlKind::Dropdown,
                 strings.preferences_picgo_server_url.as_str(),
                 0.0_f32,
                 dropdown_control_width,
