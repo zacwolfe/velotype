@@ -5888,10 +5888,11 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 mod tests {
     use super::{
         AppPreferences, DEFAULT_PICGO_SERVER_URL, EditorSettings, ImagePasteBehavior,
-        IMAGE_CONTROL_MIN_WIDTH, IMAGE_ROW_GAP, IMAGE_TRIGGER_CARET_WIDTH,
-        IMAGE_TRIGGER_GAP, IMAGE_TRIGGER_PADDING_X, PreferencesNav, PreferencesWindow,
-        ScrollRegion, SearchPreferences, StartupOpenPreference, StatusBarPreferences,
-        WorkspacePreferences, bind_preferences_keys, load_or_create_app_preferences_with_dirs_and_locales,
+        IMAGE_CONTROL_MAX_WIDTH, IMAGE_CONTROL_MIN_WIDTH, IMAGE_ROW_GAP,
+        IMAGE_TRIGGER_CARET_WIDTH, IMAGE_TRIGGER_GAP, IMAGE_TRIGGER_PADDING_X,
+        IMAGE_PASTE_OPTIONS, PreferencesNav, PreferencesWindow, ScrollRegion,
+        SearchPreferences, StartupOpenPreference, StatusBarPreferences, WorkspacePreferences,
+        bind_preferences_keys, load_or_create_app_preferences_with_dirs_and_locales,
         open_preferences_window_with_state, read_app_preferences_with_dirs,
         save_app_preferences_with_dirs, save_preferences_from_window_with_dirs,
         dropdown_panel_placement, focus_ring_color, nav_border_color, page_scroll_id,
@@ -9393,6 +9394,181 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[gpui::test]
+    async fn preferences_image_row_builtin_width_budget_tracks_dropdown_content(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+
+        for behavior in IMAGE_PASTE_OPTIONS {
+            let window = open_image_page_with_size(
+                cx,
+                AppPreferences {
+                    image_paste_behavior: behavior,
+                    ..AppPreferences::default()
+                },
+                |_| {},
+                gpui::size(px(1280.0), px(900.0)),
+            );
+            let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+            let option_labels = super::PreferencesWindow::image_paste_option_labels(&strings);
+
+            let children = image_row_children(cx, window);
+            let find_bounds = |key: &str| -> super::PreferenceRowChildren {
+                children
+                    .iter()
+                    .find(|(candidate, _)| candidate == key)
+                    .map(|(_, bounds)| *bounds)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{behavior:?}: row key {key} should paint its bounds, got {children:?}"
+                        )
+                    })
+            };
+            let row = find_bounds("preference-row:image-paste-behavior");
+            let label_text = find_bounds("preference-row:image-paste-behavior:label-text").label;
+            let control_inner = find_bounds("preference-row:image-paste-behavior:control-inner").label;
+            let row_frame = window
+                .read_with(cx, |view, _| {
+                    view.tab_stops
+                        .borrow()
+                        .get("prefs-tab-image-paste-action")
+                        .map(|stop| stop.bounds)
+                })
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{behavior:?}: prefs-tab-image-paste-action should paint a tab stop"
+                    )
+                });
+            let viewport = window
+                .read_with(cx, |view, _| {
+                    view.page_scroll_handle("preferences-image-scroll").bounds()
+                })
+                .expect("preferences window should be readable");
+            let within_0_5 = |actual: Pixels, expected: Pixels| {
+                actual >= expected - px(0.5) && actual <= expected + px(0.5)
+            };
+
+            let mut widest_trigger: f32 = 0.0;
+            let mut longest_label: f32 = 0.0;
+            for option_label in option_labels {
+                let advance = window
+                    .update(cx, |_, window, _| {
+                        super::PreferencesWindow::text_advance_width(
+                            &option_label,
+                            window,
+                            &theme,
+                        )
+                    })
+                    .expect("preferences window should be updateable");
+                assert!(
+                    advance > 0.0,
+                    "{behavior:?}: built-in option label {option_label:?} should have positive advance, got {advance:?}"
+                );
+                longest_label = longest_label.max(advance);
+                widest_trigger = widest_trigger.max(
+                    advance
+                        + 2.0 * IMAGE_TRIGGER_PADDING_X
+                        + IMAGE_TRIGGER_GAP
+                        + IMAGE_TRIGGER_CARET_WIDTH
+                        + 2.0 * theme.dimensions.dialog_border_width,
+                );
+            }
+            assert!(
+                longest_label > 0.0,
+                "{behavior:?}: longest built-in option label advance should be positive, got {longest_label:?}"
+            );
+            assert!(
+                widest_trigger > 0.0,
+                "{behavior:?}: widest built-in trigger width should be positive, got {widest_trigger:?}"
+            );
+            let wide_enough_for_full_trigger =
+                row_frame.size.width + px(0.5) >= px(longest_label + IMAGE_ROW_GAP + widest_trigger);
+            if wide_enough_for_full_trigger {
+                assert!(
+                    widest_trigger <= IMAGE_CONTROL_MAX_WIDTH + 0.5,
+                    "{behavior:?}: widest built-in trigger width {widest_trigger:?} should fit within IMAGE_CONTROL_MAX_WIDTH {max_width:?} at a wide window",
+                    max_width = IMAGE_CONTROL_MAX_WIDTH
+                );
+            }
+
+            let selected_label =
+                super::PreferencesWindow::image_paste_behavior_label(behavior, &strings);
+            let selected_advance = window
+                .update(cx, |_, window, _| {
+                    super::PreferencesWindow::text_advance_width(
+                        &selected_label,
+                        window,
+                        &theme,
+                    )
+                })
+                .expect("preferences window should be updateable");
+            assert!(
+                selected_advance > 0.0,
+                "{behavior:?}: selected built-in option label {selected_label:?} should have positive advance, got {selected_advance:?}"
+            );
+            assert!(
+                row.control.size.width + px(0.5)
+                    >= px(widest_trigger.min(IMAGE_CONTROL_MAX_WIDTH)),
+                "{behavior:?}: image paste control wrapper width {control:?} should be budgeted for the widest built-in trigger {widest_trigger:?} within IMAGE_CONTROL_MAX_WIDTH {max_width:?}",
+                control = row.control,
+                max_width = IMAGE_CONTROL_MAX_WIDTH
+            );
+            if wide_enough_for_full_trigger {
+                assert!(
+                    row.label.size.width + px(0.5) >= px(longest_label),
+                    "{behavior:?}: image paste label wrapper width {label:?} should be at least the longest built-in label advance {longest_label:?}",
+                    label = row.label
+                );
+            }
+            assert!(
+                row.control.left() >= row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+                "{behavior:?}: image paste control {control:?} should stay at least {gap}px right of label {label:?}",
+                control = row.control,
+                label = row.label,
+                gap = IMAGE_ROW_GAP
+            );
+            assert!(
+                row.label.left() >= row_frame.left() - px(0.5)
+                    && row.label.right() <= row_frame.right() + px(0.5)
+                    && row.label.top() >= row_frame.top() - px(0.5)
+                    && row.label.bottom() <= row_frame.bottom() + px(0.5)
+                    && row.control.left() >= row_frame.left() - px(0.5)
+                    && row.control.right() <= row_frame.right() + px(0.5)
+                    && row.control.top() >= row_frame.top() - px(0.5)
+                    && row.control.bottom() <= row_frame.bottom() + px(0.5),
+                "{behavior:?}: image paste row frame {row_frame:?} should enclose label {label:?} and control {control:?}",
+                label = row.label,
+                control = row.control
+            );
+            assert!(
+                label_text.left() >= row.label.left() - px(0.5)
+                    && label_text.right() <= row.label.right() + px(0.5)
+                    && label_text.top() >= row.label.top() - px(0.5)
+                    && label_text.bottom() <= row.label.bottom() + px(0.5),
+                "{behavior:?}: image paste label-text {label_text:?} should stay inside label wrapper {label:?}",
+                label = row.label
+            );
+            assert!(
+                control_inner.left() >= row.control.left() - px(0.5)
+                    && control_inner.right() <= row.control.right() + px(0.5)
+                    && control_inner.top() >= row.control.top() - px(0.5)
+                    && control_inner.bottom() <= row.control.bottom() + px(0.5),
+                "{behavior:?}: image paste control-inner {control_inner:?} should stay inside control wrapper {control:?}",
+                control = row.control
+            );
+            assert!(
+                control_inner.left() >= viewport.left() - px(0.5)
+                    && control_inner.right() <= viewport.right() + px(0.5)
+                    && control_inner.top() >= viewport.top() - px(0.5)
+                    && control_inner.bottom() <= viewport.bottom() + px(0.5),
+                "{behavior:?}: image paste control-inner {control_inner:?} should stay inside viewport {viewport:?}"
+            );
         }
     }
 
