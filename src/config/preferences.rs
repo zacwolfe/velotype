@@ -4604,12 +4604,12 @@ impl PreferencesWindow {
                 "prefs-tab-image-paste-action",
                 window,
                 theme,
-                self.track_dropdown_trigger(
-                    DropdownSlot::Image,
-                    Self::image_row(
-                        "image-paste-behavior",
-                        &strings.preferences_image_paste_behavior,
-                        geometry,
+                Self::image_row(
+                    "image-paste-behavior",
+                    &strings.preferences_image_paste_behavior,
+                    geometry,
+                    self.track_dropdown_trigger(
+                        DropdownSlot::Image,
                         Self::sized_dropdown_button(
                             "preferences-image-dropdown",
                             current_option,
@@ -4618,9 +4618,9 @@ impl PreferencesWindow {
                             Self::toggle_image_dropdown,
                             cx,
                         ),
-                        theme,
-                        &self.preference_row_children,
                     ),
+                    theme,
+                    &self.preference_row_children,
                 ),
             ))
             .child(self.tab_target(
