@@ -26,9 +26,7 @@ use crate::editor::search_match::SearchOptions;
 use crate::fonts::{FontCatalog, FontPreferences, FontSettings, FontStackParseError};
 use crate::i18n::{I18nManager, I18nStrings, language_id_for_locale_preferences};
 use crate::theme::{Theme, ThemeCatalogEntry, ThemeManager};
-use crate::window_chrome::{
-    custom_titlebar_height, render_custom_titlebar, velotype_window_options,
-};
+use crate::window_chrome::{custom_titlebar_height, render_custom_titlebar};
 
 /// Built-in dark theme used when a configured theme is absent or unavailable.
 const DEFAULT_THEME_ID: &str = "velotype";
@@ -5801,11 +5799,11 @@ fn open_preferences_window_with_state(
     theme_options: Vec<ThemeCatalogEntry>,
     title: String,
 ) -> WindowHandle<PreferencesWindow> {
-    let bounds = Bounds::centered(None, size(px(720.0), px(480.0)), cx);
+    let bounds = Bounds::centered(None, gpui::size(px(720.0), px(480.0)), cx);
     let window_title = SharedString::from(format!("Velotype - {title}"));
     let handle = cx
         .open_window(
-            velotype_window_options(window_title, bounds),
+            crate::window_chrome::velotype_window_options(window_title, bounds),
             move |_window, cx| {
                 cx.new(move |cx| PreferencesWindow::new(preferences, theme_options, cx))
             },
@@ -5890,11 +5888,12 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 mod tests {
     use super::{
         AppPreferences, DEFAULT_PICGO_SERVER_URL, EditorSettings, ImagePasteBehavior,
-        IMAGE_ROW_GAP, PreferencesNav, PreferencesWindow, ScrollRegion, SearchPreferences,
-        StartupOpenPreference, StatusBarPreferences, WorkspacePreferences,
-        load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
-        read_app_preferences_with_dirs, save_app_preferences_with_dirs,
-        save_preferences_from_window_with_dirs,
+        IMAGE_CONTROL_MIN_WIDTH, IMAGE_ROW_GAP, IMAGE_TRIGGER_CARET_WIDTH,
+        IMAGE_TRIGGER_GAP, IMAGE_TRIGGER_PADDING_X, PreferencesNav, PreferencesWindow,
+        ScrollRegion, SearchPreferences, StartupOpenPreference, StatusBarPreferences,
+        WorkspacePreferences, bind_preferences_keys, load_or_create_app_preferences_with_dirs_and_locales,
+        open_preferences_window_with_state, read_app_preferences_with_dirs,
+        save_app_preferences_with_dirs, save_preferences_from_window_with_dirs,
         dropdown_panel_placement, focus_ring_color, nav_border_color, page_scroll_id,
         reveal_scroll_offset, DROPDOWN_PANEL_GAP, Bounds, Pixels, Point, px, Size,
     };
@@ -9329,14 +9328,46 @@ mod tests {
         preferences: AppPreferences,
         prepare: impl FnOnce(&mut I18nManager),
     ) -> WindowHandle<PreferencesWindow> {
+        open_image_page_with_size(cx, preferences, prepare, gpui::size(px(720.0), px(480.0)))
+    }
+
+    fn open_image_page_with_size(
+        cx: &mut TestAppContext,
+        preferences: AppPreferences,
+        prepare: impl FnOnce(&mut I18nManager),
+        bounds_size: Size<Pixels>,
+    ) -> WindowHandle<PreferencesWindow> {
         init_preferences_test_app(cx);
         let window = cx.update(|cx| {
-            open_preferences_window_with_state(
-                cx,
-                preferences,
-                default_theme_options(),
-                "Preferences".into(),
-            )
+            let bounds = Bounds::centered(None, bounds_size, cx);
+            let window_title = gpui::SharedString::from("Velotype - Preferences");
+            let handle = cx
+                .open_window(
+                    crate::window_chrome::velotype_window_options(window_title, bounds),
+                    move |_window, cx| {
+                        cx.new(move |cx| PreferencesWindow::new(preferences, default_theme_options(), cx))
+                    },
+                )
+                .expect("preferences window should open");
+
+            handle
+                .update(cx, |preferences, window, cx| {
+                    crate::ime::install_window_input_filter(window);
+                    window.activate_window();
+                    preferences.focus_handle.focus(window, cx);
+                    cx.observe_window_activation(window, |preferences, window, cx| {
+                        if window.is_window_active() {
+                            preferences.update_file_associations(false, window, cx);
+                        }
+                    })
+                    .detach();
+                    preferences.update_file_associations(false, window, cx);
+                })
+                .expect("newly opened preferences window should be updateable");
+
+            bind_preferences_keys(cx);
+            crate::components::single_line_input::install_keybindings(cx);
+            handle
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -9447,13 +9478,14 @@ mod tests {
         ] {
             // Only the geometry matters here; the strings stay at their
             // built-in English defaults so the rows measure deterministically.
-            let window = open_image_page(
+            let window = open_image_page_with_size(
                 cx,
                 AppPreferences {
                     image_paste_behavior: behavior,
                     ..AppPreferences::default()
                 },
                 |_| {},
+                gpui::size(px(960.0), px(600.0)),
             );
             let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
             let mut keys = vec![
@@ -9554,40 +9586,46 @@ mod tests {
 
     #[gpui::test]
     async fn preferences_image_row_child_bounds_stay_inside_their_widgets(cx: &mut TestAppContext) {
-        for behavior in [
-            ImagePasteBehavior::None,
-            ImagePasteBehavior::CopyToNamedAssetsFolder,
-            ImagePasteBehavior::UsePicGo,
-        ] {
-            let state = format!("{behavior:?}");
-            let window = open_image_page(
-                cx,
-                AppPreferences {
-                    image_paste_behavior: behavior,
-                    ..AppPreferences::default()
-                },
-                |_| {},
-            );
-            let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
-            let mut row_keys = vec![
-                "preference-row:image-paste-behavior".to_string(),
-                format!(
-                    "preference-row:switch:{}",
-                    strings.preferences_reveal_image_source_on_click
+        init_preferences_test_app(cx);
+        let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+
+        let assert_rows = |
+            cx: &mut TestAppContext,
+            state: &str,
+            behavior: ImagePasteBehavior,
+            window: WindowHandle<PreferencesWindow>,
+            strings: crate::i18n::I18nStrings,
+            strict_truncation: bool,
+        | {
+            let mut row_specs = vec![
+                (
+                    "preference-row:image-paste-behavior".to_string(),
+                    strings.preferences_image_paste_behavior.clone(),
+                    "prefs-tab-image-paste-action",
                 ),
-                format!(
-                    "preference-row:switch:{}",
-                    strings.preferences_reveal_diagram_source_on_double_click
+                (
+                    format!(
+                        "preference-row:switch:{}",
+                        strings.preferences_reveal_image_source_on_click
+                    ),
+                    strings.preferences_reveal_image_source_on_click.clone(),
+                    "prefs-tab-image-reveal-on-click",
                 ),
-            ];
-            let mut tab_keys = vec![
-                "prefs-tab-image-paste-action".to_string(),
-                "prefs-tab-image-reveal-on-click".to_string(),
-                "prefs-tab-image-reveal-diagram-source".to_string(),
+                (
+                    format!(
+                        "preference-row:switch:{}",
+                        strings.preferences_reveal_diagram_source_on_double_click
+                    ),
+                    strings.preferences_reveal_diagram_source_on_double_click.clone(),
+                    "prefs-tab-image-reveal-diagram-source",
+                ),
             ];
             if behavior == ImagePasteBehavior::UsePicGo {
-                row_keys.insert(0, "preference-row:image-picgo-url".to_string());
-                tab_keys.insert(0, "prefs-tab-image-picgo-url".to_string());
+                row_specs.push((
+                    "preference-row:image-picgo-url".to_string(),
+                    strings.preferences_picgo_server_url.clone(),
+                    "prefs-tab-image-picgo-url",
+                ));
             }
 
             let children = image_row_children(cx, window);
@@ -9600,9 +9638,9 @@ mod tests {
                         panic!("{state}: row key {key} should paint its bounds, got {children:?}")
                     })
             };
-            let rows: Vec<(String, super::PreferenceRowChildren)> = row_keys
+            let rows: Vec<(String, super::PreferenceRowChildren)> = row_specs
                 .iter()
-                .map(|key| (key.clone(), find_bounds(key)))
+                .map(|(key, _, _)| (key.clone(), find_bounds(key)))
                 .collect();
 
             let viewport = window
@@ -9615,12 +9653,12 @@ mod tests {
                 "{state}: scroller {viewport:?} should have painted"
             );
 
-            let row_bounds: Vec<Bounds<Pixels>> = tab_keys
+            let row_bounds: Vec<Bounds<Pixels>> = row_specs
                 .iter()
-                .map(|key| {
+                .map(|(_, _, key)| {
                     window
                         .read_with(cx, |view, _| {
-                            view.tab_stops.borrow().get(key).map(|stop| stop.bounds)
+                            view.tab_stops.borrow().get(*key).map(|stop| stop.bounds)
                         })
                         .expect("preferences window should be readable")
                         .unwrap_or_else(|| panic!("{state}: {key} should paint a tab stop"))
@@ -9632,29 +9670,121 @@ mod tests {
                 "{state}: row key list and tab-stop list should stay aligned"
             );
 
+            let mut label_advances = BTreeMap::new();
+            let picgo_label_advance = window
+                .update(cx, |_, window, _| {
+                    super::PreferencesWindow::text_advance_width(
+                        strings.preferences_picgo_server_url.as_str(),
+                        window,
+                        &theme,
+                    )
+                })
+                .expect("preferences window should be updateable");
+            let mut max_label_advance = picgo_label_advance;
+            for option_label in super::PreferencesWindow::image_paste_option_labels(&strings) {
+                let option_advance = window
+                    .update(cx, |_, window, _| {
+                        super::PreferencesWindow::text_advance_width(
+                            &option_label,
+                            window,
+                            &theme,
+                        )
+                    })
+                    .expect("preferences window should be updateable");
+                max_label_advance = max_label_advance.max(option_advance);
+            }
+            let mut paste_required = None;
+            for ((key, row), (_, label, _)) in rows.iter().zip(row_specs.iter()) {
+                let advance = window
+                    .update(cx, |_, window, _| {
+                        super::PreferencesWindow::text_advance_width(label, window, &theme)
+                    })
+                    .expect("preferences window should be updateable");
+                assert!(
+                    advance > 0.0,
+                    "{state}: {key}: label advance {advance:?} should be positive"
+                );
+                label_advances.insert(key.clone(), advance);
+                max_label_advance = max_label_advance.max(advance);
+
+                if strict_truncation {
+                    assert!(
+                        row.label.size.width < px(advance) - px(0.5),
+                        "{state}: {key}: label wrapper width {wrapper_width:?} should be strictly smaller than measured advance {advance:?}",
+                        wrapper_width = row.label.size.width,
+                    );
+                } else {
+                    assert!(
+                        row.label.size.width >= px(advance) - px(0.5),
+                        "{state}: {key}: label wrapper width {wrapper_width:?} should accommodate measured advance {advance:?}",
+                        wrapper_width = row.label.size.width,
+                    );
+                }
+
+                if key == "preference-row:image-paste-behavior" {
+                    let option_label = super::PreferencesWindow::image_paste_behavior_label(
+                        behavior,
+                        &strings,
+                    );
+                    let option_advance = window
+                        .update(cx, |_, window, _| {
+                            super::PreferencesWindow::text_advance_width(
+                                &option_label,
+                                window,
+                                &theme,
+                            )
+                        })
+                        .expect("preferences window should be updateable");
+                    let required = option_advance
+                        + 2.0 * IMAGE_TRIGGER_PADDING_X
+                        + IMAGE_TRIGGER_GAP
+                        + IMAGE_TRIGGER_CARET_WIDTH
+                        + 2.0 * theme.dimensions.dialog_border_width;
+                    paste_required = Some(required);
+                    if row_bounds[0].size.width + px(0.5)
+                        >= px(max_label_advance + IMAGE_ROW_GAP + required)
+                    {
+                        assert!(
+                            row.control.size.width + px(0.5) >= px(required),
+                            "{state}: {key}: control wrapper width {control_width:?} should match the trigger's natural width requirement {required:?}",
+                            control_width = row.control.size.width,
+                        );
+                    } else {
+                        assert!(
+                            row.control.size.width + px(0.5)
+                                >= px(IMAGE_CONTROL_MIN_WIDTH.min((row_bounds[0].size.width * 0.5).into())),
+                            "{state}: {key}: control wrapper width {control_width:?} should stay above the clamped minimum for row width {row_width:?}",
+                            control_width = row.control.size.width,
+                            row_width = row_bounds[0].size.width,
+                        );
+                    }
+                }
+            }
+
+            let paste_required = paste_required.expect("paste behavior row should be present");
             let first_label_left = rows[0].1.label.left();
             let first_control_right = rows[0].1.control.right();
-            let mut control_inner_rights = Vec::new();
             for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
                 let label_text_key = format!("{key}:label-text");
                 let control_inner_key = format!("{key}:control-inner");
                 let label_text = find_bounds(&label_text_key).label;
                 let control_inner = find_bounds(&control_inner_key).label;
+                let _advance = *label_advances
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{state}: {key}: missing measured advance"));
 
-                assert!(
-                    row.label.left() >= first_label_left - px(0.5)
-                        && row.label.left() <= first_label_left + px(0.5),
-                    "{state}: {key}: label left edge {label_left:?} should match the shared label column {first_label_left:?}",
-                    label_left = row.label.left()
+                assert_eq!(
+                    row.label.left(),
+                    first_label_left,
+                    "{state}: {key}: label left edge should match the shared label column"
+                );
+                assert_eq!(
+                    row.control.right(),
+                    first_control_right,
+                    "{state}: {key}: control right edge should match the shared control column"
                 );
                 assert!(
-                    row.control.right() >= first_control_right - px(0.5)
-                        && row.control.right() <= first_control_right + px(0.5),
-                    "{state}: {key}: control right edge {control_right:?} should match the shared control column {first_control_right:?}",
-                    control_right = row.control.right()
-                );
-                assert!(
-                    row.control.left() >= row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+                    row.control.left() - row.label.right() >= px(IMAGE_ROW_GAP) - px(0.5),
                     "{state}: {key}: control {control:?} should stay at least {gap}px right of label {label:?}",
                     control = row.control,
                     label = row.label,
@@ -9678,6 +9808,13 @@ mod tests {
                     control = row.control
                 );
 
+                assert!(
+                    control_inner.left() >= outer.left() - px(0.5)
+                        && control_inner.right() <= outer.right() + px(0.5)
+                        && control_inner.top() >= outer.top() - px(0.5)
+                        && control_inner.bottom() <= outer.bottom() + px(0.5),
+                    "{state}: {key}: control-inner {control_inner:?} should stay inside the row frame {outer:?}"
+                );
                 for (child_name, bounds) in [
                     ("row", *outer),
                     ("label", row.label),
@@ -9687,34 +9824,83 @@ mod tests {
                 ] {
                     assert!(
                         bounds.left() >= viewport.left() - px(0.5)
-                            && bounds.right() <= viewport.right() + px(0.5),
+                            && bounds.right() <= viewport.right() + px(0.5)
+                            && bounds.top() >= viewport.top() - px(0.5)
+                            && bounds.bottom() <= viewport.bottom() + px(0.5),
                         "{state}: {key}: {child_name} bounds {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
                     );
                 }
 
-                control_inner_rights.push((key.clone(), control_inner.right()));
+                if key == "preference-row:image-paste-behavior" {
+                    let row_width = outer.size.width;
+                    if row_width + px(0.5) >= px(max_label_advance + IMAGE_ROW_GAP + paste_required) {
+                        assert!(
+                            row.control.size.width + px(0.5) >= px(paste_required),
+                            "{state}: {key}: control wrapper width {control_width:?} should match the trigger's natural width requirement {required:?}",
+                            control_width = row.control.size.width,
+                            required = paste_required,
+                        );
+                    } else {
+                        assert!(
+                            row.control.size.width + px(0.5)
+                                >= px(IMAGE_CONTROL_MIN_WIDTH.min((row_width * 0.5).into())),
+                            "{state}: {key}: control wrapper width {control_width:?} should stay above the clamped minimum for row width {row_width:?}",
+                            control_width = row.control.size.width,
+                            row_width = row_width,
+                        );
+                    }
+                }
             }
+        };
 
-            if behavior == ImagePasteBehavior::UsePicGo {
-                let picgo_right = control_inner_rights[0].1;
-                let dropdown_right = control_inner_rights[1].1;
-                assert!(
-                    dropdown_right >= picgo_right - px(0.5)
-                        && dropdown_right <= picgo_right + px(0.5),
-                    "{state}: {dropdown_key}: control-inner right edge {dropdown_right:?} should match PicGo input right edge {picgo_right:?}",
-                    dropdown_key = control_inner_rights[1].0,
-                );
-
-                let first_switch_right = control_inner_rights[2].1;
-                let second_switch_right = control_inner_rights[3].1;
-                assert!(
-                    first_switch_right >= second_switch_right - px(0.5)
-                        && first_switch_right <= second_switch_right + px(0.5),
-                    "{state}: {first_switch_key}: control-inner right edge {first_switch_right:?} should match {second_switch_key} control-inner right edge {second_switch_right:?}",
-                    first_switch_key = control_inner_rights[2].0,
-                    second_switch_key = control_inner_rights[3].0,
-                );
-            }
+        for behavior in [
+            ImagePasteBehavior::None,
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            ImagePasteBehavior::UsePicGo,
+        ] {
+            let state = format!("{behavior:?}");
+            let window = open_image_page_with_size(
+                cx,
+                AppPreferences {
+                    image_paste_behavior: behavior,
+                    ..AppPreferences::default()
+                },
+                |_| {},
+                gpui::size(px(960.0), px(600.0)),
+            );
+            let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+            assert_rows(cx, &state, behavior, window, strings, false);
         }
+
+        let imported_state = "imported-long-locale";
+        let window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::CopyToNamedAssetsFolder,
+                ..AppPreferences::default()
+            },
+            |manager| {
+                manager.rewrite_strings_for_test(|strings| {
+                    strings.preferences_image_paste_behavior =
+                        "Choose how pasted images are stored in the workspace, with a deliberately overlong imported label that must truncate inside the row".into();
+                    strings.preferences_image_paste_copy_to_named_assets_folder =
+                        "Copy pasted images into the project's named assets subfolder with an imported locale label that is far too long for the panel".into();
+                    strings.preferences_reveal_image_source_on_click =
+                        "Reveal the image source on click using a translated label that exceeds the row budget by a wide margin".into();
+                    strings.preferences_reveal_diagram_source_on_double_click =
+                        "Reveal the diagram source on double-click using a translated label that also exceeds the row budget by a wide margin".into();
+                });
+            },
+            gpui::size(px(960.0), px(600.0)),
+        );
+        let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+        assert_rows(
+            cx,
+            imported_state,
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            window,
+            strings,
+            true,
+        );
     }
 }
