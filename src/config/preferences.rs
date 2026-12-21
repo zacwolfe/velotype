@@ -3594,9 +3594,18 @@ impl PreferencesWindow {
             .cursor_pointer()
             .text_size(px(t.dialog_body_size))
             .text_color(c.dialog_body)
+            .overflow_hidden()
             .id(id)
-            .child(label)
-            .child("v")
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(label),
+            )
+            .child(div().flex_shrink_0().pl(px(6.0)).child("v"))
             .on_click(cx.listener(on_click))
     }
 
