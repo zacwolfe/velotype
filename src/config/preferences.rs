@@ -4576,6 +4576,21 @@ impl PreferencesWindow {
         let row_label_widths = row_labels.map(|label| (label, 0.0_f32));
         let geometry = Self::image_row_geometry(&row_label_widths, control_width, window, theme);
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
+        if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
+            rows = rows.child(self.field_tab_target(
+                "prefs-tab-image-picgo-url",
+                window,
+                theme,
+                Self::image_row(
+                    "image-picgo-url",
+                    &strings.preferences_picgo_server_url,
+                    geometry,
+                    self.picgo_server_input.clone(),
+                    theme,
+                    &self.preference_row_children,
+                ),
+            ));
+        }
         rows = rows
             .child(self.tab_target(
                 "prefs-tab-image-paste-action",
@@ -4628,21 +4643,6 @@ impl PreferencesWindow {
                     cx,
                 ),
             ));
-        if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
-            rows = rows.child(self.field_tab_target(
-                "prefs-tab-image-picgo-url",
-                window,
-                theme,
-                Self::image_row(
-                    "image-picgo-url",
-                    &strings.preferences_picgo_server_url,
-                    geometry,
-                    self.picgo_server_input.clone(),
-                    theme,
-                    &self.preference_row_children,
-                ),
-            ));
-        }
         let content = content.child(rows);
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
             let status = match self.picgo_status {
