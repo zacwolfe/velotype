@@ -3704,6 +3704,7 @@ impl PreferencesWindow {
                     entity.update(cx, |this, cx| {
                         if this.dropdown_slot_open(slot) {
                             cx.notify();
+                            cx.refresh_windows();
                         }
                     });
                 }
@@ -9824,13 +9825,11 @@ mod tests {
             "image-dropdown-resize: initial dropdown overlay {initial_overlay:?} should stay inside the window viewport {initial_viewport_width:.2}x{initial_viewport_height:.2}px"
         );
 
-        // Drive the resize entirely through the backend's own frame requests: do not draw a
-        // frame manually here. This test depends on the production trigger-bounds notification;
-        // if that notification is removed, the overlay remains at the pre-resize placement and
-        // the assertions below fail.
+        // Drive the resize entirely through backend/application-requested frames: do not draw
+        // a frame manually here, do not request refresh explicitly, and let the test depend on
+        // the production trigger-bounds notification to schedule the follow-up paint.
         cx.simulate_window_resize(window.into(), gpui::size(px(900.0), px(420.0)));
         cx.run_until_parked();
-        cx.refresh().unwrap();
         cx.run_until_parked();
 
         let resized_viewport = window
