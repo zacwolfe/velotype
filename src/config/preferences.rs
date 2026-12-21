@@ -4137,17 +4137,7 @@ impl PreferencesWindow {
                     .text_color(c.dialog_body)
                     .truncate()
                     .debug_selector(move || key_for_label.clone())
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .debug_selector({
-                                let label_text_key = label_text_key.clone();
-                                move || label_text_key.clone()
-                            })
-                            .child(SharedString::from(label.to_string())),
-                    )
+                    .child(SharedString::from(label.to_string()))
                     .on_children_prepainted({
                         let label_recorded = recorded.clone();
                         move |child_bounds, _window, _cx| {
@@ -4169,6 +4159,9 @@ impl PreferencesWindow {
                     .flex_shrink_0()
                     .w(px(control_width))
                     .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
                     .debug_selector(move || control_selector.clone())
                     .child(control)
                     .on_children_prepainted({
@@ -4644,10 +4637,7 @@ impl PreferencesWindow {
                     "image-picgo-url",
                     &strings.preferences_picgo_server_url,
                     geometry,
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .child(self.picgo_server_input.clone()),
+                    self.picgo_server_input.clone(),
                     theme,
                     &self.preference_row_children,
                 ),
