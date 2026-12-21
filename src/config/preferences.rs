@@ -9679,7 +9679,7 @@ mod tests {
     async fn preferences_image_dropdown_follows_resized_trigger(
         cx: &mut TestAppContext,
     ) {
-        let window = open_image_page_with_size(
+        let window = open_image_page_events_only(
             cx,
             AppPreferences {
                 image_paste_behavior: ImagePasteBehavior::None,
@@ -9693,7 +9693,8 @@ mod tests {
             PreferencesNav::Image,
             "image-dropdown-resize: Image page should be active after opening the preferences window"
         );
-        redraw_preferences(cx, window);
+        cx.run_until_parked();
+        cx.run_until_parked();
 
         let children = image_row_children(cx, window);
         let label = image_row_child_bounds(
@@ -9761,7 +9762,8 @@ mod tests {
                 view.toggle_image_dropdown(&ClickEvent::default(), window, cx)
             })
             .expect("preferences window should be updateable");
-        redraw_preferences(cx, window);
+        cx.run_until_parked();
+        cx.run_until_parked();
 
         let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
         let border = f32::from(theme.dimensions.dialog_border_width);
@@ -9825,9 +9827,9 @@ mod tests {
             "image-dropdown-resize: initial dropdown overlay {initial_overlay:?} should stay inside the window viewport {initial_viewport_width:.2}x{initial_viewport_height:.2}px"
         );
 
-        // Drive the resize entirely through backend/application-requested frames: do not draw
-        // a frame manually here, do not request refresh explicitly, and let the test depend on
-        // the production trigger-bounds notification to schedule the follow-up paint.
+        // Drive the resize entirely through backend/application-requested frames: no frame is
+        // drawn or refreshed manually here, and the test depends on the production
+        // trigger-bounds notification to schedule the follow-up paint.
         cx.simulate_window_resize(window.into(), gpui::size(px(900.0), px(420.0)));
         cx.run_until_parked();
         cx.run_until_parked();
@@ -9969,7 +9971,8 @@ mod tests {
                 view.toggle_image_dropdown(&ClickEvent::default(), window, cx)
             })
             .expect("preferences window should be updateable");
-        redraw_preferences(cx, window);
+        cx.run_until_parked();
+        cx.run_until_parked();
         assert!(
             !window
                 .read_with(cx, |view, _| view.image_dropdown_open)
@@ -11256,6 +11259,25 @@ mod tests {
         prepare: impl FnOnce(&mut I18nManager),
         bounds_size: Size<Pixels>,
     ) -> WindowHandle<PreferencesWindow> {
+        open_image_page_inner(cx, preferences, prepare, bounds_size, true)
+    }
+
+    fn open_image_page_events_only(
+        cx: &mut TestAppContext,
+        preferences: AppPreferences,
+        prepare: impl FnOnce(&mut I18nManager),
+        bounds_size: Size<Pixels>,
+    ) -> WindowHandle<PreferencesWindow> {
+        open_image_page_inner(cx, preferences, prepare, bounds_size, false)
+    }
+
+    fn open_image_page_inner(
+        cx: &mut TestAppContext,
+        preferences: AppPreferences,
+        prepare: impl FnOnce(&mut I18nManager),
+        bounds_size: Size<Pixels>,
+        draw: bool,
+    ) -> WindowHandle<PreferencesWindow> {
         init_preferences_test_app(cx);
         let window = cx.update(|cx| {
             let bounds = Bounds::centered(None, bounds_size, cx);
@@ -11298,7 +11320,9 @@ mod tests {
             cx.run_until_parked();
         }
         assert_eq!(nav_of(cx, window), PreferencesNav::Image);
-        redraw_preferences(cx, window);
+        if draw {
+            redraw_preferences(cx, window);
+        }
         window
     }
 
