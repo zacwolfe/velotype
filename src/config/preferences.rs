@@ -4028,6 +4028,18 @@ impl PreferencesWindow {
             + theme.dimensions.dialog_border_width * 2.0
     }
 
+    fn image_control_width(
+        strings: &crate::i18n::I18nStrings,
+        theme: &Theme,
+        window: &Window,
+    ) -> f32 {
+        let widest_option = Self::image_paste_option_labels(strings)
+            .into_iter()
+            .map(|label| Self::image_trigger_width_for(&label, theme, window))
+            .fold(0.0_f32, f32::max);
+        widest_option.clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH)
+    }
+
     /// Inner content width available to a preference row inside the page
     /// scroller, derived from the containers that wrap `scroll_region` in
     /// `render` so measured Image rows can never outgrow the Image scroll
@@ -4058,7 +4070,7 @@ impl PreferencesWindow {
     /// same geometry, so label left edges and control right edges coincide.
     fn image_row_geometry(
         label_widths: &[(&str, f32)],
-        trigger_width: f32,
+        control_width: f32,
         window: &Window,
         theme: &Theme,
     ) -> ImageRowGeometry {
@@ -4073,15 +4085,8 @@ impl PreferencesWindow {
             })
             .fold(0.0_f32, f32::max);
         let available_content_width = Self::panel_content_width(window, theme);
-        let row_width = (max_label_width + IMAGE_ROW_GAP + trigger_width)
-            .max(IMAGE_ROW_MIN_WIDTH.min(available_content_width))
-            .min(available_content_width);
-        // The control column never outgrows the space the row can spare for
-        // it, so an imported language pack with very long strings shrinks the
-        // label column and elides the trigger instead of overflowing.
-        let control_width = trigger_width
-            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH)
-            .min((row_width - max_label_width - IMAGE_ROW_GAP).max(0.0));
+        let row_width = available_content_width;
+        let control_width = control_width.min((row_width - max_label_width - IMAGE_ROW_GAP).max(0.0));
         ImageRowGeometry {
             row_width,
             control_width,
@@ -4112,6 +4117,7 @@ impl PreferencesWindow {
         let control_selector = key_for_control.clone();
         div()
             .w(px(row_width))
+            .min_w(px(0.0))
             .flex()
             .items_center()
             .gap(px(IMAGE_ROW_GAP))
@@ -4246,6 +4252,7 @@ impl PreferencesWindow {
             .gap(px(IMAGE_TRIGGER_GAP))
             .min_h(px(36.0))
             .px(px(IMAGE_TRIGGER_PADDING_X))
+            .overflow_hidden()
             .rounded(px(d.menu_item_radius))
             .border(px(d.dialog_border_width))
             .border_color(c.dialog_border)
@@ -4532,27 +4539,13 @@ impl PreferencesWindow {
             strings
                 .preferences_reveal_diagram_source_on_double_click
                 .as_str(),
+            strings.preferences_picgo_server_url.as_str(),
             picgo_url_label,
         ];
         let label_widths = labels.map(|label| (label, 0.0_f32));
-        // The trigger only lasts as long as the widest built-in option it can
-        // show; measuring every option keeps a longer translation from being
-        // squeezed into the 132px minimum and elided.
-        let widest_option = Self::image_paste_option_labels(strings)
-            .into_iter()
-            .max_by(|a, b| {
-                let width_a = Self::image_trigger_width_for(a, theme, window);
-                let width_b = Self::image_trigger_width_for(b, theme, window);
-                width_a.total_cmp(&width_b)
-            })
-            .unwrap_or_default();
         let current_option = Self::image_paste_behavior_label(self.image_paste_behavior, strings);
-        let widest_option_width = Self::image_trigger_width_for(&widest_option, theme, window);
-        let current_option_width = Self::image_trigger_width_for(&current_option, theme, window);
-        let measured_trigger_width = widest_option_width.max(current_option_width);
-        let geometry =
-            Self::image_row_geometry(&label_widths, measured_trigger_width, window, theme);
-        let control_width = geometry.control_width;
+        let control_width = Self::image_control_width(strings, theme, window);
+        let geometry = Self::image_row_geometry(&label_widths, control_width, window, theme);
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
             // The URL field rides the same measured row geometry as the
