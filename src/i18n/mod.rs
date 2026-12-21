@@ -2955,6 +2955,16 @@ impl I18nManager {
         self.strings.clone()
     }
 
+    /// Test-only hook that replaces the active string snapshot after `edit`
+    /// mutates it, so tests can simulate an imported language pack without
+    /// touching the filesystem.
+    #[cfg(test)]
+    pub(crate) fn rewrite_strings_for_test(&mut self, edit: impl FnOnce(&mut I18nStrings)) {
+        let mut strings = self.strings_arc().as_ref().clone();
+        edit(&mut strings);
+        self.strings = Arc::new(strings);
+    }
+
     /// Returns all built-in and imported UI languages exposed in the menu.
     pub fn available_languages(&self) -> &[LanguageCatalogEntry] {
         &self.language_catalog

@@ -208,6 +208,23 @@ const DROPDOWN_OVERLAY_ID: &str = "preferences-dropdown-overlay";
 const PREFERENCE_ROW_WIDTH: f32 = 300.0;
 /// Minimum space between a row's label and its right-aligned control.
 const PREFERENCE_ROW_GAP: f32 = 16.0;
+/// Minimum space between an Image row's label and its control column.
+const IMAGE_ROW_GAP: f32 = 16.0;
+/// Narrowest the shared Image control column may become.
+const IMAGE_CONTROL_MIN_WIDTH: f32 = 132.0;
+/// Widest the shared Image control column may grow to.
+const IMAGE_CONTROL_MAX_WIDTH: f32 = 360.0;
+/// Floor for the measured Image row width.
+const IMAGE_ROW_MIN_WIDTH: f32 = 280.0;
+/// Horizontal padding on each side of a row-level dropdown trigger.
+const IMAGE_TRIGGER_PADDING_X: f32 = 12.0;
+/// Space between the trigger's value text and its caret.
+const IMAGE_TRIGGER_GAP: f32 = 8.0;
+/// Measured width of the caret glyph plus its surrounding slack.
+const IMAGE_TRIGGER_CARET_WIDTH: f32 = 10.0;
+/// Horizontal page padding on each side of the preferences panel plus the
+/// scroll gutter (`pr(px(4.0))`) reserved by `scroll_region`.
+const IMAGE_PAGE_HORIZONTAL_CHROME: f32 = 4.0;
 
 impl DropdownSlot {
     /// Index used for the trigger bounds array.
@@ -3942,6 +3959,123 @@ impl PreferencesWindow {
             })
     }
 
+    /// Measures a single line of text with the window text system using the
+    /// dialog body text style used by preference-row labels and dropdown
+    /// triggers.
+    fn measure_row_text_width(text: &str, window: &Window, theme: &Theme) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let style = window.text_style();
+        let font_size = px(theme.typography.dialog_body_size);
+        let run = TextRun {
+            len: text.len(),
+            font: style.font(),
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout =
+            window
+                .text_system()
+                .layout_line(text, font_size, std::slice::from_ref(&run), None);
+        layout.width.as_f32()
+    }
+
+    /// Resolves the widest built-in option label the image paste dropdown can
+    /// show, localized from `strings`.
+    fn image_paste_widest_option(strings: &crate::i18n::I18nStrings) -> String {
+        [
+            ImagePasteBehavior::None,
+            ImagePasteBehavior::CopyToDocumentFolder,
+            ImagePasteBehavior::CopyToAssetsFolder,
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            ImagePasteBehavior::UsePicGo,
+        ]
+        .into_iter()
+        .map(|behavior| Self::image_paste_behavior_label(behavior, strings))
+        .max_by(|a, b| a.chars().count().cmp(&b.chars().count()))
+        .unwrap_or_default()
+    }
+
+    /// Measured width of an Image row's trigger: its value text plus the
+    /// horizontal padding, caret, inter-child gap, and border.
+    fn image_trigger_width_for(value: &str, theme: &Theme, window: &Window) -> f32 {
+        Self::measure_row_text_width(value, window, theme)
+            + IMAGE_TRIGGER_PADDING_X * 2.0
+            + IMAGE_TRIGGER_GAP
+            + IMAGE_TRIGGER_CARET_WIDTH
+            + theme.dimensions.dialog_border_width * 2.0
+    }
+
+    /// Widest width the preferences panel's page content can occupy, so
+    /// measured Image rows never outgrow the Image scroll viewport.
+    fn panel_content_width(window: &Window, theme: &Theme) -> f32 {
+        let viewport_width = window.viewport_size().width.as_f32();
+        let d = &theme.dimensions;
+        // Mirrors `render`: the nav column takes 30% of the window, the page
+        // column 70% minus its dialog padding, then the scroll gutter.
+        let page_column = viewport_width * 0.7 - d.dialog_padding * 2.0;
+        (page_column - IMAGE_PAGE_HORIZONTAL_CHROME).max(0.0)
+    }
+
+    /// Shared row geometry for every Image page widget: a measured fixed-width
+    /// row with one label column on the left and one non-shrinking control
+    /// column of exactly `control_width` on the right.
+    fn image_row(
+        debug_key: &str,
+        label: &str,
+        row_width: f32,
+        control_width: f32,
+        control: impl IntoElement,
+        theme: &Theme,
+        row_children: &Rc<RefCell<std::collections::HashMap<String, PreferenceRowChildren>>>,
+    ) -> Div {
+        let c = &theme.colors;
+        let t = &theme.typography;
+        let recorded = row_children.clone();
+        let key_for_label = format!("preference-row:{debug_key}:label");
+        let key_for_control = format!("preference-row:{debug_key}:control");
+        let key_for_record = format!("preference-row:{debug_key}");
+        let control_selector = key_for_control.clone();
+        div()
+            .w(px(row_width))
+            .flex()
+            .items_center()
+            .gap(px(IMAGE_ROW_GAP))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_size(px(t.dialog_body_size))
+                    .text_color(c.dialog_body)
+                    .truncate()
+                    .debug_selector(move || key_for_label.clone())
+                    .child(SharedString::from(label.to_string())),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(control_width))
+                    .min_w(px(0.0))
+                    .debug_selector(move || control_selector.clone())
+                    .child(control),
+            )
+            .on_children_prepainted(move |child_bounds, _window, _cx| {
+                let (Some(label), Some(control)) =
+                    (child_bounds.first().copied(), child_bounds.get(1).copied())
+                else {
+                    return;
+                };
+                recorded.borrow_mut().insert(
+                    key_for_record.clone(),
+                    PreferenceRowChildren { label, control },
+                );
+            })
+    }
+
     /// Renders the draft startup document policy dropdown.
     fn switch_row(
         &self,
@@ -3974,25 +4108,60 @@ impl PreferencesWindow {
         Self::preference_row(
             &format!("switch:{label}"),
             label,
-            Switch::new(ElementId::Name(
-                format!("preferences-toggle-{}", label).into(),
-            ))
-            .checked(checked)
-            .on_click(cx.listener(on_click)),
+            Self::switch_control(label, checked, on_click, cx),
             theme,
             width,
             &self.preference_row_children,
         )
     }
 
-    /// Renders the trigger button for a row-level dropdown without the
-    /// full-width stacking used by labeled fields. The button hugs its
-    /// localized value and never shrinks, so it right-aligns cleanly beside a
-    /// row label.
-    fn row_dropdown_button(
+    /// The switch element shared by the fixed-width preference rows and the
+    /// measured Image rows, so both keep the same toggle styling and element
+    /// ids.
+    fn switch_control(
+        label: &str,
+        checked: bool,
+        on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Switch {
+        Switch::new(ElementId::Name(
+            format!("preferences-toggle-{}", label).into(),
+        ))
+        .checked(checked)
+        .on_click(cx.listener(on_click))
+    }
+
+    /// Renders a switch on the Image page at the shared measured control
+    /// width.
+    fn image_switch_row(
+        &self,
+        label: &str,
+        checked: bool,
+        on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
+        theme: &Theme,
+        row_width: f32,
+        control_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        Self::image_row(
+            &format!("switch:{label}"),
+            label,
+            row_width,
+            control_width,
+            Self::switch_control(label, checked, on_click, cx),
+            theme,
+            &self.preference_row_children,
+        )
+    }
+
+    /// Renders the trigger button for a row-level dropdown, sized to an
+    /// explicit width. The value text elides inside the trigger instead of
+    /// painting past its box, and the caret never shrinks.
+    fn sized_dropdown_button(
         id: &'static str,
         label: String,
         theme: &Theme,
+        width: f32,
         on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -4000,12 +4169,14 @@ impl PreferencesWindow {
         let d = &theme.dimensions;
         let t = &theme.typography;
         div()
-            .flex_shrink_0()
+            .w(px(width))
+            .min_w(px(0.0))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .justify_between()
+            .gap(px(IMAGE_TRIGGER_GAP))
             .min_h(px(36.0))
-            .px(px(12.0))
+            .px(px(IMAGE_TRIGGER_PADDING_X))
             .rounded(px(d.menu_item_radius))
             .border(px(d.dialog_border_width))
             .border_color(c.dialog_border)
@@ -4015,10 +4186,18 @@ impl PreferencesWindow {
             .text_size(px(t.dialog_body_size))
             .text_color(c.dialog_body)
             .id(id)
-            .child(label)
-            .child("v")
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .truncate()
+                    .child(label),
+            )
+            .child(div().flex_shrink_0().child("v"))
             .on_click(cx.listener(on_click))
     }
+
     fn render_startup_page(
         &self,
         theme: &Theme,
@@ -4293,8 +4472,35 @@ impl PreferencesWindow {
                 );
         }
         // Every widget on this page shares the same label edge, gap, and
-        // right-aligned non-shrinking control column.
-        let row_width = PREFERENCE_ROW_WIDTH;
+        // right-aligned non-shrinking control column. The geometry is measured
+        // from the localized labels and the dropdown's widest built-in option
+        // so a longer translation can never push a control out of its row.
+        let labels = [
+            strings.preferences_image_paste_behavior.as_str(),
+            strings.preferences_reveal_image_source_on_click.as_str(),
+            strings
+                .preferences_reveal_diagram_source_on_double_click
+                .as_str(),
+        ];
+        let max_label_width = labels
+            .into_iter()
+            .map(|label| Self::measure_row_text_width(label, window, theme))
+            .fold(0.0_f32, f32::max);
+        let widest_option = Self::image_paste_widest_option(strings);
+        let current_option = Self::image_paste_behavior_label(self.image_paste_behavior, strings);
+        let widest_option_width = Self::image_trigger_width_for(&widest_option, theme, window);
+        let current_option_width = Self::image_trigger_width_for(&current_option, theme, window);
+        let measured_trigger_width = widest_option_width.max(current_option_width);
+        let panel_content_width = Self::panel_content_width(window, theme);
+        let row_width = (max_label_width + IMAGE_ROW_GAP + measured_trigger_width)
+            .max(IMAGE_ROW_MIN_WIDTH)
+            .min(panel_content_width);
+        // A longer value from an imported language pack truncates inside the
+        // trigger rather than widening the row past the scroll viewport.
+        let available_control_width = row_width - max_label_width - IMAGE_ROW_GAP;
+        let control_width = measured_trigger_width
+            .min(available_control_width)
+            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH);
         content = content.child(
             div()
                 .flex()
@@ -4307,21 +4513,20 @@ impl PreferencesWindow {
                     theme,
                     self.track_dropdown_trigger(
                         DropdownSlot::Image,
-                        Self::preference_row(
+                        Self::image_row(
                             "image-paste-behavior",
                             &strings.preferences_image_paste_behavior,
-                            Self::row_dropdown_button(
+                            row_width,
+                            control_width,
+                            Self::sized_dropdown_button(
                                 "preferences-image-dropdown",
-                                Self::image_paste_behavior_label(
-                                    self.image_paste_behavior,
-                                    strings,
-                                ),
+                                current_option,
                                 theme,
+                                control_width,
                                 Self::toggle_image_dropdown,
                                 cx,
                             ),
                             theme,
-                            row_width,
                             &self.preference_row_children,
                         ),
                     ),
@@ -4330,28 +4535,30 @@ impl PreferencesWindow {
                     "prefs-tab-image-reveal-on-click",
                     window,
                     theme,
-                    self.switch_row_with_width(
+                    self.image_switch_row(
                         &strings.preferences_reveal_image_source_on_click,
                         self.reveal_image_source_on_click,
                         |this, _, window, cx| this.toggle_reveal_image_source_on_click(window, cx),
                         theme,
-                        cx,
                         row_width,
+                        control_width,
+                        cx,
                     ),
                 ))
                 .child(self.tab_target(
                     "prefs-tab-image-reveal-diagram-source",
                     window,
                     theme,
-                    self.switch_row_with_width(
+                    self.image_switch_row(
                         &strings.preferences_reveal_diagram_source_on_double_click,
                         self.reveal_diagram_source_on_double_click,
                         |this, _, window, cx| {
                             this.toggle_reveal_diagram_source_on_double_click(window, cx)
                         },
                         theme,
-                        cx,
                         row_width,
+                        control_width,
+                        cx,
                     ),
                 )),
         );
@@ -8992,6 +9199,115 @@ mod tests {
             assert!(
                 gap >= px(16.0),
                 "{key}: control must sit at least 16px right of the label, got gap {gap}                  (label {label:?}, control {control:?})",
+                label = row.label,
+                control = row.control
+            );
+            for (child_name, bounds) in [("label", row.label), ("control", row.control)] {
+                assert!(
+                    bounds.origin.x >= outer.origin.x
+                        && bounds.right() <= outer.right()
+                        && bounds.origin.y >= outer.origin.y
+                        && bounds.bottom() <= outer.bottom(),
+                    "{key}: {child_name} bounds {bounds:?} should stay inside row {outer:?}"
+                );
+            }
+        }
+    }
+
+    /// Walks the category list to the Image page after `prepare` has installed
+    /// whatever strings the test needs, then returns the preference window.
+    fn open_image_page(
+        cx: &mut TestAppContext,
+        preferences: AppPreferences,
+        prepare: impl FnOnce(&mut I18nManager),
+    ) -> WindowHandle<PreferencesWindow> {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                preferences,
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let manager = cx.global_mut::<I18nManager>();
+            prepare(manager);
+        });
+        for _ in 0..3 {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+        }
+        assert_eq!(nav_of(cx, window), PreferencesNav::Image);
+        redraw_preferences(cx, window);
+        window
+    }
+
+    /// A longer dropdown value from an imported language pack must truncate
+    /// inside the trigger: the control stays inside the row's right edge while
+    /// the label column shrinks instead of pushing it out.
+    #[gpui::test]
+    async fn preferences_image_rows_truncate_long_imported_value(cx: &mut TestAppContext) {
+        let window = open_image_page(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::CopyToNamedAssetsFolder,
+                ..AppPreferences::default()
+            },
+            |manager| {
+            manager.rewrite_strings_for_test(|strings| {
+                strings.preferences_image_paste_copy_to_named_assets_folder =
+                    "Copy pasted images into the project's named assets subfolder with a very long suffix"
+                        .into();
+                strings.preferences_reveal_diagram_source_on_double_click =
+                    "Reveal the Markdown source on double-click for every image and diagram block"
+                        .into();
+            });
+        });
+
+        let children = image_row_children(cx, window);
+        let rows: Vec<(String, super::PreferenceRowChildren)> = [
+            "preference-row:image-paste-behavior",
+            "preference-row:switch:Reveal image source on click",
+            "preference-row:switch:Reveal the Markdown source on double-click for every image and diagram block",
+        ]
+        .iter()
+        .map(|key| {
+            children
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .unwrap_or_else(|| panic!("row {key} should paint its children, got {children:?}"))
+                .clone()
+        })
+        .collect();
+
+        let row_bounds: Vec<Bounds<Pixels>> = [
+            "prefs-tab-image-paste-action",
+            "prefs-tab-image-reveal-on-click",
+            "prefs-tab-image-reveal-diagram-source",
+        ]
+        .into_iter()
+        .map(|key| {
+            window
+                .read_with(cx, |view, _| view.tab_stops.borrow().get(key).map(|stop| stop.bounds))
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| panic!("{key} should paint a tab stop"))
+        })
+        .collect();
+
+        let first_label_left = rows[0].1.label.left();
+        let first_control_right = rows[0].1.control.right();
+        for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
+            assert_eq!(row.label.left(), first_label_left, "{key}: label left edge");
+            assert_eq!(
+                row.control.right(),
+                first_control_right,
+                "{key}: control right edge"
+            );
+            assert!(
+                row.control.left() - row.label.right() >= px(16.0) - px(0.5),
+                "{key}: gap must stay at least 16px, label {label:?}, control {control:?}",
                 label = row.label,
                 control = row.control
             );
