@@ -222,8 +222,8 @@ const IMAGE_TRIGGER_PADDING_X: f32 = 12.0;
 const IMAGE_TRIGGER_GAP: f32 = 8.0;
 /// Measured width of the caret glyph plus its surrounding slack.
 const IMAGE_TRIGGER_CARET_WIDTH: f32 = 10.0;
-/// Horizontal page padding on each side of the preferences panel plus the
-/// scroll gutter (`pr(px(4.0))`) reserved by `scroll_region`.
+/// Horizontal scrollbar gutter the page scroller reserves with `pr(px(4.0))`.
+/// `scroll_region` applies it on top of the page column's own padding.
 const IMAGE_PAGE_HORIZONTAL_CHROME: f32 = 4.0;
 
 /// The single geometry every Image page row shares: one row width and one
@@ -2243,7 +2243,7 @@ impl PreferencesWindow {
             .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .pr(px(4.0))
+            .pr(px(IMAGE_PAGE_HORIZONTAL_CHROME))
     }
 
     /// Applies the shared scrolling-container styling: the region's stable id,
@@ -4028,15 +4028,64 @@ impl PreferencesWindow {
             + theme.dimensions.dialog_border_width * 2.0
     }
 
-    /// Widest width the preferences panel's page content can occupy, so
-    /// measured Image rows never outgrow the Image scroll viewport.
+    /// Inner content width available to a preference row inside the page
+    /// scroller, derived from the containers that wrap `scroll_region` in
+    /// `render` so measured Image rows can never outgrow the Image scroll
+    /// viewport.
+    ///
+    /// `render` splits the window into a 30% nav column and a 70% page column;
+    /// the page column applies `p(dialog_padding)`, its row stack fills that
+    /// width, `scroll_region` reserves `pr(IMAGE_PAGE_HORIZONTAL_CHROME)` for
+    /// the scrollbar gutter, and every row is wrapped in a tab frame that draws
+    /// a `dialog_border_width` border on each side.
     fn panel_content_width(window: &Window, theme: &Theme) -> f32 {
-        let viewport_width = window.viewport_size().width.as_f32();
+        let page_column = window.viewport_size().width.as_f32() * 0.7;
         let d = &theme.dimensions;
-        // Mirrors `render`: the nav column takes 30% of the window, the page
-        // column 70% minus its dialog padding, then the scroll gutter.
-        let page_column = viewport_width * 0.7 - d.dialog_padding * 2.0;
-        (page_column - IMAGE_PAGE_HORIZONTAL_CHROME).max(0.0)
+        let inner = page_column - d.dialog_padding * 2.0;
+        (inner - IMAGE_PAGE_HORIZONTAL_CHROME - d.dialog_border_width * 2.0).max(0.0)
+    }
+
+    /// The single row and control-column geometry every Image page row shares.
+    ///
+    /// The row is measured from the tallest-localized label plus the gap plus
+    /// the widest measured dropdown trigger, floored at `IMAGE_ROW_MIN_WIDTH`
+    /// while the scroller's content box allows it, and capped at that content
+    /// width so the row and its children can never paint outside the scroll
+    /// viewport. The control column is the measured trigger clamped to a
+    /// sensible band and to the space the row can spare for it, so the label
+    /// column shrinks and the trigger elides instead of overflowing. Every
+    /// state of the page (None, the widest option, and `UsePicGo`) produces the
+    /// same geometry, so label left edges and control right edges coincide.
+    fn image_row_geometry(
+        label_widths: &[(&str, f32)],
+        trigger_width: f32,
+        window: &Window,
+        theme: &Theme,
+    ) -> ImageRowGeometry {
+        let max_label_width = label_widths
+            .iter()
+            .map(|(label, width)| {
+                if *width > 0.0 {
+                    *width
+                } else {
+                    Self::text_advance_width(label, window, theme)
+                }
+            })
+            .fold(0.0_f32, f32::max);
+        let available_content_width = Self::panel_content_width(window, theme);
+        let row_width = (max_label_width + IMAGE_ROW_GAP + trigger_width)
+            .max(IMAGE_ROW_MIN_WIDTH.min(available_content_width))
+            .min(available_content_width);
+        // The control column never outgrows the space the row can spare for
+        // it, so an imported language pack with very long strings shrinks the
+        // label column and elides the trigger instead of overflowing.
+        let control_width = trigger_width
+            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH)
+            .min((row_width - max_label_width - IMAGE_ROW_GAP).max(0.0));
+        ImageRowGeometry {
+            row_width,
+            control_width,
+        }
     }
 
     /// Shared row geometry for every Image page widget: a measured fixed-width
@@ -4485,10 +4534,7 @@ impl PreferencesWindow {
                 .as_str(),
             picgo_url_label,
         ];
-        let max_label_width = labels
-            .into_iter()
-            .map(|label| Self::text_advance_width(label, window, theme))
-            .fold(0.0_f32, f32::max);
+        let label_widths = labels.map(|label| (label, 0.0_f32));
         // The trigger only lasts as long as the widest built-in option it can
         // show; measuring every option keeps a longer translation from being
         // squeezed into the 132px minimum and elided.
@@ -4504,29 +4550,15 @@ impl PreferencesWindow {
         let widest_option_width = Self::image_trigger_width_for(&widest_option, theme, window);
         let current_option_width = Self::image_trigger_width_for(&current_option, theme, window);
         let measured_trigger_width = widest_option_width.max(current_option_width);
-        let panel_content_width = Self::panel_content_width(window, theme);
-        // `image_trigger_width_for` already includes the padding, gap, caret,
-        // and border, so the row pays exactly for the widest built-in option.
-        let row_width = (max_label_width + IMAGE_ROW_GAP + measured_trigger_width)
-            .max(IMAGE_ROW_MIN_WIDTH)
-            .min(panel_content_width);
-        // The control column never outgrows the space the row can spare for
-        // it, so an imported language pack with very long strings shrinks the
-        // label column and elides the trigger instead of overflowing.
-        let control_width = measured_trigger_width
-            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH)
-            .min((row_width - max_label_width - IMAGE_ROW_GAP).max(0.0));
-        let geometry = ImageRowGeometry {
-            row_width,
-            control_width,
-        };
+        let geometry =
+            Self::image_row_geometry(&label_widths, measured_trigger_width, window, theme);
+        let control_width = geometry.control_width;
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
             // The URL field rides the same measured row geometry as the
             // dropdown and switches: its label sits in the shared label column
             // and its input takes the shared control column at an explicit
             // width so its right edge lines up with theirs.
-            let control_width = geometry.control_width;
             rows = rows.child(self.field_tab_target(
                 "prefs-tab-image-picgo-url",
                 window,
@@ -5832,8 +5864,8 @@ pub(crate) fn open_preferences_window(cx: &mut App) -> WindowHandle<PreferencesW
 mod tests {
     use super::{
         AppPreferences, DEFAULT_PICGO_SERVER_URL, EditorSettings, ImagePasteBehavior,
-        PreferencesNav, PreferencesWindow, ScrollRegion, SearchPreferences, StartupOpenPreference,
-        StatusBarPreferences, WorkspacePreferences,
+        IMAGE_ROW_GAP, PreferencesNav, PreferencesWindow, ScrollRegion, SearchPreferences,
+        StartupOpenPreference, StatusBarPreferences, WorkspacePreferences,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs,
@@ -9368,6 +9400,127 @@ mod tests {
                         && bounds.origin.y >= outer.origin.y
                         && bounds.bottom() <= outer.bottom(),
                     "{key}: {child_name} bounds {bounds:?} should stay inside row {outer:?}"
+                );
+            }
+        }
+    }
+
+    /// Every Image row, in every paste-behavior state, must fit inside the
+    /// `preferences-image-scroll` content box: the row's own bounds and both of
+    /// its painted children stay between the scroller's left and right edges,
+    /// with the label column and the control column aligned across rows.
+    #[gpui::test]
+    async fn preferences_image_rows_stay_inside_scroll_viewport(cx: &mut TestAppContext) {
+        let reveal_click = "Reveal image source on click".to_string();
+        let reveal_diagram = "Reveal Markdown source on double-click".to_string();
+        for behavior in [
+            ImagePasteBehavior::None,
+            ImagePasteBehavior::CopyToAssetsFolder,
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            ImagePasteBehavior::UsePicGo,
+        ] {
+            // Only the geometry matters here; the strings stay at their
+            // built-in English defaults so the rows measure deterministically.
+            let window = open_image_page(
+                cx,
+                AppPreferences {
+                    image_paste_behavior: behavior,
+                    ..AppPreferences::default()
+                },
+                |_| {},
+            );
+            let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+            let mut keys = vec![
+                "preference-row:image-paste-behavior".to_string(),
+                format!("preference-row:switch:{reveal_click}"),
+                format!("preference-row:switch:{reveal_diagram}"),
+            ];
+            if behavior == ImagePasteBehavior::UsePicGo {
+                keys.insert(0, "preference-row:image-picgo-url".to_string());
+            }
+            let children = image_row_children(cx, window);
+            let rows: Vec<(String, super::PreferenceRowChildren)> = keys
+                .iter()
+                .map(|key| {
+                    children
+                        .iter()
+                        .find(|(candidate, _)| candidate == key)
+                        .unwrap_or_else(|| {
+                            panic!("{behavior:?}: row {key} should paint its children, got {children:?}")
+                        })
+                        .clone()
+                })
+                .collect();
+
+            let viewport = window
+                .read_with(cx, |view, _| {
+                    view.page_scroll_handle("preferences-image-scroll").bounds()
+                })
+                .expect("preferences window should be readable");
+            assert!(
+                viewport.size.width > px(0.0),
+                "{behavior:?}: scroller {viewport:?} should have painted"
+            );
+
+            let mut tab_keys: Vec<&str> = vec![
+                "prefs-tab-image-paste-action",
+                "prefs-tab-image-reveal-on-click",
+                "prefs-tab-image-reveal-diagram-source",
+            ];
+            if behavior == ImagePasteBehavior::UsePicGo {
+                tab_keys.insert(0, "prefs-tab-image-picgo-url");
+            }
+            let row_bounds: Vec<Bounds<Pixels>> = tab_keys
+                .iter()
+                .map(|key| {
+                    window
+                        .read_with(cx, |view, _| {
+                            view.tab_stops.borrow().get(*key).map(|stop| stop.bounds)
+                        })
+                        .expect("preferences window should be readable")
+                        .unwrap_or_else(|| panic!("{behavior:?}: {key} should paint a tab stop"))
+                })
+                .collect();
+
+            let first_label_left = rows[0].1.label.left();
+            let first_control_right = rows[0].1.control.right();
+            for ((key, row), outer) in rows.iter().zip(row_bounds.iter()) {
+                assert_eq!(
+                    row.label.left(),
+                    first_label_left,
+                    "{behavior:?}: {key}: label left edge should match the shared label column"
+                );
+                assert_eq!(
+                    row.control.right(),
+                    first_control_right,
+                    "{behavior:?}: {key}: control right edge should match the shared control column"
+                );
+                assert!(
+                    row.control.left() - row.label.right() >= px(IMAGE_ROW_GAP) - px(0.5),
+                    "{behavior:?}: {key}: gap must stay at least 16px, label {label:?}, control {control:?}",
+                    label = row.label,
+                    control = row.control
+                );
+                for (child_name, bounds) in [
+                    ("row", *outer),
+                    ("label", row.label),
+                    ("control", row.control),
+                ] {
+                    assert!(
+                        bounds.left() >= viewport.left()
+                            && bounds.right() <= viewport.right(),
+                        "{behavior:?}: {key}: {child_name} bounds {bounds:?} should stay inside the scroll content box {viewport:?}"
+                    );
+                }
+            }
+
+            // The PicGo URL label shares the string table with the other rows,
+            // so it must be the localized PicGo label, not a placeholder.
+            if behavior == ImagePasteBehavior::UsePicGo {
+                assert!(
+                    strings.preferences_picgo_server_url.starts_with("PicGo"),
+                    "expected the localized PicGo URL label, got {:?}",
+                    strings.preferences_picgo_server_url
                 );
             }
         }
