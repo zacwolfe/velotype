@@ -210,6 +210,8 @@ const PREFERENCE_ROW_GAP: f32 = 16.0;
 const IMAGE_ROW_GAP: f32 = 16.0;
 /// Narrowest the shared Image control column may become.
 const IMAGE_CONTROL_MIN_WIDTH: f32 = 132.0;
+/// Intrinsic width of gpui's `Switch` in `src/components/switch.rs::Switch::render`.
+const IMAGE_SWITCH_WIDTH: f32 = 36.0;
 /// Widest the shared Image control column may grow to.
 const IMAGE_CONTROL_MAX_WIDTH: f32 = 360.0;
 /// Floor for the measured Image row width.
@@ -4136,14 +4138,12 @@ impl PreferencesWindow {
         debug_key: &str,
         label: &str,
         geometry: ImageRowGeometry,
+        control_width: f32,
         control: impl IntoElement,
         theme: &Theme,
         row_children: &Rc<RefCell<std::collections::HashMap<String, PreferenceRowChildren>>>,
     ) -> Div {
-        let ImageRowGeometry {
-            row_width,
-            control_width,
-        } = geometry;
+        let ImageRowGeometry { row_width, .. } = geometry;
         let c = &theme.colors;
         let t = &theme.typography;
         let recorded = row_children.clone();
@@ -4281,8 +4281,8 @@ impl PreferencesWindow {
         .on_click(cx.listener(on_click))
     }
 
-    /// Renders a switch on the Image page at the shared measured control
-    /// width.
+    /// Renders a switch on the Image page with a control column sized to the
+    /// gpui switch's intrinsic width.
     fn image_switch_row(
         &self,
         label: &str,
@@ -4296,6 +4296,7 @@ impl PreferencesWindow {
             &format!("switch:{label}"),
             label,
             geometry,
+            IMAGE_SWITCH_WIDTH,
             Self::switch_control(label, checked, on_click, cx),
             theme,
             &self.preference_row_children,
@@ -4631,6 +4632,7 @@ impl PreferencesWindow {
                     "image-picgo-url",
                     &strings.preferences_picgo_server_url,
                     geometry,
+                    geometry.control_width,
                     self.picgo_server_input.clone(),
                     theme,
                     &self.preference_row_children,
@@ -4646,6 +4648,7 @@ impl PreferencesWindow {
                     "image-paste-behavior",
                     &strings.preferences_image_paste_behavior,
                     geometry,
+                    geometry.control_width,
                     self.track_dropdown_trigger(
                         DropdownSlot::Image,
                         Self::sized_dropdown_button(
