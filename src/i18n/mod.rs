@@ -253,6 +253,8 @@ pub struct I18nStrings {
     pub preferences_font_error_unterminated_quote: String,
     /// Image paste behavior field label.
     pub preferences_image_insert_behavior: String,
+    /// Image paste behavior preference label.
+    pub preferences_image_paste_behavior: String,
     /// Image policy label for leaving existing files in place.
     pub preferences_image_paste_none: String,
     /// Image policy label for copying to the document or working directory.
@@ -757,6 +759,8 @@ struct I18nStringsDe {
     preferences_font_error_unterminated_quote: Option<String>,
     /// Optional image storage policy field label.
     preferences_image_insert_behavior: Option<String>,
+    /// Optional image paste behavior preference label.
+    preferences_image_paste_behavior: Option<String>,
     /// Optional leave-image-files-in-place policy label.
     preferences_image_paste_none: Option<String>,
     /// Optional copy-to-document-directory policy label.
@@ -1159,6 +1163,7 @@ const I18N_STRING_KEYS: &[&str] = &[
     "preferences_font_error_empty",
     "preferences_font_error_unterminated_quote",
     "preferences_image_insert_behavior",
+    "preferences_image_paste_behavior",
     "preferences_image_paste_none",
     "preferences_image_paste_copy_to_document_folder",
     "preferences_image_paste_copy_to_assets_folder",
@@ -1613,6 +1618,9 @@ impl I18nStringsDe {
             preferences_image_insert_behavior: self
                 .preferences_image_insert_behavior
                 .unwrap_or(defaults.preferences_image_insert_behavior),
+            preferences_image_paste_behavior: self
+                .preferences_image_paste_behavior
+                .unwrap_or(defaults.preferences_image_paste_behavior),
             preferences_image_paste_none: self
                 .preferences_image_paste_none
                 .unwrap_or(defaults.preferences_image_paste_none),
@@ -2507,6 +2515,7 @@ impl I18nStrings {
             preferences_font_error_empty: "Enter at least one font family.".into(),
             preferences_font_error_unterminated_quote: "A font family has an unterminated quote.".into(),
             preferences_image_insert_behavior: "When inserting images...".into(),
+            preferences_image_paste_behavior: "Image paste behavior".into(),
             preferences_image_paste_none: "No special action".into(),
             preferences_image_paste_copy_to_document_folder:
                 "Copy image to ./ folder".into(),
