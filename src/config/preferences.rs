@@ -9819,10 +9819,14 @@ mod tests {
             "image-dropdown-resize: initial dropdown overlay {initial_overlay:?} should stay inside the window viewport {initial_viewport_width:.2}x{initial_viewport_height:.2}px"
         );
 
-        // This resize path relies on the production trigger-bounds notification; if that
-        // notification is removed, the dropdown must fail to reach the post-resize placement.
+        // Drive the resize entirely through the backend's own frame requests: do not draw a
+        // frame manually here. This test depends on the production trigger-bounds notification;
+        // if that notification is removed, the overlay remains at the pre-resize placement and
+        // the assertions below fail.
         cx.simulate_window_resize(window.into(), gpui::size(px(900.0), px(420.0)));
-        redraw_preferences(cx, window);
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
 
         let resized_viewport = window
             .update(cx, |_, window, _| window.viewport_size())
