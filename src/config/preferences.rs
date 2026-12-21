@@ -226,6 +226,20 @@ const IMAGE_TRIGGER_CARET_WIDTH: f32 = 10.0;
 /// scroll gutter (`pr(px(4.0))`) reserved by `scroll_region`.
 const IMAGE_PAGE_HORIZONTAL_CHROME: f32 = 4.0;
 
+/// The single geometry every Image page row shares: one row width and one
+/// non-shrinking control-column width, both measured from the localized
+/// strings the page paints and capped by the panel's content width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImageRowGeometry {
+    /// Total width of every Image row, identical across the rows and across
+    /// the paste-behavior states so label left edges and control right edges
+    /// line up.
+    row_width: f32,
+    /// Width of the right-hand control column: the paste-behavior trigger, the
+    /// two reveal switches, and the PicGo server URL input.
+    control_width: f32,
+}
+
 impl DropdownSlot {
     /// Index used for the trigger bounds array.
     fn index(self) -> usize {
@@ -3968,15 +3982,21 @@ impl PreferencesWindow {
             })
     }
 
-    /// Measures a single line of text with the window text system using the
-    /// dialog body text style used by preference-row labels and dropdown
-    /// triggers.
-    fn measure_row_text_width(text: &str, window: &Window, theme: &Theme) -> f32 {
+    /// The intrinsic advance of a single line of text, shaped with the dialog
+    /// body font an Image row label or dropdown trigger value paints with.
+    ///
+    /// The measurement shapes the string itself rather than trusting a line
+    /// layout that may already have been truncated: a truncated layout caches
+    /// the clipped width and stops answering intrinsic probes with the whole
+    /// string, so the geometry would shrink to whatever the last frame happened
+    /// to elide.
+    fn text_advance_width(text: &str, window: &Window, theme: &Theme) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
         let style = window.text_style();
-        let font_size = px(theme.typography.dialog_body_size);
+        let font_size = AbsoluteLength::from(px(theme.typography.dialog_body_size))
+            .to_pixels(window.rem_size());
         let run = TextRun {
             len: text.len(),
             font: style.font(),
@@ -3985,33 +4005,23 @@ impl PreferencesWindow {
             underline: None,
             strikethrough: None,
         };
-        let layout =
-            window
-                .text_system()
-                .layout_line(text, font_size, std::slice::from_ref(&run), None);
-        layout.width.as_f32()
+        window
+            .text_system()
+            .layout_line(text, font_size, std::slice::from_ref(&run), None)
+            .width
+            .as_f32()
     }
 
-    /// Resolves the widest built-in option label the image paste dropdown can
-    /// show, localized from `strings`.
-    fn image_paste_widest_option(strings: &crate::i18n::I18nStrings) -> String {
-        [
-            ImagePasteBehavior::None,
-            ImagePasteBehavior::CopyToDocumentFolder,
-            ImagePasteBehavior::CopyToAssetsFolder,
-            ImagePasteBehavior::CopyToNamedAssetsFolder,
-            ImagePasteBehavior::UsePicGo,
-        ]
-        .into_iter()
-        .map(|behavior| Self::image_paste_behavior_label(behavior, strings))
-        .max_by(|a, b| a.chars().count().cmp(&b.chars().count()))
-        .unwrap_or_default()
+    /// The built-in option labels the image paste dropdown can show, in
+    /// dropdown order, localized from `strings`.
+    fn image_paste_option_labels(strings: &crate::i18n::I18nStrings) -> [String; 5] {
+        IMAGE_PASTE_OPTIONS.map(|behavior| Self::image_paste_behavior_label(behavior, strings))
     }
 
     /// Measured width of an Image row's trigger: its value text plus the
     /// horizontal padding, caret, inter-child gap, and border.
     fn image_trigger_width_for(value: &str, theme: &Theme, window: &Window) -> f32 {
-        Self::measure_row_text_width(value, window, theme)
+        Self::text_advance_width(value, window, theme)
             + IMAGE_TRIGGER_PADDING_X * 2.0
             + IMAGE_TRIGGER_GAP
             + IMAGE_TRIGGER_CARET_WIDTH
@@ -4035,12 +4045,15 @@ impl PreferencesWindow {
     fn image_row(
         debug_key: &str,
         label: &str,
-        row_width: f32,
-        control_width: f32,
+        geometry: ImageRowGeometry,
         control: impl IntoElement,
         theme: &Theme,
         row_children: &Rc<RefCell<std::collections::HashMap<String, PreferenceRowChildren>>>,
     ) -> Div {
+        let ImageRowGeometry {
+            row_width,
+            control_width,
+        } = geometry;
         let c = &theme.colors;
         let t = &theme.typography;
         let recorded = row_children.clone();
@@ -4148,15 +4161,13 @@ impl PreferencesWindow {
         checked: bool,
         on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
         theme: &Theme,
-        row_width: f32,
-        control_width: f32,
+        geometry: ImageRowGeometry,
         cx: &mut Context<Self>,
     ) -> Div {
         Self::image_row(
             &format!("switch:{label}"),
             label,
-            row_width,
-            control_width,
+            geometry,
             Self::switch_control(label, checked, on_click, cx),
             theme,
             &self.preference_row_children,
@@ -4476,29 +4487,46 @@ impl PreferencesWindow {
         ];
         let max_label_width = labels
             .into_iter()
-            .map(|label| Self::measure_row_text_width(label, window, theme))
+            .map(|label| Self::text_advance_width(label, window, theme))
             .fold(0.0_f32, f32::max);
-        let widest_option = Self::image_paste_widest_option(strings);
+        // The trigger only lasts as long as the widest built-in option it can
+        // show; measuring every option keeps a longer translation from being
+        // squeezed into the 132px minimum and elided.
+        let widest_option = Self::image_paste_option_labels(strings)
+            .into_iter()
+            .max_by(|a, b| {
+                let width_a = Self::image_trigger_width_for(a, theme, window);
+                let width_b = Self::image_trigger_width_for(b, theme, window);
+                width_a.total_cmp(&width_b)
+            })
+            .unwrap_or_default();
         let current_option = Self::image_paste_behavior_label(self.image_paste_behavior, strings);
         let widest_option_width = Self::image_trigger_width_for(&widest_option, theme, window);
         let current_option_width = Self::image_trigger_width_for(&current_option, theme, window);
         let measured_trigger_width = widest_option_width.max(current_option_width);
         let panel_content_width = Self::panel_content_width(window, theme);
+        // `image_trigger_width_for` already includes the padding, gap, caret,
+        // and border, so the row pays exactly for the widest built-in option.
         let row_width = (max_label_width + IMAGE_ROW_GAP + measured_trigger_width)
             .max(IMAGE_ROW_MIN_WIDTH)
             .min(panel_content_width);
-        // A longer value from an imported language pack truncates inside the
-        // trigger rather than widening the row past the scroll viewport.
-        let available_control_width = row_width - max_label_width - IMAGE_ROW_GAP;
+        // The control column never outgrows the space the row can spare for
+        // it, so an imported language pack with very long strings shrinks the
+        // label column and elides the trigger instead of overflowing.
         let control_width = measured_trigger_width
-            .min(available_control_width)
-            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH);
+            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH)
+            .min((row_width - max_label_width - IMAGE_ROW_GAP).max(0.0));
+        let geometry = ImageRowGeometry {
+            row_width,
+            control_width,
+        };
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
             // The URL field rides the same measured row geometry as the
             // dropdown and switches: its label sits in the shared label column
             // and its input takes the shared control column at an explicit
             // width so its right edge lines up with theirs.
+            let control_width = geometry.control_width;
             rows = rows.child(self.field_tab_target(
                 "prefs-tab-image-picgo-url",
                 window,
@@ -4506,8 +4534,7 @@ impl PreferencesWindow {
                 Self::image_row(
                     "image-picgo-url",
                     &strings.preferences_picgo_server_url,
-                    row_width,
-                    control_width,
+                    geometry,
                     div()
                         .w(px(control_width))
                         .min_w(px(0.0))
@@ -4528,8 +4555,7 @@ impl PreferencesWindow {
                     Self::image_row(
                         "image-paste-behavior",
                         &strings.preferences_image_paste_behavior,
-                        row_width,
-                        control_width,
+                        geometry,
                         Self::sized_dropdown_button(
                             "preferences-image-dropdown",
                             current_option,
@@ -4552,8 +4578,7 @@ impl PreferencesWindow {
                     self.reveal_image_source_on_click,
                     |this, _, window, cx| this.toggle_reveal_image_source_on_click(window, cx),
                     theme,
-                    row_width,
-                    control_width,
+                    geometry,
                     cx,
                 ),
             ))
@@ -4568,8 +4593,7 @@ impl PreferencesWindow {
                         this.toggle_reveal_diagram_source_on_double_click(window, cx)
                     },
                     theme,
-                    row_width,
-                    control_width,
+                    geometry,
                     cx,
                 ),
             ));
