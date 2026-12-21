@@ -4141,10 +4141,13 @@ impl PreferencesWindow {
                     .debug_selector(move || key_for_label.clone())
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .debug_selector({
-                        let label_text_key = label_text_key.clone();
-                        move || label_text_key.clone()
-                    })
+                                let label_text_key = label_text_key.clone();
+                                move || label_text_key.clone()
+                            })
                             .child(SharedString::from(label.to_string())),
                     )
                     .on_children_prepainted({
@@ -4644,8 +4647,7 @@ impl PreferencesWindow {
                     &strings.preferences_picgo_server_url,
                     geometry,
                     div()
-                        .flex_shrink_0()
-                        .w(px(geometry.control_width))
+                        .w_full()
                         .min_w(px(0.0))
                         .child(self.picgo_server_input.clone()),
                     theme,
