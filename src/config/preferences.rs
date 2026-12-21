@@ -2731,6 +2731,16 @@ impl PreferencesWindow {
             || self.image_dropdown_open
     }
 
+    fn dropdown_slot_open(&self, slot: DropdownSlot) -> bool {
+        match slot {
+            DropdownSlot::Startup => self.startup_dropdown_open,
+            DropdownSlot::Foreground => self.foreground_dropdown_open,
+            DropdownSlot::SingleInstance => self.single_instance_dropdown_open,
+            DropdownSlot::Theme => self.theme_dropdown_open,
+            DropdownSlot::Image => self.image_dropdown_open,
+        }
+    }
+
     /// Dismisses every dropdown list and cancels shortcut recording.
     fn close_popups(&mut self) {
         self.startup_dropdown_open = false;
@@ -3662,15 +3672,30 @@ impl PreferencesWindow {
         &self,
         slot: DropdownSlot,
         trigger: impl IntoElement,
+        weak: WeakEntity<Self>,
     ) -> impl IntoElement {
         let bounds = self.dropdown_trigger_bounds.clone();
         div()
             .w_full()
             .min_w(px(0.0))
             .child(trigger)
-            .on_children_prepainted(move |child_bounds, _window, _cx| {
-                if let Some(child) = child_bounds.first() {
-                    bounds.borrow_mut()[slot.index()] = Some(*child);
+            .on_children_prepainted(move |child_bounds, _window, cx| {
+                let Some(child) = child_bounds.first() else {
+                    return;
+                };
+                let mut bounds = bounds.borrow_mut();
+                let index = slot.index();
+                let changed = bounds[index] != Some(*child);
+                bounds[index] = Some(*child);
+                if changed {
+                    let Some(entity) = weak.upgrade() else {
+                        return;
+                    };
+                    entity.update(cx, |this, cx| {
+                        if this.dropdown_slot_open(slot) {
+                            cx.notify();
+                        }
+                    });
                 }
             })
     }
@@ -4335,6 +4360,7 @@ impl PreferencesWindow {
                 strings.preferences_startup_last_opened_file.clone()
             }
         };
+        let weak = cx.entity().downgrade();
         let dropdown = div()
             .w_full()
             .min_w(px(0.0))
@@ -4342,7 +4368,8 @@ impl PreferencesWindow {
             .flex_col()
             .gap(px(4.0))
             .child(self.tab_target("prefs-tab-startup-open", window, theme,
-                self.track_dropdown_trigger(DropdownSlot::Startup,
+                self.track_dropdown_trigger(
+                    DropdownSlot::Startup,
                     Self::dropdown_button(
                         "preferences-startup-dropdown",
                         selected,
@@ -4350,6 +4377,7 @@ impl PreferencesWindow {
                         Self::toggle_startup_dropdown,
                         cx,
                     ),
+                    weak,
                 ),
             ));
         self.labeled_row(&strings.preferences_startup_option, dropdown, theme)
@@ -4367,12 +4395,14 @@ impl PreferencesWindow {
         } else {
             strings.preferences_foreground_disabled.clone()
         };
+        let weak = cx.entity().downgrade();
         let dropdown = div()
             .flex()
             .flex_col()
             .gap(px(4.0))
             .child(self.tab_target("prefs-tab-foreground", window, theme,
-                self.track_dropdown_trigger(DropdownSlot::Foreground,
+                self.track_dropdown_trigger(
+                    DropdownSlot::Foreground,
                     Self::dropdown_button(
                         "preferences-foreground-dropdown",
                         selected,
@@ -4380,6 +4410,7 @@ impl PreferencesWindow {
                         Self::toggle_foreground_dropdown,
                         cx,
                     ),
+                    weak,
                 ),
             ));
         self.labeled_row(&strings.preferences_foreground_option, dropdown, theme)
@@ -4397,12 +4428,14 @@ impl PreferencesWindow {
         } else {
             strings.preferences_single_instance_separate.clone()
         };
+        let weak = cx.entity().downgrade();
         let dropdown = div()
             .flex()
             .flex_col()
             .gap(px(4.0))
             .child(self.tab_target("prefs-tab-single-instance", window, theme,
-                self.track_dropdown_trigger(DropdownSlot::SingleInstance,
+                self.track_dropdown_trigger(
+                    DropdownSlot::SingleInstance,
                     Self::dropdown_button(
                         "preferences-single-instance-dropdown",
                         selected,
@@ -4410,6 +4443,7 @@ impl PreferencesWindow {
                         Self::toggle_single_instance_dropdown,
                         cx,
                     ),
+                    weak,
                 ),
             ));
         div()
@@ -4437,6 +4471,7 @@ impl PreferencesWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let weak = cx.entity().downgrade();
         let dropdown = div()
             .w_full()
             .min_w(px(0.0))
@@ -4444,7 +4479,8 @@ impl PreferencesWindow {
             .flex_col()
             .gap(px(4.0))
             .child(self.tab_target("prefs-tab-theme", window, theme,
-                self.track_dropdown_trigger(DropdownSlot::Theme,
+                self.track_dropdown_trigger(
+                    DropdownSlot::Theme,
                     Self::dropdown_button(
                         "preferences-theme-dropdown",
                         self.selected_theme_name(),
@@ -4452,6 +4488,7 @@ impl PreferencesWindow {
                         Self::toggle_theme_dropdown,
                         cx,
                     ),
+                    weak,
                 ),
             ));
         let c = &theme.colors;
@@ -4583,6 +4620,7 @@ impl PreferencesWindow {
         ];
         let row_label_widths = row_labels.map(|label| (label, 0.0_f32));
         let geometry = Self::image_row_geometry(&row_label_widths, control_width, window, theme, &ui_font);
+        let weak = cx.entity().downgrade();
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
             rows = rows.child(self.field_tab_target(
@@ -4618,6 +4656,7 @@ impl PreferencesWindow {
                             Self::toggle_image_dropdown,
                             cx,
                         ),
+                        weak,
                     ),
                     theme,
                     &self.preference_row_children,
