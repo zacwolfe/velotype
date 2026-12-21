@@ -9417,6 +9417,216 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn preferences_image_page_center_matches_editor_and_scrolls_full_content(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+
+        let image_window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::None,
+                ..AppPreferences::default()
+            },
+            |_| {},
+            gpui::size(px(900.0), px(800.0)),
+        );
+        redraw_preferences(cx, image_window);
+        assert_eq!(nav_of(cx, image_window), PreferencesNav::Image);
+
+        let image_rows = image_row_children(cx, image_window);
+        for row_key in [
+            "preference-row:image-paste-behavior",
+            "preference-row:switch:Reveal image source on click",
+            "preference-row:switch:Reveal Markdown source on double-click",
+        ] {
+            assert!(
+                image_rows.iter().any(|(key, _)| key == row_key),
+                "Image panel: row key {row_key} should paint its bounds, got {image_rows:?}"
+            );
+        }
+
+        let image_row_frames: Vec<Bounds<Pixels>> = [
+            "prefs-tab-image-paste-action",
+            "prefs-tab-image-reveal-on-click",
+            "prefs-tab-image-reveal-diagram-source",
+        ]
+        .into_iter()
+        .map(|key| {
+            image_window
+                .read_with(cx, |view, _| {
+                    view.tab_stops.borrow().get(key).map(|stop| stop.bounds)
+                })
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Image panel: tab key {key} should paint a row frame, got {:?}",
+                        image_row_children(cx, image_window)
+                    )
+                })
+        })
+        .collect();
+        let (image_pane_bounds, _image_handle_max_offset) = image_window
+            .read_with(cx, |view, _| {
+                let handle = view.page_scroll_handle("preferences-image-scroll");
+                (handle.bounds(), handle.max_offset())
+            })
+            .expect("preferences window should be readable");
+        let image_first_row = image_row_frames.first().copied().unwrap();
+        let image_last_row = image_row_frames.last().copied().unwrap();
+        let image_top_gap = image_first_row.top().as_f32() - image_pane_bounds.top().as_f32();
+        let image_bottom_gap =
+            image_pane_bounds.bottom().as_f32() - image_last_row.bottom().as_f32();
+        let image_group_center =
+            (image_first_row.top().as_f32() + image_last_row.bottom().as_f32()) / 2.0;
+        let image_pane_center =
+            (image_pane_bounds.top().as_f32() + image_pane_bounds.bottom().as_f32()) / 2.0;
+        let image_center_delta = image_group_center - image_pane_center;
+        assert!(
+            image_center_delta.abs() <= 2.0,
+            "Image panel preferences-image-scroll center mismatch: pane {image_pane_bounds:?}, first row {image_first_row:?}, last row {image_last_row:?}, group center {image_group_center:.2}px, pane center {image_pane_center:.2}px, delta {image_center_delta:.2}px"
+        );
+        assert!(
+            (image_top_gap - image_bottom_gap).abs() <= 2.0,
+            "Image panel preferences-image-scroll gap mismatch: pane {image_pane_bounds:?}, first row {image_first_row:?}, last row {image_last_row:?}, top gap {image_top_gap:.2}px, bottom gap {image_bottom_gap:.2}px, delta {:.2}px",
+            image_top_gap - image_bottom_gap
+        );
+
+        focus_page_from_list(cx, image_window, 4);
+        assert_eq!(nav_of(cx, image_window), PreferencesNav::Editor);
+        redraw_preferences(cx, image_window);
+
+        let editor_rows = image_row_children(cx, image_window);
+        let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+        for row_key in [
+            format!(
+                "preference-row:switch:{}",
+                strings.preferences_reveal_source_on_focus
+            ),
+            "preference-row:switch:Show table headers".to_string(),
+            "preference-row:switch:Edit tables as Markdown".to_string(),
+        ] {
+            assert!(
+                editor_rows.iter().any(|(key, _)| *key == row_key),
+                "Editor panel: row key {row_key} should paint its bounds, got {editor_rows:?}"
+            );
+        }
+
+        let editor_row_frames: Vec<Bounds<Pixels>> = [
+            "prefs-tab-editor-reveal-source-on-focus",
+            "prefs-tab-editor-show-table-headers",
+            "prefs-tab-editor-tables-as-markdown",
+        ]
+        .into_iter()
+        .map(|key| {
+            image_window
+                .read_with(cx, |view, _| {
+                    view.tab_stops.borrow().get(key).map(|stop| stop.bounds)
+                })
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Editor panel: tab key {key} should paint a row frame, got {:?}",
+                        image_row_children(cx, image_window)
+                    )
+                })
+        })
+        .collect();
+        let (editor_pane_bounds, _) = image_window
+            .read_with(cx, |view, _| {
+                let handle = view.page_scroll_handle("preferences-editor-scroll");
+                (handle.bounds(), handle.max_offset())
+            })
+            .expect("preferences window should be readable");
+        let editor_first_row = editor_row_frames.first().copied().unwrap();
+        let editor_last_row = editor_row_frames.last().copied().unwrap();
+        let editor_top_gap = editor_first_row.top().as_f32() - editor_pane_bounds.top().as_f32();
+        let editor_bottom_gap =
+            editor_pane_bounds.bottom().as_f32() - editor_last_row.bottom().as_f32();
+        let editor_group_center =
+            (editor_first_row.top().as_f32() + editor_last_row.bottom().as_f32()) / 2.0;
+        let editor_pane_center =
+            (editor_pane_bounds.top().as_f32() + editor_pane_bounds.bottom().as_f32()) / 2.0;
+        let editor_center_delta = editor_group_center - editor_pane_center;
+        assert!(
+            editor_center_delta.abs() <= 2.0,
+            "Editor panel preferences-editor-scroll center mismatch: pane {editor_pane_bounds:?}, first row {editor_first_row:?}, last row {editor_last_row:?}, group center {editor_group_center:.2}px, pane center {editor_pane_center:.2}px, delta {editor_center_delta:.2}px"
+        );
+        assert!(
+            (editor_top_gap - editor_bottom_gap).abs() <= 2.0,
+            "Editor panel preferences-editor-scroll gap mismatch: pane {editor_pane_bounds:?}, first row {editor_first_row:?}, last row {editor_last_row:?}, top gap {editor_top_gap:.2}px, bottom gap {editor_bottom_gap:.2}px, delta {:.2}px",
+            editor_top_gap - editor_bottom_gap
+        );
+
+        assert!(
+            (image_center_delta - editor_center_delta).abs() <= 2.0,
+            "Image panel preferences-image-scroll center offset {image_center_delta:.2}px should match Editor panel preferences-editor-scroll center offset {editor_center_delta:.2}px within 2px; image pane {image_pane_bounds:?}, editor pane {editor_pane_bounds:?}, delta {:.2}px",
+            image_center_delta - editor_center_delta
+        );
+
+        let short_window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::UsePicGo,
+                ..AppPreferences::default()
+            },
+            |_| {},
+            gpui::size(px(720.0), px(360.0)),
+        );
+        redraw_preferences(cx, short_window);
+        assert_eq!(nav_of(cx, short_window), PreferencesNav::Image);
+
+        let short_handle = short_window
+            .read_with(cx, |view, _| view.page_scroll_handle("preferences-image-scroll"))
+            .expect("preferences window should be readable");
+        short_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        redraw_preferences(cx, short_window);
+
+        let short_rows = image_row_children(cx, short_window);
+        for row_key in [
+            "preference-row:image-picgo-url",
+            "preference-row:image-paste-behavior",
+            "preference-row:switch:Reveal image source on click",
+            "preference-row:switch:Reveal Markdown source on double-click",
+        ] {
+            assert!(
+                short_rows.iter().any(|(key, _)| key == row_key),
+                "Image short viewport panel: row key {row_key} should paint its bounds, got {short_rows:?}"
+            );
+        }
+
+        let short_first_row = short_window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get("prefs-tab-image-picgo-url")
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "Image short viewport panel: prefs-tab-image-picgo-url should paint a row frame, got {:?}",
+                    image_row_children(cx, short_window)
+                )
+            });
+        let (short_pane_bounds, short_max_offset) = short_window
+            .read_with(cx, |view, _| {
+                let handle = view.page_scroll_handle("preferences-image-scroll");
+                (handle.bounds(), handle.max_offset())
+            })
+            .expect("preferences window should be readable");
+        assert!(
+            short_first_row.top().as_f32() >= short_pane_bounds.top().as_f32() - 7.0,
+            "Image short viewport preferences-image-scroll top clipping mismatch: first row {short_first_row:?}, pane {short_pane_bounds:?}, delta {:.2}px",
+            short_first_row.top().as_f32() - short_pane_bounds.top().as_f32()
+        );
+        assert!(
+            short_max_offset.y > px(0.0),
+            "Image short viewport preferences-image-scroll should have a positive max_offset for the last content, got {short_max_offset:?} with first row {short_first_row:?} and pane {short_pane_bounds:?}"
+        );
+    }
+
+    #[gpui::test]
     async fn preferences_image_row_builtin_width_budget_tracks_dropdown_content(
         cx: &mut TestAppContext,
     ) {
