@@ -4081,6 +4081,22 @@ impl PreferencesWindow {
         widest_option.clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH)
     }
 
+    /// Measured usable width of an Image row's trigger: the widest built-in
+    /// option label plus the horizontal padding, caret, inter-child gap, and
+    /// border, without applying the control's preferred minimum or maximum.
+    fn image_control_usable_width(
+        strings: &crate::i18n::I18nStrings,
+        theme: &Theme,
+        window: &Window,
+        font: &Font,
+    ) -> f32 {
+        let widest_option = Self::image_paste_option_labels(strings)
+            .into_iter()
+            .map(|label| Self::image_trigger_width_for(&label, theme, window, font))
+            .fold(0.0_f32, f32::max);
+        widest_option.max(0.0)
+    }
+
     /// Inner content width available to a preference row inside the page
     /// scroller, derived from the containers that wrap `scroll_region` in
     /// `render` so measured Image rows can never outgrow the Image scroll
@@ -4107,11 +4123,14 @@ impl PreferencesWindow {
     /// dropdown or switch up front, the shared row width is still measured from
     /// every row's label plus desired control width, and the dropdown/PicGo and
     /// switch control widths are then resolved from their own label
-    /// reservations. Every state of the page (None, the widest option, and
-    /// `UsePicGo`) produces the same row width, so label left edges and control
-    /// right edges coincide.
+    /// reservations. Dropdown rows use the trigger's measured usable width as a
+    /// floor only when the row's label still fits in full at that width;
+    /// otherwise they keep the preferred floor. Every state of the page (None,
+    /// the widest option, and `UsePicGo`) produces the same row width, so label
+    /// left edges and control right edges coincide.
     fn image_row_geometry(
         row_specs: &[(ImageRowControlKind, &str, f32, f32)],
+        strings: &crate::i18n::I18nStrings,
         window: &Window,
         theme: &Theme,
         font: &Font,
@@ -4152,15 +4171,18 @@ impl PreferencesWindow {
                 matches!(*kind, ImageRowControlKind::Dropdown).then_some(*desired_control_width)
             })
             .unwrap_or(IMAGE_CONTROL_MIN_WIDTH);
+        let dropdown_usable_width = Self::image_control_usable_width(strings, theme, window, font);
         let dropdown_control_width = Self::image_row_control_width(
             row_width,
             dropdown_label_width,
             dropdown_desired_control_width,
+            dropdown_usable_width,
             IMAGE_CONTROL_MIN_WIDTH,
         );
         let switch_control_width = Self::image_row_control_width(
             row_width,
             switch_label_width,
+            IMAGE_SWITCH_WIDTH,
             IMAGE_SWITCH_WIDTH,
             IMAGE_SWITCH_WIDTH,
         );
@@ -4171,14 +4193,26 @@ impl PreferencesWindow {
         }
     }
 
+    /// Resolve an Image row's control width from the row width, its label, a
+    /// desired control width, the control's measured usable width, and the
+    /// preferred floor. The usable width is only allowed to lower the floor
+    /// when the label still fits in full at that width; otherwise the preferred
+    /// floor is retained. The result never goes negative.
     fn image_row_control_width(
         row_width: f32,
         label_width: f32,
         desired_control: f32,
-        floor: f32,
+        usable_control: f32,
+        preferred_floor: f32,
     ) -> f32 {
         let available = (row_width - label_width - IMAGE_ROW_GAP).max(0.0);
-        let floor = floor.min(row_width * 0.5).max(0.0);
+        let preferred = preferred_floor.min(row_width * 0.5).max(0.0);
+        let usable_floor = usable_control.min(preferred).max(0.0);
+        let floor = if label_width + IMAGE_ROW_GAP + usable_floor <= row_width {
+            usable_floor
+        } else {
+            preferred
+        };
         desired_control.min(available).max(floor)
     }
 
@@ -4691,7 +4725,7 @@ impl PreferencesWindow {
                 dropdown_control_width,
             ),
         ];
-        let geometry = Self::image_row_geometry(&row_specs, window, theme, &ui_font);
+        let geometry = Self::image_row_geometry(&row_specs, strings, window, theme, &ui_font);
         let weak = cx.entity().downgrade();
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
