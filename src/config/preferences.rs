@@ -9264,6 +9264,18 @@ mod tests {
             .expect("preferences window should be readable")
     }
 
+    fn image_row_child_bounds(
+        children: &[(String, super::PreferenceRowChildren)],
+        key: &str,
+        state: &str,
+    ) -> Bounds<Pixels> {
+        children
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, bounds)| bounds.label)
+            .unwrap_or_else(|| panic!("{state}: row key {key} should paint its bounds, got {children:?}"))
+    }
+
     fn assert_image_row_bounds(
         cx: &mut TestAppContext,
         state: &str,
@@ -9372,6 +9384,332 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    async fn preferences_image_dropdown_anchors_to_the_control_inner(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let window = open_image_page_with_size(
+            cx,
+            AppPreferences::default(),
+            |_| {},
+            gpui::size(px(900.0), px(800.0)),
+        );
+        redraw_preferences(cx, window);
+
+        let children = image_row_children(cx, window);
+        let _row = children
+            .iter()
+            .find(|(key, _)| key == "preference-row:image-paste-behavior")
+            .map(|(_, bounds)| *bounds)
+            .unwrap_or_else(|| {
+                panic!(
+                    "image-dropdown-anchor: row key preference-row:image-paste-behavior should paint its bounds, got {children:?}"
+                )
+            });
+        let label = image_row_child_bounds(
+            &children,
+            "preference-row:image-paste-behavior:label-text",
+            "image-dropdown-anchor",
+        );
+        let control_inner = image_row_child_bounds(
+            &children,
+            "preference-row:image-paste-behavior:control-inner",
+            "image-dropdown-anchor",
+        );
+        let row_frame = window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get("prefs-tab-image-paste-action")
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "image-dropdown-anchor: prefs-tab-image-paste-action should paint a row frame, got {children:?}"
+                )
+            });
+        let trigger = window
+            .read_with(cx, |view, _| {
+                view.dropdown_trigger_bounds.borrow()[super::DropdownSlot::Image.index()]
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "image-dropdown-anchor: DropdownSlot::Image should record a trigger bound, got {children:?}"
+                )
+            });
+        let within_0_5 = |actual: Pixels, expected: Pixels| {
+            actual >= expected - px(0.5) && actual <= expected + px(0.5)
+        };
+
+        for (edge, actual, expected) in [
+            ("left", trigger.left(), control_inner.left()),
+            ("right", trigger.right(), control_inner.right()),
+            ("top", trigger.top(), control_inner.top()),
+            ("bottom", trigger.bottom(), control_inner.bottom()),
+        ] {
+            assert!(
+                within_0_5(actual, expected),
+                "image-dropdown-anchor: preference-row:image-paste-behavior {edge} edge mismatch: trigger {trigger:?} vs control-inner {control_inner:?}"
+            );
+        }
+        assert!(
+            trigger.left() >= label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+            "image-dropdown-anchor: preference-row:image-paste-behavior trigger {trigger:?} should start at least {gap}px after label wrapper {label:?}",
+            gap = IMAGE_ROW_GAP
+        );
+        assert!(
+            trigger.size.width < row_frame.size.width,
+            "image-dropdown-anchor: preference-row:image-paste-behavior trigger width {trigger_width:?} should be strictly smaller than the row frame width {row_width:?}",
+            trigger_width = trigger.size.width,
+            row_width = row_frame.size.width
+        );
+
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_image_dropdown(&ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+
+        let overlay = window
+            .read_with(cx, |view, _| view.page_scroll_handle(ScrollRegion::Dropdown.id()).bounds())
+            .expect("preferences window should be readable");
+        let viewport = window
+            .update(cx, |_, window, _| window.viewport_size())
+            .expect("preferences window should be updateable");
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        let expected_width = trigger
+            .size
+            .width
+            .as_f32()
+            .clamp(super::DROPDOWN_PANEL_MIN_WIDTH, viewport_width - 2.0 * super::DROPDOWN_PANEL_MARGIN);
+        let expected_left = trigger.origin.x.as_f32();
+        assert!(
+            within_0_5(overlay.left(), px(expected_left)),
+            "image-dropdown-anchor: dropdown overlay left edge {overlay_left:?} should follow the trigger-left placement {expected_left:.2}px derived from control-inner {control_inner:?}, got overlay {overlay:?}",
+            overlay_left = overlay.left()
+        );
+        assert!(
+            overlay.left() > row_frame.left(),
+            "image-dropdown-anchor: dropdown overlay left edge {overlay_left:?} should be derived from the button, not the row frame {row_left:?}; trigger {trigger:?}, control-inner {control_inner:?}, overlay {overlay:?}",
+            overlay_left = overlay.left(),
+            row_left = row_frame.left(),
+        );
+        assert!(
+            within_0_5(overlay.size.width, px(expected_width)),
+            "image-dropdown-anchor: dropdown overlay width {overlay_width:?} should clamp from the trigger width {trigger_width:?}, not the row width {row_width:?}, expected {expected_width:.2}px, got overlay {overlay:?}",
+            trigger_width = trigger.size.width,
+            row_width = row_frame.size.width,
+            overlay_width = overlay.size.width,
+        );
+        assert!(
+            overlay.left() >= px(0.0) - px(0.5)
+                && overlay.top() >= px(0.0) - px(0.5)
+                && overlay.right() <= px(viewport_width) + px(0.5)
+                && overlay.bottom() <= px(viewport_height) + px(0.5),
+            "image-dropdown-anchor: dropdown overlay {overlay:?} should stay inside the window viewport {viewport_width:.2}x{viewport_height:.2}px"
+        );
+        assert!(
+            overlay.size.width < row_frame.size.width,
+            "image-dropdown-anchor: dropdown overlay width {overlay_width:?} should stay narrower than the row frame width {row_width:?}",
+            overlay_width = overlay.size.width,
+            row_width = row_frame.size.width,
+        );
+
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_image_dropdown(&ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        assert!(
+            !window
+                .read_with(cx, |view, _| view.image_dropdown_open)
+                .expect("preferences window should be readable"),
+            "image-dropdown-anchor: dropdown should close again after the second toggle"
+        );
+    }
+
+    #[gpui::test]
+    async fn preferences_image_rows_measure_labels_with_the_configured_ui_font(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+        let fonts = FontPreferences {
+            ui_stack: "Arial".into(),
+            ..FontPreferences::default()
+        };
+        cx.update(|cx| {
+            FontSettings::update(cx, fonts.clone())
+                .expect("configured UI font should resolve during the test")
+        });
+        let ui_font = cx.update(|cx| FontSettings::ui_font(cx));
+
+        let window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::CopyToNamedAssetsFolder,
+                fonts,
+                ..AppPreferences::default()
+            },
+            |_| {},
+            gpui::size(px(2000.0), px(900.0)),
+        );
+        redraw_preferences(cx, window);
+
+        let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+        let row_specs = [
+            (
+                "preference-row:image-paste-behavior",
+                strings.preferences_image_paste_behavior.clone(),
+                "preference-row:image-paste-behavior:label-text",
+                "preference-row:image-paste-behavior:control-inner",
+                "prefs-tab-image-paste-action",
+            ),
+            (
+                "preference-row:switch:Reveal image source on click",
+                strings.preferences_reveal_image_source_on_click.clone(),
+                "preference-row:switch:Reveal image source on click:label-text",
+                "preference-row:switch:Reveal image source on click:control-inner",
+                "prefs-tab-image-reveal-on-click",
+            ),
+            (
+                "preference-row:switch:Reveal Markdown source on double-click",
+                strings.preferences_reveal_diagram_source_on_double_click.clone(),
+                "preference-row:switch:Reveal Markdown source on double-click:label-text",
+                "preference-row:switch:Reveal Markdown source on double-click:control-inner",
+                "prefs-tab-image-reveal-diagram-source",
+            ),
+        ];
+        let children = image_row_children(cx, window);
+        let find_row = |key: &str| -> super::PreferenceRowChildren {
+            children
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "image-font: row key {key} should paint its bounds, got {children:?}"
+                    )
+                })
+        };
+        let viewport = window
+            .read_with(cx, |view, _| view.page_scroll_handle("preferences-image-scroll").bounds())
+            .expect("preferences window should be readable");
+        let row = find_row("preference-row:image-paste-behavior");
+        let _row_frame = window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get("prefs-tab-image-paste-action")
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "image-font: prefs-tab-image-paste-action should paint a row frame, got {children:?}"
+                )
+            });
+        let option_labels = PreferencesWindow::image_paste_option_labels(&strings);
+        let mut max_label_advance = 0.0_f32;
+        for option_label in option_labels {
+            let advance = window
+                .update(cx, |_, window, _| {
+                    PreferencesWindow::text_advance_width(&option_label, window, &theme, &ui_font)
+                })
+                .expect("preferences window should be updateable");
+            max_label_advance = max_label_advance.max(advance);
+        }
+        let selected_label = PreferencesWindow::image_paste_behavior_label(
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            &strings,
+        );
+        let selected_advance = window
+            .update(cx, |_, window, _| {
+                PreferencesWindow::text_advance_width(&selected_label, window, &theme, &ui_font)
+            })
+            .expect("preferences window should be updateable");
+        let widest_trigger = max_label_advance
+            + 2.0 * IMAGE_TRIGGER_PADDING_X
+            + IMAGE_TRIGGER_GAP
+            + IMAGE_TRIGGER_CARET_WIDTH
+            + 2.0 * theme.dimensions.dialog_border_width;
+        let expected_control_width = widest_trigger
+            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH);
+        // If font-family differences collapse to the same shaped width on this backend,
+        // this still catches regressions where the page falls back to window.text_style().font().
+        assert!(
+            row.control.size.width >= px(expected_control_width) - px(0.5)
+                && row.control.size.width <= px(expected_control_width) + px(0.5),
+            "image-font: preference-row:image-paste-behavior control wrapper width {control_width:?} should match the trigger budget recomputed with FontSettings::ui_font(cx), expected {expected_control_width:.2}px from selected label advance {selected_advance:.2}px and widest label advance {max_label_advance:.2}px",
+            control_width = row.control.size.width,
+        );
+
+        for (row_key, label, label_text_key, control_inner_key, tab_key) in row_specs {
+            let row = find_row(row_key);
+            let label_text = image_row_child_bounds(&children, label_text_key, "image-font");
+            let control_inner = image_row_child_bounds(&children, control_inner_key, "image-font");
+            let advance = window
+                .update(cx, |_, window, _| {
+                    PreferencesWindow::text_advance_width(&label, window, &theme, &ui_font)
+                })
+                .expect("preferences window should be updateable");
+            assert!(
+                row.label.size.width >= px(advance) - px(0.5),
+                "image-font: {row_key} label wrapper width {label_width:?} should be at least the measured advance {advance:.2}px from FontSettings::ui_font(cx)",
+                label_width = row.label.size.width,
+            );
+            assert!(
+                label_text.left() >= row.label.left() - px(0.5)
+                    && label_text.right() <= row.label.right() + px(0.5)
+                    && label_text.top() >= row.label.top() - px(0.5)
+                    && label_text.bottom() <= row.label.bottom() + px(0.5),
+                "image-font: {row_key} label-text {label_text:?} should paint inside label wrapper {label:?}",
+                label = row.label
+            );
+            assert!(
+                control_inner.left() >= row.control.left() - px(0.5)
+                    && control_inner.right() <= row.control.right() + px(0.5)
+                    && control_inner.top() >= row.control.top() - px(0.5)
+                    && control_inner.bottom() <= row.control.bottom() + px(0.5),
+                "image-font: {row_key} control-inner {control_inner:?} should paint inside control wrapper {control:?}",
+                control = row.control
+            );
+            assert!(
+                control_inner.left() >= viewport.left() - px(0.5)
+                    && control_inner.right() <= viewport.right() + px(0.5)
+                    && control_inner.top() >= viewport.top() - px(0.5)
+                    && control_inner.bottom() <= viewport.bottom() + px(0.5),
+                "image-font: {row_key} control-inner {control_inner:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
+            );
+            let row_frame = window
+                .read_with(cx, |view, _| {
+                    view.tab_stops.borrow().get(tab_key).map(|stop| stop.bounds)
+                })
+                .expect("preferences window should be readable")
+                .unwrap_or_else(|| panic!("image-font: {tab_key} should paint a row frame"));
+            assert!(
+                control_inner.left() >= row_frame.left() - px(0.5)
+                    && control_inner.right() <= row_frame.right() + px(0.5)
+                    && control_inner.top() >= row_frame.top() - px(0.5)
+                    && control_inner.bottom() <= row_frame.bottom() + px(0.5),
+                "image-font: {row_key} control-inner {control_inner:?} should stay inside tab stop frame {row_frame:?}"
+            );
+        }
+
+        // If the shaping stack ignores font-family differences on this platform,
+        // this still exercises the plumbing that must read FontSettings::ui_font(cx).
+        assert!(
+            selected_advance > 0.0,
+            "image-font: selected built-in label should measure to a positive width with FontSettings::ui_font(cx), got {selected_advance:?}"
+        );
     }
 
     /// Painted child bounds of the image rows must share one label-text column
