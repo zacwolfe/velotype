@@ -11545,6 +11545,16 @@ mod tests {
                 .map(|(_, bounds)| *bounds)
                 .unwrap_or_else(|| panic!("{state}: row key {key} should paint its bounds, got {rows:?}"))
         };
+        let dropdown_button = window
+            .read_with(cx, |view, _| {
+                view.dropdown_trigger_bounds.borrow()[super::DropdownSlot::Image.index()]
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{state}: {paste_row_key} should record the preferences-image-dropdown button bounds via DropdownSlot::Image, got {rows:?}"
+                )
+            });
         let paste_row_frame = window
             .read_with(cx, |view, _| {
                 view.tab_stops
@@ -11657,6 +11667,53 @@ mod tests {
             "{state}: {paste_row_key}:control width {control:?} should not exceed the available width from row width {row_width:.2}px and label advance {paste_label_advance:.2}px",
             control = paste_row.control.size.width,
         );
+        assert!(
+            dropdown_button.left() >= paste_label_text.right() + px(IMAGE_ROW_GAP) - px(0.5),
+            "{state}: {paste_row_key}:dropdown button {dropdown_button:?} should start at least {gap}px after label-text {label_text:?}",
+            dropdown_button = dropdown_button,
+            label_text = paste_label_text,
+            gap = IMAGE_ROW_GAP,
+        );
+        assert!(
+            dropdown_button.left() >= paste_row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+            "{state}: {paste_row_key}:dropdown button {dropdown_button:?} should start at least {gap}px after label wrapper {label:?}",
+            dropdown_button = dropdown_button,
+            label = paste_row.label,
+            gap = IMAGE_ROW_GAP,
+        );
+        assert!(
+            dropdown_button.size.width + px(0.5) >= px(widest_trigger),
+            "{state}: {paste_row_key}:dropdown button width {dropdown_width:?} should cover the measured widest trigger {widest_trigger:.2}px",
+            dropdown_width = dropdown_button.size.width,
+        );
+        assert!(
+            dropdown_button.size.width <= px(row_width - paste_label_advance - IMAGE_ROW_GAP) + px(0.5),
+            "{state}: {paste_row_key}:dropdown button width {dropdown_width:?} should not exceed the available width from row width {row_width:.2}px and label advance {paste_label_advance:.2}px",
+            dropdown_width = dropdown_button.size.width,
+        );
+        assert!(
+            dropdown_button.left() >= paste_row.control.left() - px(0.5)
+                && dropdown_button.right() <= paste_row.control.right() + px(0.5)
+                && dropdown_button.top() >= paste_row.control.top() - px(0.5)
+                && dropdown_button.bottom() <= paste_row.control.bottom() + px(0.5),
+            "{state}: {paste_row_key}:dropdown button bounds {dropdown_button:?} should paint inside control wrapper {control:?}",
+            control = paste_row.control,
+        );
+        assert!(
+            dropdown_button.left() >= paste_row_frame.left() - px(0.5)
+                && dropdown_button.right() <= paste_row_frame.right() + px(0.5)
+                && dropdown_button.top() >= paste_row_frame.top() - px(0.5)
+                && dropdown_button.bottom() <= paste_row_frame.bottom() + px(0.5),
+            "{state}: {paste_row_key}:dropdown button bounds {dropdown_button:?} should paint inside row frame {row_frame:?}",
+            row_frame = paste_row_frame,
+        );
+        assert!(
+            dropdown_button.right().as_f32() >= paste_row.control.right().as_f32() - 0.5
+                && dropdown_button.right().as_f32() <= paste_row.control.right().as_f32() + 0.5,
+            "{state}: {paste_row_key}:dropdown button right edge {button_right:?} should match control wrapper right edge {control_right:?}",
+            button_right = dropdown_button.right(),
+            control_right = paste_row.control.right(),
+        );
         let viewport = window
             .read_with(cx, |view, _| view.page_scroll_handle("preferences-image-scroll").bounds())
             .expect("preferences window should be readable");
@@ -11666,6 +11723,7 @@ mod tests {
             ("paste control wrapper", paste_row.control),
             ("paste label-text", paste_label_text),
             ("paste control-inner", paste_control_inner),
+            ("dropdown button", dropdown_button),
         ] {
             assert!(
                 bounds.left() >= viewport.left() - px(0.5)
@@ -11722,6 +11780,13 @@ mod tests {
                 "{state}: {switch_row_key}:control-inner right edge {switch_right:?} should match {paste_row_key}:control-inner right edge {paste_right:?}",
                 switch_right = switch_control_inner.right(),
                 paste_right = paste_control_inner.right(),
+            );
+            assert!(
+                switch_control_inner.right().as_f32() >= dropdown_button.right().as_f32() - 0.5
+                    && switch_control_inner.right().as_f32() <= dropdown_button.right().as_f32() + 0.5,
+                "{state}: {switch_row_key}:control-inner right edge {switch_right:?} should match {paste_row_key}:dropdown button right edge {dropdown_right:?}",
+                switch_right = switch_control_inner.right(),
+                dropdown_right = dropdown_button.right(),
             );
             assert!(
                 switch_row.control.left() >= switch_row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
