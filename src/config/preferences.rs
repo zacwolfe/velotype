@@ -9752,13 +9752,9 @@ mod tests {
             "image-dropdown-resize: initial dropdown overlay {initial_overlay:?} should stay inside the window viewport {initial_viewport_width:.2}x{initial_viewport_height:.2}px"
         );
 
-        window
-            .update(cx, |_, window, cx| {
-                window.resize(gpui::size(px(900.0), px(420.0)));
-                window.bounds_changed(cx);
-            })
-            .expect("preferences window should be updateable");
-        redraw_preferences(cx, window);
+        // This resize path relies on the production trigger-bounds notification; if that
+        // notification is removed, the dropdown must fail to reach the post-resize placement.
+        cx.simulate_window_resize(window.into(), gpui::size(px(900.0), px(420.0)));
         redraw_preferences(cx, window);
 
         let resized_viewport = window
@@ -9805,11 +9801,39 @@ mod tests {
             resized_viewport_height,
             resized_top_inset,
         );
+        let resized_old_placement = dropdown_panel_placement(
+            initial_trigger,
+            panel_height,
+            resized_viewport_width,
+            resized_viewport_height,
+            resized_top_inset,
+        );
         let resized_expected_top = if resized_placement.above {
             px(resized_viewport_height - resized_placement.offset - resized_overlay.size.height.as_f32())
         } else {
             px(resized_placement.offset)
         };
+        let resized_old_expected_top = if resized_old_placement.above {
+            px(
+                resized_viewport_height - resized_old_placement.offset - resized_overlay.size.height.as_f32(),
+            )
+        } else {
+            px(resized_old_placement.offset)
+        };
+        assert!(
+            (resized_placement.left - resized_old_placement.left).abs() > 0.5
+                || (resized_expected_top.as_f32() - resized_old_expected_top.as_f32()).abs() > 0.5
+                || (resized_placement.width - resized_old_placement.width).abs() > 0.5,
+            "image-dropdown-resize: dropdown placement should change after resize; old left {old_left:.2}px top {old_top:.2}px width {old_width:.2}px vs new left {new_left:.2}px top {new_top:.2}px width {new_width:.2}px in resized viewport {viewport_width:.2}x{viewport_height:.2}px",
+            old_left = resized_old_placement.left,
+            old_top = resized_old_expected_top.as_f32(),
+            old_width = resized_old_placement.width,
+            new_left = resized_placement.left,
+            new_top = resized_expected_top.as_f32(),
+            new_width = resized_placement.width,
+            viewport_width = resized_viewport_width,
+            viewport_height = resized_viewport_height,
+        );
         assert!(
             within_0_5(resized_overlay.left(), px(resized_placement.left)),
             "image-dropdown-resize: resized dropdown overlay left edge {overlay_left:?} should match dropdown_panel_placement for new trigger {new_trigger:?} and viewport {viewport_width:.2}x{viewport_height:.2}px, got overlay {resized_overlay:?}",
@@ -9833,6 +9857,20 @@ mod tests {
             overlay_top = resized_overlay.top(),
             expected_top = resized_expected_top.as_f32(),
             new_trigger = resized_trigger,
+            viewport_width = resized_viewport_width,
+            viewport_height = resized_viewport_height,
+        );
+        assert!(
+            !within_0_5(resized_overlay.left(), px(resized_old_placement.left))
+                || !within_0_5(resized_overlay.size.width, px(resized_old_placement.width))
+                || !within_0_5(resized_overlay.top(), resized_old_expected_top),
+            "image-dropdown-resize: resized dropdown overlay {resized_overlay:?} should not still match the old trigger placement left {old_left:.2}px top {old_top:.2}px width {old_width:.2}px; new trigger placement left {new_left:.2}px top {new_top:.2}px width {new_width:.2}px, resized viewport {viewport_width:.2}x{viewport_height:.2}px",
+            old_left = resized_old_placement.left,
+            old_top = resized_old_expected_top.as_f32(),
+            old_width = resized_old_placement.width,
+            new_left = resized_placement.left,
+            new_top = resized_expected_top.as_f32(),
+            new_width = resized_placement.width,
             viewport_width = resized_viewport_width,
             viewport_height = resized_viewport_height,
         );
