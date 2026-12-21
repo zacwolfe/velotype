@@ -10920,6 +10920,318 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn preferences_image_row_localized_switch_label_keeps_dropdown_width(
+        cx: &mut TestAppContext,
+    ) {
+        init_preferences_test_app(cx);
+        let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+        let ui_font = cx.update(|cx| FontSettings::ui_font(cx));
+
+        let baseline_window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::CopyToNamedAssetsFolder,
+                ..AppPreferences::default()
+            },
+            |manager| {
+                manager.rewrite_strings_for_test(|strings| {
+                    strings.preferences_image_paste_behavior = "Paste action".into();
+                    strings.preferences_image_paste_copy_to_named_assets_folder =
+                        "Copy named assets".into();
+                    strings.preferences_picgo_server_url = "PicGo URL".into();
+                    strings.preferences_reveal_image_source_on_click = "Reveal source".into();
+                });
+            },
+            gpui::size(px(720.0), px(480.0)),
+        );
+        redraw_preferences(cx, baseline_window);
+
+        let baseline_strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+        let paste_row_key = "preference-row:image-paste-behavior";
+        let paste_row_frame_key = "prefs-tab-image-paste-action";
+        let baseline_paste_row_bounds = baseline_window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get(paste_row_frame_key)
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "localized-switch-label-width: {paste_row_frame_key} should paint a row frame"
+                )
+            });
+        let row_width = baseline_paste_row_bounds.size.width.as_f32();
+        let baseline_rows = image_row_children(cx, baseline_window);
+        let find_row = |rows: &[(String, super::PreferenceRowChildren)], key: &str| -> super::PreferenceRowChildren {
+            rows.iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| {
+                    panic!("localized-switch-label-width: row key {key} should paint its bounds, got {rows:?}")
+                })
+        };
+        let baseline_paste_row = find_row(&baseline_rows, paste_row_key);
+        let dropdown_control_width = baseline_paste_row.control.size.width.as_f32();
+        let selected_label = super::PreferencesWindow::image_paste_behavior_label(
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            &baseline_strings,
+        );
+        let option_labels = super::PreferencesWindow::image_paste_option_labels(&baseline_strings);
+        assert!(
+            option_labels.iter().any(|label| label == &selected_label),
+            "localized-switch-label-width: selected dropdown label {selected_label:?} should be one of the image paste option labels {option_labels:?}"
+        );
+        let selected_advance = baseline_window
+            .update(cx, |_, window, _| {
+                super::PreferencesWindow::text_advance_width(
+                    &selected_label,
+                    window,
+                    &theme,
+                    &ui_font,
+                )
+            })
+            .expect("preferences window should be updateable");
+        assert!(
+            selected_advance > 0.0,
+            "localized-switch-label-width: selected dropdown label {selected_label:?} should have positive advance, got {selected_advance:?}"
+        );
+        let dialog_border_width = theme.dimensions.dialog_border_width;
+        let selected_trigger_width = (selected_advance
+            + 2.0 * IMAGE_TRIGGER_PADDING_X
+            + IMAGE_TRIGGER_GAP
+            + IMAGE_TRIGGER_CARET_WIDTH
+            + 2.0 * dialog_border_width)
+            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH);
+        assert!(
+            baseline_paste_row.control.size.width.as_f32() + 0.5 >= selected_trigger_width,
+            "localized-switch-label-width: {paste_row_key}:control width {control:?} should cover the measured trigger width {selected_trigger_width:.2}px",
+            control = baseline_paste_row.control.size.width.as_f32(),
+        );
+
+        let baseline_switch_row_label = baseline_strings.preferences_reveal_image_source_on_click.clone();
+        let switch_budget = row_width - IMAGE_ROW_GAP - IMAGE_SWITCH_WIDTH;
+        let dropdown_budget = row_width - IMAGE_ROW_GAP - dropdown_control_width;
+        let mut chosen_label = None;
+        let mut chosen_advance = 0.0_f32;
+        for repeat in 0..=40 {
+            let candidate = if repeat == 0 {
+                baseline_switch_row_label.clone()
+            } else {
+                format!("{baseline_switch_row_label}{}", " i".repeat(repeat))
+            };
+            let advance = baseline_window
+                .update(cx, |_, window, _| {
+                    super::PreferencesWindow::text_advance_width(&candidate, window, &theme, &ui_font)
+                })
+                .expect("preferences window should be updateable");
+            if advance > dropdown_budget && advance <= switch_budget {
+                chosen_advance = advance;
+                chosen_label = Some(candidate);
+                break;
+            }
+        }
+        let chosen_label = chosen_label.unwrap_or_else(|| {
+            panic!(
+                "localized-switch-label-width: could not find a switch label between the dropdown budget {dropdown_budget:.2}px and the switch budget {switch_budget:.2}px"
+            )
+        });
+        assert!(
+            chosen_advance > dropdown_budget,
+            "localized-switch-label-width: switch label {chosen_label:?} should exceed the old dropdown budget {dropdown_budget:.2}px to prove the switch is no longer budgeted against the dropdown column"
+        );
+        assert!(
+            chosen_advance <= switch_budget + 0.5,
+            "localized-switch-label-width: switch label {chosen_label:?} should fit beside the switch within the switch budget {switch_budget:.2}px, got advance {chosen_advance:.2}px"
+        );
+
+        let window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::CopyToNamedAssetsFolder,
+                ..AppPreferences::default()
+            },
+            {
+                let chosen_label = chosen_label.clone();
+                move |manager| {
+                    manager.rewrite_strings_for_test(|strings| {
+                        strings.preferences_image_paste_behavior = "Paste action".into();
+                        strings.preferences_image_paste_copy_to_named_assets_folder =
+                            "Copy named assets".into();
+                        strings.preferences_picgo_server_url = "PicGo URL".into();
+                        strings.preferences_reveal_image_source_on_click = chosen_label.clone();
+                    });
+                }
+            },
+            gpui::size(px(720.0), px(480.0)),
+        );
+        redraw_preferences(cx, window);
+
+        let strings = cx.update(|cx| cx.global::<I18nManager>().strings().clone());
+        let rows = image_row_children(cx, window);
+        let find_row = |key: &str| -> super::PreferenceRowChildren {
+            rows.iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| {
+                    panic!("localized-switch-label-width: row key {key} should paint its bounds, got {rows:?}")
+                })
+        };
+        let paste_row_bounds = window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get(paste_row_frame_key)
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "localized-switch-label-width: {paste_row_frame_key} should paint a row frame"
+                )
+            });
+        let row_width = paste_row_bounds.size.width.as_f32();
+        let paste_row = find_row(paste_row_key);
+        let paste_label_text_key = format!("{paste_row_key}:label-text");
+        let paste_control_inner_key = format!("{paste_row_key}:control-inner");
+        let paste_label = paste_row.label;
+        let paste_label_text = image_row_child_bounds(&rows, &paste_label_text_key, "localized-switch-label-width");
+        let paste_control_inner = image_row_child_bounds(&rows, &paste_control_inner_key, "localized-switch-label-width");
+        let selected_label = super::PreferencesWindow::image_paste_behavior_label(
+            ImagePasteBehavior::CopyToNamedAssetsFolder,
+            &strings,
+        );
+        let selected_option_labels = super::PreferencesWindow::image_paste_option_labels(&strings);
+        assert!(
+            selected_option_labels.iter().any(|label| label == &selected_label),
+            "localized-switch-label-width: selected dropdown label {selected_label:?} should be one of the image paste option labels {selected_option_labels:?}"
+        );
+        let selected_advance = window
+            .update(cx, |_, window, _| {
+                super::PreferencesWindow::text_advance_width(
+                    &selected_label,
+                    window,
+                    &theme,
+                    &ui_font,
+                )
+            })
+            .expect("preferences window should be updateable");
+        let dialog_border_width = theme.dimensions.dialog_border_width;
+        let selected_trigger_width = (selected_advance
+            + 2.0 * IMAGE_TRIGGER_PADDING_X
+            + IMAGE_TRIGGER_GAP
+            + IMAGE_TRIGGER_CARET_WIDTH
+            + 2.0 * dialog_border_width)
+            .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH);
+        assert!(
+            paste_control_inner.size.width.as_f32() + 0.5 >= selected_trigger_width,
+            "localized-switch-label-width: {paste_row_key}:control-inner width {control_inner:?} should cover the measured trigger width {selected_trigger_width:.2}px for {selected_label:?}",
+            control_inner = paste_control_inner.size.width.as_f32(),
+        );
+
+        let switch_row_key = format!("preference-row:switch:{}", strings.preferences_reveal_image_source_on_click);
+        let switch_label_text_key = format!("{switch_row_key}:label-text");
+        let switch_control_inner_key = format!("{switch_row_key}:control-inner");
+        let switch_row = find_row(&switch_row_key);
+        let switch_label = switch_row.label;
+        let switch_label_text = image_row_child_bounds(&rows, &switch_label_text_key, "localized-switch-label-width");
+        let switch_control_inner = image_row_child_bounds(&rows, &switch_control_inner_key, "localized-switch-label-width");
+
+        assert!(
+            switch_label.size.width >= px(chosen_advance) - px(0.5),
+            "localized-switch-label-width: {switch_row_key}:label width {label:?} should accommodate the measured label advance {chosen_advance:.2}px",
+            label = switch_label,
+        );
+        assert!(
+            switch_label_text.left() >= switch_label.left() - px(0.5)
+                && switch_label_text.right() <= switch_label.right() + px(0.5)
+                && switch_label_text.top() >= switch_label.top() - px(0.5)
+                && switch_label_text.bottom() <= switch_label.bottom() + px(0.5),
+            "localized-switch-label-width: {switch_row_key}:label-text bounds {switch_label_text:?} should paint inside label wrapper {label:?}",
+            label = switch_label,
+        );
+        assert!(
+            switch_control_inner.right().as_f32() >= paste_control_inner.right().as_f32() - 0.5
+                && switch_control_inner.right().as_f32() <= paste_control_inner.right().as_f32() + 0.5,
+            "localized-switch-label-width: {switch_row_key}:control-inner right edge {switch_control_inner:?} should match {paste_row_key}:control-inner right edge {paste_control_inner:?}"
+        );
+        assert!(
+            switch_label.left().as_f32() >= paste_label.left().as_f32() - 0.5
+                && switch_label.left().as_f32() <= paste_label.left().as_f32() + 0.5,
+            "localized-switch-label-width: {switch_row_key}:label left edge {switch_left:?} should match {paste_row_key}:label left edge {paste_left:?}",
+            switch_left = switch_label.left(),
+            paste_left = paste_label.left(),
+        );
+        assert!(
+            switch_row.control.left() >= switch_row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+            "localized-switch-label-width: {switch_row_key}:control {control:?} should start at least {gap}px after label {label:?}",
+            control = switch_row.control,
+            label = switch_row.label,
+            gap = IMAGE_ROW_GAP,
+        );
+        assert!(
+            paste_row.control.left() >= paste_row.label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+            "localized-switch-label-width: {paste_row_key}:control {control:?} should start at least {gap}px after label {label:?}",
+            control = paste_row.control,
+            label = paste_row.label,
+            gap = IMAGE_ROW_GAP,
+        );
+
+        let viewport = window
+            .read_with(cx, |view, _| {
+                view.page_scroll_handle("preferences-image-scroll").bounds()
+            })
+            .expect("preferences window should be readable");
+        let switch_row_frame = window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get("prefs-tab-image-reveal-on-click")
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "localized-switch-label-width: prefs-tab-image-reveal-on-click should paint a row frame"
+                )
+            });
+        for (row_key, bounds) in [
+            (paste_row_key, paste_row_bounds),
+            (switch_row_key.as_str(), switch_row_frame),
+        ] {
+            assert!(
+                bounds.left() >= viewport.left() - px(0.5)
+                    && bounds.right() <= viewport.right() + px(0.5)
+                    && bounds.top() >= viewport.top() - px(0.5)
+                    && bounds.bottom() <= viewport.bottom() + px(0.5),
+                "localized-switch-label-width: {row_key} frame {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
+            );
+        }
+        for (row_key, bounds) in [
+            (paste_row_key, paste_label),
+            (paste_row_key, paste_label_text),
+            (paste_row_key, paste_control_inner),
+            (switch_row_key.as_str(), switch_label),
+            (switch_row_key.as_str(), switch_label_text),
+            (switch_row_key.as_str(), switch_control_inner),
+        ] {
+            assert!(
+                bounds.left() >= viewport.left() - px(0.5)
+                    && bounds.right() <= viewport.right() + px(0.5)
+                    && bounds.top() >= viewport.top() - px(0.5)
+                    && bounds.bottom() <= viewport.bottom() + px(0.5),
+                "localized-switch-label-width: {row_key} bounds {bounds:?} should stay inside the preferences-image-scroll viewport {viewport:?}"
+            );
+        }
+        let dropdown_budget = row_width - IMAGE_ROW_GAP - dropdown_control_width;
+        assert!(
+            chosen_advance > dropdown_budget,
+            "localized-switch-label-width: chosen switch label {chosen_label:?} with advance {chosen_advance:.2}px should exceed the old dropdown-column budget {dropdown_budget:.2}px derived from row width {row_width:.2}px and paste control width {dropdown_control_width:.2}px"
+        );
+    }
+
     /// Walks the category list to the Image page after `prepare` has installed
     /// whatever strings the test needs, then returns the preference window.
     fn open_image_page(
