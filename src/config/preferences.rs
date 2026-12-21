@@ -4445,42 +4445,25 @@ impl PreferencesWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut content = div().w_full().flex().flex_col().gap(px(14.0));
-        if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
-            let status = match self.picgo_status {
-                PicGoStatus::Checking => &strings.preferences_picgo_checking,
-                PicGoStatus::Available => &strings.preferences_picgo_available,
-                PicGoStatus::Legacy => &strings.preferences_picgo_legacy,
-                PicGoStatus::Unavailable => &strings.preferences_picgo_unavailable,
-            };
-            content = content
-                .child(self.field_tab_target(
-                    "prefs-tab-image-picgo-url",
-                    window,
-                    theme,
-                    self.labeled_row(
-                        &strings.preferences_picgo_server_url,
-                        self.picgo_server_input.clone(),
-                        theme,
-                    ),
-                ))
-                .child(
-                    div()
-                        .text_size(px(theme.typography.dialog_body_size))
-                        .text_color(theme.colors.dialog_muted)
-                        .child(status.clone()),
-                );
-        }
+        let content = div().w_full().flex().flex_col().gap(px(14.0));
         // Every widget on this page shares the same label edge, gap, and
         // right-aligned non-shrinking control column. The geometry is measured
         // from the localized labels and the dropdown's widest built-in option
-        // so a longer translation can never push a control out of its row.
+        // so a longer translation can never push a control out of its row. The
+        // PicGo URL label joins the measurement whenever that field is shown,
+        // so its row is exactly as wide as the rows measured above it.
+        let picgo_url_label = if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
+            strings.preferences_picgo_server_url.as_str()
+        } else {
+            ""
+        };
         let labels = [
             strings.preferences_image_paste_behavior.as_str(),
             strings.preferences_reveal_image_source_on_click.as_str(),
             strings
                 .preferences_reveal_diagram_source_on_double_click
                 .as_str(),
+            picgo_url_label,
         ];
         let max_label_width = labels
             .into_iter()
@@ -4501,67 +4484,101 @@ impl PreferencesWindow {
         let control_width = measured_trigger_width
             .min(available_control_width)
             .clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH);
-        content = content.child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(12.0))
-                .child(self.tab_target(
-                    "prefs-tab-image-paste-action",
-                    window,
+        let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
+        if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
+            // The URL field rides the same measured row geometry as the
+            // dropdown and switches: its label sits in the shared label column
+            // and its input takes the shared control column at an explicit
+            // width so its right edge lines up with theirs.
+            rows = rows.child(self.field_tab_target(
+                "prefs-tab-image-picgo-url",
+                window,
+                theme,
+                Self::image_row(
+                    "image-picgo-url",
+                    &strings.preferences_picgo_server_url,
+                    row_width,
+                    control_width,
+                    div()
+                        .w(px(control_width))
+                        .min_w(px(0.0))
+                        .flex_shrink_0()
+                        .child(self.picgo_server_input.clone()),
                     theme,
-                    self.track_dropdown_trigger(
-                        DropdownSlot::Image,
-                        Self::image_row(
-                            "image-paste-behavior",
-                            &strings.preferences_image_paste_behavior,
-                            row_width,
-                            control_width,
-                            Self::sized_dropdown_button(
-                                "preferences-image-dropdown",
-                                current_option,
-                                theme,
-                                control_width,
-                                Self::toggle_image_dropdown,
-                                cx,
-                            ),
+                    &self.preference_row_children,
+                ),
+            ));
+        }
+        rows = rows
+            .child(self.tab_target(
+                "prefs-tab-image-paste-action",
+                window,
+                theme,
+                self.track_dropdown_trigger(
+                    DropdownSlot::Image,
+                    Self::image_row(
+                        "image-paste-behavior",
+                        &strings.preferences_image_paste_behavior,
+                        row_width,
+                        control_width,
+                        Self::sized_dropdown_button(
+                            "preferences-image-dropdown",
+                            current_option,
                             theme,
-                            &self.preference_row_children,
+                            control_width,
+                            Self::toggle_image_dropdown,
+                            cx,
                         ),
-                    ),
-                ))
-                .child(self.tab_target(
-                    "prefs-tab-image-reveal-on-click",
-                    window,
-                    theme,
-                    self.image_switch_row(
-                        &strings.preferences_reveal_image_source_on_click,
-                        self.reveal_image_source_on_click,
-                        |this, _, window, cx| this.toggle_reveal_image_source_on_click(window, cx),
                         theme,
-                        row_width,
-                        control_width,
-                        cx,
+                        &self.preference_row_children,
                     ),
-                ))
-                .child(self.tab_target(
-                    "prefs-tab-image-reveal-diagram-source",
-                    window,
+                ),
+            ))
+            .child(self.tab_target(
+                "prefs-tab-image-reveal-on-click",
+                window,
+                theme,
+                self.image_switch_row(
+                    &strings.preferences_reveal_image_source_on_click,
+                    self.reveal_image_source_on_click,
+                    |this, _, window, cx| this.toggle_reveal_image_source_on_click(window, cx),
                     theme,
-                    self.image_switch_row(
-                        &strings.preferences_reveal_diagram_source_on_double_click,
-                        self.reveal_diagram_source_on_double_click,
-                        |this, _, window, cx| {
-                            this.toggle_reveal_diagram_source_on_double_click(window, cx)
-                        },
-                        theme,
-                        row_width,
-                        control_width,
-                        cx,
-                    ),
-                )),
-        );
+                    row_width,
+                    control_width,
+                    cx,
+                ),
+            ))
+            .child(self.tab_target(
+                "prefs-tab-image-reveal-diagram-source",
+                window,
+                theme,
+                self.image_switch_row(
+                    &strings.preferences_reveal_diagram_source_on_double_click,
+                    self.reveal_diagram_source_on_double_click,
+                    |this, _, window, cx| {
+                        this.toggle_reveal_diagram_source_on_double_click(window, cx)
+                    },
+                    theme,
+                    row_width,
+                    control_width,
+                    cx,
+                ),
+            ));
+        let content = content.child(rows);
+        if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
+            let status = match self.picgo_status {
+                PicGoStatus::Checking => &strings.preferences_picgo_checking,
+                PicGoStatus::Available => &strings.preferences_picgo_available,
+                PicGoStatus::Legacy => &strings.preferences_picgo_legacy,
+                PicGoStatus::Unavailable => &strings.preferences_picgo_unavailable,
+            };
+            return content.child(
+                div()
+                    .text_size(px(theme.typography.dialog_body_size))
+                    .text_color(theme.colors.dialog_muted)
+                    .child(status.clone()),
+            );
+        }
         content
     }
 
