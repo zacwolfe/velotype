@@ -9960,13 +9960,14 @@ mod tests {
         redraw_preferences(cx, short_window);
         assert_eq!(nav_of(cx, short_window), PreferencesNav::Image);
 
+        let short_state = "Image short viewport preferences-image-scroll";
         let short_handle = short_window
             .read_with(cx, |view, _| view.page_scroll_handle("preferences-image-scroll"))
             .expect("preferences window should be readable");
         short_handle.set_offset(gpui::point(px(0.0), px(0.0)));
         redraw_preferences(cx, short_window);
 
-        let short_rows = image_row_children(cx, short_window);
+        let short_rows_at_top = image_row_children(cx, short_window);
         for row_key in [
             "preference-row:image-picgo-url",
             "preference-row:image-paste-behavior",
@@ -9974,11 +9975,17 @@ mod tests {
             "preference-row:switch:Reveal Markdown source on double-click",
         ] {
             assert!(
-                short_rows.iter().any(|(key, _)| key == row_key),
-                "Image short viewport panel: row key {row_key} should paint its bounds, got {short_rows:?}"
+                short_rows_at_top.iter().any(|(key, _)| key == row_key),
+                "{short_state}: row key {row_key} should paint its bounds, got {short_rows_at_top:?}"
             );
         }
 
+        let short_pane_bounds = short_window
+            .read_with(cx, |view, _| {
+                let handle = view.page_scroll_handle("preferences-image-scroll");
+                handle.bounds()
+            })
+            .expect("preferences window should be readable");
         let short_first_row = short_window
             .read_with(cx, |view, _| {
                 view.tab_stops
@@ -9989,24 +9996,122 @@ mod tests {
             .expect("preferences window should be readable")
             .unwrap_or_else(|| {
                 panic!(
-                    "Image short viewport panel: prefs-tab-image-picgo-url should paint a row frame, got {:?}",
-                    image_row_children(cx, short_window)
+                    "{short_state}: prefs-tab-image-picgo-url should paint a row frame, got {short_rows_at_top:?}"
                 )
             });
-        let (short_pane_bounds, short_max_offset) = short_window
+        assert!(
+            short_first_row.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_first_row.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5
+                && short_first_row.left().as_f32() >= short_pane_bounds.left().as_f32() - 0.5
+                && short_first_row.right().as_f32() <= short_pane_bounds.right().as_f32() + 0.5,
+            "{short_state}: prefs-tab-image-picgo-url row frame {short_first_row:?} should stay inside pane {short_pane_bounds:?}"
+        );
+        let short_first_row_label_text = image_row_child_bounds(
+            &short_rows_at_top,
+            "preference-row:image-picgo-url:label-text",
+            short_state,
+        );
+        assert!(
+            short_first_row_label_text.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_first_row_label_text.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5
+                && short_first_row_label_text.left().as_f32() >= short_pane_bounds.left().as_f32() - 0.5
+                && short_first_row_label_text.right().as_f32() <= short_pane_bounds.right().as_f32() + 0.5,
+            "{short_state}: preference-row:image-picgo-url:label-text bounds {short_first_row_label_text:?} should stay inside pane {short_pane_bounds:?}"
+        );
+        let short_first_row_control_inner = image_row_child_bounds(
+            &short_rows_at_top,
+            "preference-row:image-picgo-url:control-inner",
+            short_state,
+        );
+        assert!(
+            short_first_row_control_inner.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_first_row_control_inner.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5
+                && short_first_row_control_inner.left().as_f32() >= short_pane_bounds.left().as_f32() - 0.5
+                && short_first_row_control_inner.right().as_f32() <= short_pane_bounds.right().as_f32() + 0.5,
+            "{short_state}: preference-row:image-picgo-url:control-inner bounds {short_first_row_control_inner:?} should stay inside pane {short_pane_bounds:?}"
+        );
+
+        let (_, short_max_offset) = short_window
             .read_with(cx, |view, _| {
                 let handle = view.page_scroll_handle("preferences-image-scroll");
                 (handle.bounds(), handle.max_offset())
             })
             .expect("preferences window should be readable");
         assert!(
-            short_first_row.top().as_f32() >= short_pane_bounds.top().as_f32() - 7.0,
-            "Image short viewport preferences-image-scroll top clipping mismatch: first row {short_first_row:?}, pane {short_pane_bounds:?}, delta {:.2}px",
-            short_first_row.top().as_f32() - short_pane_bounds.top().as_f32()
+            short_max_offset.y > px(0.0),
+            "{short_state} should have a positive max_offset for the last content, got {short_max_offset:?} with first row {short_first_row:?} and pane {short_pane_bounds:?}"
+        );
+
+        short_handle.set_offset(gpui::point(px(0.0), short_max_offset.y));
+        redraw_preferences(cx, short_window);
+
+        let short_rows_at_bottom = image_row_children(cx, short_window);
+        let short_last_row = short_window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get("prefs-tab-image-reveal-diagram-source")
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{short_state}: prefs-tab-image-reveal-diagram-source should paint a row frame, got {short_rows_at_bottom:?}"
+                )
+            });
+        assert!(
+            short_last_row.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_last_row.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5,
+            "{short_state}: prefs-tab-image-reveal-diagram-source row frame {short_last_row:?} should stay inside pane {short_pane_bounds:?}"
+        );
+
+        short_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        redraw_preferences(cx, short_window);
+
+        let short_rows_at_zero = image_row_children(cx, short_window);
+        let short_picgo_row = short_window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get("prefs-tab-image-picgo-url")
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{short_state}: prefs-tab-image-picgo-url should paint a row frame, got {short_rows_at_zero:?}"
+                )
+            });
+        let short_picgo_label_text = image_row_child_bounds(
+            &short_rows_at_zero,
+            "preference-row:image-picgo-url:label-text",
+            short_state,
+        );
+        let short_picgo_control_inner = image_row_child_bounds(
+            &short_rows_at_zero,
+            "preference-row:image-picgo-url:control-inner",
+            short_state,
         );
         assert!(
-            short_max_offset.y > px(0.0),
-            "Image short viewport preferences-image-scroll should have a positive max_offset for the last content, got {short_max_offset:?} with first row {short_first_row:?} and pane {short_pane_bounds:?}"
+            short_picgo_row.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_picgo_row.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5
+                && short_picgo_row.left().as_f32() >= short_pane_bounds.left().as_f32() - 0.5
+                && short_picgo_row.right().as_f32() <= short_pane_bounds.right().as_f32() + 0.5,
+            "{short_state}: prefs-tab-image-picgo-url row frame {short_picgo_row:?} should stay inside pane {short_pane_bounds:?}"
+        );
+        assert!(
+            short_picgo_label_text.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_picgo_label_text.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5
+                && short_picgo_label_text.left().as_f32() >= short_pane_bounds.left().as_f32() - 0.5
+                && short_picgo_label_text.right().as_f32() <= short_pane_bounds.right().as_f32() + 0.5,
+            "{short_state}: preference-row:image-picgo-url:label-text bounds {short_picgo_label_text:?} should stay inside pane {short_pane_bounds:?}"
+        );
+        assert!(
+            short_picgo_control_inner.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_picgo_control_inner.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5
+                && short_picgo_control_inner.left().as_f32() >= short_pane_bounds.left().as_f32() - 0.5
+                && short_picgo_control_inner.right().as_f32() <= short_pane_bounds.right().as_f32() + 0.5,
+            "{short_state}: preference-row:image-picgo-url:control-inner bounds {short_picgo_control_inner:?} should stay inside pane {short_pane_bounds:?}"
         );
     }
 
