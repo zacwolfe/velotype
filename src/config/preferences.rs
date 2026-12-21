@@ -9583,6 +9583,269 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn preferences_image_dropdown_follows_resized_trigger(
+        cx: &mut TestAppContext,
+    ) {
+        let window = open_image_page_with_size(
+            cx,
+            AppPreferences {
+                image_paste_behavior: ImagePasteBehavior::None,
+                ..AppPreferences::default()
+            },
+            |_| {},
+            gpui::size(px(900.0), px(800.0)),
+        );
+        assert_eq!(
+            nav_of(cx, window),
+            PreferencesNav::Image,
+            "image-dropdown-resize: Image page should be active after opening the preferences window"
+        );
+        redraw_preferences(cx, window);
+
+        let children = image_row_children(cx, window);
+        let label = image_row_child_bounds(
+            &children,
+            "preference-row:image-paste-behavior:label-text",
+            "image-dropdown-resize",
+        );
+        let control_inner = image_row_child_bounds(
+            &children,
+            "preference-row:image-paste-behavior:control-inner",
+            "image-dropdown-resize",
+        );
+        let row_frame = window
+            .read_with(cx, |view, _| {
+                view.tab_stops
+                    .borrow()
+                    .get("prefs-tab-image-paste-action")
+                    .map(|stop| stop.bounds)
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "image-dropdown-resize: prefs-tab-image-paste-action should paint a row frame, got {children:?}"
+                )
+            });
+        let initial_trigger = window
+            .read_with(cx, |view, _| {
+                view.dropdown_trigger_bounds.borrow()[super::DropdownSlot::Image.index()]
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "image-dropdown-resize: DropdownSlot::Image should record a trigger bound, got {children:?}"
+                )
+            });
+        let within_0_5 = |actual: Pixels, expected: Pixels| {
+            actual >= expected - px(0.5) && actual <= expected + px(0.5)
+        };
+
+        for (edge, actual, expected) in [
+            ("left", initial_trigger.left(), control_inner.left()),
+            ("right", initial_trigger.right(), control_inner.right()),
+            ("top", initial_trigger.top(), control_inner.top()),
+            ("bottom", initial_trigger.bottom(), control_inner.bottom()),
+        ] {
+            assert!(
+                within_0_5(actual, expected),
+                "image-dropdown-resize: preference-row:image-paste-behavior {edge} edge mismatch before resize: trigger {initial_trigger:?} vs control-inner {control_inner:?}"
+            );
+        }
+        assert!(
+            initial_trigger.left() >= label.right() + px(IMAGE_ROW_GAP) - px(0.5),
+            "image-dropdown-resize: preference-row:image-paste-behavior trigger {initial_trigger:?} should start at least {gap}px after label wrapper {label:?}",
+            gap = IMAGE_ROW_GAP
+        );
+        assert!(
+            initial_trigger.size.width < row_frame.size.width,
+            "image-dropdown-resize: preference-row:image-paste-behavior trigger width {trigger_width:?} should be strictly smaller than the row frame width {row_width:?} before resize",
+            trigger_width = initial_trigger.size.width,
+            row_width = row_frame.size.width
+        );
+
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_image_dropdown(&ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+
+        let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+        let border = f32::from(theme.dimensions.dialog_border_width);
+        let row_count = super::IMAGE_PASTE_OPTIONS.len() as f32;
+        let list_height = row_count * super::DROPDOWN_ROW_HEIGHT
+            + (row_count - 1.0).max(0.0) * super::DROPDOWN_ROW_GAP;
+        let panel_height = list_height + super::DROPDOWN_PANEL_PADDING * 2.0 + border * 2.0;
+        let initial_viewport = window
+            .update(cx, |_, window, _| window.viewport_size())
+            .expect("preferences window should be updateable");
+        let initial_viewport_width = initial_viewport.width.as_f32();
+        let initial_viewport_height = initial_viewport.height.as_f32();
+        let initial_overlay = window
+            .read_with(cx, |view, _| view.page_scroll_handle(ScrollRegion::Dropdown.id()).bounds())
+            .expect("preferences window should be readable");
+        let initial_top_inset = window
+            .update(cx, |_, window, _| {
+                super::custom_titlebar_height(window, &theme.dimensions) + super::DROPDOWN_PANEL_MARGIN
+            })
+            .expect("preferences window should be updateable");
+        let initial_placement = dropdown_panel_placement(
+            initial_trigger,
+            panel_height,
+            initial_viewport_width,
+            initial_viewport_height,
+            initial_top_inset,
+        );
+        let initial_expected_top = if initial_placement.above {
+            px(initial_viewport_height - initial_placement.offset - initial_overlay.size.height.as_f32())
+        } else {
+            px(initial_placement.offset)
+        };
+        assert!(
+            within_0_5(initial_overlay.left(), px(initial_placement.left)),
+            "image-dropdown-resize: initial dropdown overlay left edge {overlay_left:?} should match dropdown_panel_placement for trigger {initial_trigger:?} and viewport {viewport_width:.2}x{viewport_height:.2}px, got overlay {initial_overlay:?}",
+            overlay_left = initial_overlay.left(),
+            viewport_width = initial_viewport_width,
+            viewport_height = initial_viewport_height,
+        );
+        assert!(
+            within_0_5(initial_overlay.size.width, px(initial_placement.width)),
+            "image-dropdown-resize: initial dropdown overlay width {overlay_width:?} should match dropdown_panel_placement width {expected_width:.2}px for trigger {initial_trigger:?} and viewport {viewport_width:.2}x{viewport_height:.2}px, got overlay {initial_overlay:?}",
+            overlay_width = initial_overlay.size.width,
+            expected_width = initial_placement.width,
+            viewport_width = initial_viewport_width,
+            viewport_height = initial_viewport_height,
+        );
+        assert!(
+            within_0_5(initial_overlay.top(), initial_expected_top),
+            "image-dropdown-resize: initial dropdown overlay top edge {overlay_top:?} should match placement top {expected_top:.2}px for trigger {initial_trigger:?} and viewport {viewport_width:.2}x{viewport_height:.2}px, got overlay {initial_overlay:?}",
+            overlay_top = initial_overlay.top(),
+            expected_top = initial_expected_top.as_f32(),
+            viewport_width = initial_viewport_width,
+            viewport_height = initial_viewport_height,
+        );
+        assert!(
+            initial_overlay.left() >= px(0.0) - px(0.5)
+                && initial_overlay.top() >= px(0.0) - px(0.5)
+                && initial_overlay.right() <= px(initial_viewport_width) + px(0.5)
+                && initial_overlay.bottom() <= px(initial_viewport_height) + px(0.5),
+            "image-dropdown-resize: initial dropdown overlay {initial_overlay:?} should stay inside the window viewport {initial_viewport_width:.2}x{initial_viewport_height:.2}px"
+        );
+
+        window
+            .update(cx, |_, window, cx| {
+                window.resize(gpui::size(px(900.0), px(420.0)));
+                window.bounds_changed(cx);
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        redraw_preferences(cx, window);
+
+        let resized_viewport = window
+            .update(cx, |_, window, _| window.viewport_size())
+            .expect("preferences window should be updateable");
+        let resized_viewport_width = resized_viewport.width.as_f32();
+        let resized_viewport_height = resized_viewport.height.as_f32();
+        let resized_trigger = window
+            .read_with(cx, |view, _| {
+                view.dropdown_trigger_bounds.borrow()[super::DropdownSlot::Image.index()]
+            })
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| {
+                panic!(
+                    "image-dropdown-resize: DropdownSlot::Image should still record a trigger bound after resize, got initial trigger {initial_trigger:?}"
+                )
+            });
+        let trigger_left_delta = (resized_trigger.left().as_f32() - initial_trigger.left().as_f32()).abs();
+        let trigger_top_delta = (resized_trigger.top().as_f32() - initial_trigger.top().as_f32()).abs();
+        assert!(
+            trigger_left_delta > 0.5 || trigger_top_delta > 0.5,
+            "image-dropdown-resize: trigger bounds should move after resizing the window from {initial_width:.2}x{initial_height:.2}px to {resized_width:.2}x{resized_height:.2}px; old trigger {old_trigger:?}, new trigger {new_trigger:?}, left delta {left_delta:.3}px, top delta {top_delta:.3}px",
+            initial_width = initial_viewport_width,
+            initial_height = initial_viewport_height,
+            resized_width = resized_viewport_width,
+            resized_height = resized_viewport_height,
+            old_trigger = initial_trigger,
+            new_trigger = resized_trigger,
+            left_delta = trigger_left_delta,
+            top_delta = trigger_top_delta,
+        );
+        let resized_overlay = window
+            .read_with(cx, |view, _| view.page_scroll_handle(ScrollRegion::Dropdown.id()).bounds())
+            .expect("preferences window should be readable");
+        let resized_top_inset = window
+            .update(cx, |_, window, _| {
+                super::custom_titlebar_height(window, &theme.dimensions) + super::DROPDOWN_PANEL_MARGIN
+            })
+            .expect("preferences window should be updateable");
+        let resized_placement = dropdown_panel_placement(
+            resized_trigger,
+            panel_height,
+            resized_viewport_width,
+            resized_viewport_height,
+            resized_top_inset,
+        );
+        let resized_expected_top = if resized_placement.above {
+            px(resized_viewport_height - resized_placement.offset - resized_overlay.size.height.as_f32())
+        } else {
+            px(resized_placement.offset)
+        };
+        assert!(
+            within_0_5(resized_overlay.left(), px(resized_placement.left)),
+            "image-dropdown-resize: resized dropdown overlay left edge {overlay_left:?} should match dropdown_panel_placement for new trigger {new_trigger:?} and viewport {viewport_width:.2}x{viewport_height:.2}px, got overlay {resized_overlay:?}",
+            overlay_left = resized_overlay.left(),
+            new_trigger = resized_trigger,
+            viewport_width = resized_viewport_width,
+            viewport_height = resized_viewport_height,
+        );
+        assert!(
+            within_0_5(resized_overlay.size.width, px(resized_placement.width)),
+            "image-dropdown-resize: resized dropdown overlay width {overlay_width:?} should match dropdown_panel_placement width {expected_width:.2}px for new trigger {new_trigger:?} and viewport {viewport_width:.2}x{viewport_height:.2}px, got overlay {resized_overlay:?}",
+            overlay_width = resized_overlay.size.width,
+            expected_width = resized_placement.width,
+            new_trigger = resized_trigger,
+            viewport_width = resized_viewport_width,
+            viewport_height = resized_viewport_height,
+        );
+        assert!(
+            within_0_5(resized_overlay.top(), resized_expected_top),
+            "image-dropdown-resize: resized dropdown overlay top edge {overlay_top:?} should match placement top {expected_top:.2}px for new trigger {new_trigger:?} and viewport {viewport_width:.2}x{viewport_height:.2}px, got overlay {resized_overlay:?}",
+            overlay_top = resized_overlay.top(),
+            expected_top = resized_expected_top.as_f32(),
+            new_trigger = resized_trigger,
+            viewport_width = resized_viewport_width,
+            viewport_height = resized_viewport_height,
+        );
+        assert!(
+            resized_overlay.left() >= px(0.0) - px(0.5)
+                && resized_overlay.top() >= px(0.0) - px(0.5)
+                && resized_overlay.right() <= px(resized_viewport_width) + px(0.5)
+                && resized_overlay.bottom() <= px(resized_viewport_height) + px(0.5),
+            "image-dropdown-resize: resized dropdown overlay {resized_overlay:?} should stay inside the resized window viewport {resized_viewport_width:.2}x{resized_viewport_height:.2}px"
+        );
+        assert!(
+            (resized_overlay.left().as_f32() - initial_overlay.left().as_f32()).abs() > 0.5
+                || (resized_overlay.top().as_f32() - initial_overlay.top().as_f32()).abs() > 0.5,
+            "image-dropdown-resize: dropdown anchor should change after resize; old overlay {initial_overlay:?}, new overlay {resized_overlay:?}, left delta {left_delta:.3}px, top delta {top_delta:.3}px",
+            left_delta = (resized_overlay.left().as_f32() - initial_overlay.left().as_f32()).abs(),
+            top_delta = (resized_overlay.top().as_f32() - initial_overlay.top().as_f32()).abs(),
+        );
+
+        window
+            .update(cx, |view, window, cx| {
+                view.toggle_image_dropdown(&ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        assert!(
+            !window
+                .read_with(cx, |view, _| view.image_dropdown_open)
+                .expect("preferences window should be readable"),
+            "image-dropdown-resize: dropdown should close again after the second toggle"
+        );
+    }
+
+    #[gpui::test]
     async fn preferences_image_rows_measure_labels_with_the_configured_ui_font(
         cx: &mut TestAppContext,
     ) {
