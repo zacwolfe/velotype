@@ -226,18 +226,20 @@ const IMAGE_TRIGGER_CARET_WIDTH: f32 = 10.0;
 /// `scroll_region` applies it on top of the page column's own padding.
 const IMAGE_PAGE_HORIZONTAL_CHROME: f32 = 4.0;
 
-/// The single geometry every Image page row shares: one row width and one
-/// non-shrinking control-column width, both measured from the localized
-/// strings the page paints and capped by the panel's content width.
+/// The single geometry every Image page row shares: one fixed row width and
+/// resolved control-column widths for the dropdown, the switches, and the
+/// PicGo URL field, all derived from the localized labels the page paints and
+/// capped by the panel's content width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ImageRowGeometry {
     /// Total width of every Image row, identical across the rows and across
     /// the paste-behavior states so label left edges and control right edges
     /// line up.
     row_width: f32,
-    /// Width of the right-hand control column: the paste-behavior trigger, the
-    /// two reveal switches, and the PicGo server URL input.
-    control_width: f32,
+    /// Width of the paste-behavior dropdown trigger and PicGo URL input.
+    dropdown_control_width: f32,
+    /// Width of the reveal switches.
+    switch_control_width: f32,
 }
 
 impl DropdownSlot {
@@ -4089,46 +4091,93 @@ impl PreferencesWindow {
         (inner - IMAGE_PAGE_HORIZONTAL_CHROME - d.dialog_border_width * 2.0).max(0.0)
     }
 
-    /// The single row and control-column geometry every Image page row shares.
+    /// The single row geometry every Image page widget shares.
     ///
-    /// `row_width` is computed from the measured label+gap+control budget,
-    /// floored by `IMAGE_ROW_MIN_WIDTH`, and capped by the scrollable content
-    /// box so the row never paints outside the Image viewport. The control
-    /// column is budgeted after reserving space for the widest label: it keeps
-    /// the measured width when the union fits, shrinks to
-    /// `(row_width - max_label_width - IMAGE_ROW_GAP).max(0.0)` when the row is
-    /// capped, and falls back to a non-negative floor when the label itself is
-    /// longer than the row. Every state of the page (None, the widest option,
-    /// and `UsePicGo`) produces the same geometry, so label left edges and
-    /// control right edges coincide.
+    /// `row_width` is computed from the largest per-row
+    /// `label_width + IMAGE_ROW_GAP + desired_control_width` sum, floored by
+    /// `IMAGE_ROW_MIN_WIDTH`, and capped by the scrollable content box so the
+    /// rows never paint outside the Image viewport. Each row then resolves its
+    /// own control width from that shared row width: the paste-behavior dropdown
+    /// and PicGo URL input share the measured dropdown width, while the reveal
+    /// switches use `IMAGE_SWITCH_WIDTH`. Every state of the page (None, the
+    /// widest option, and `UsePicGo`) produces the same row width, so label
+    /// left edges and control right edges coincide.
     fn image_row_geometry(
-        label_widths: &[(&str, f32)],
-        control_width: f32,
+        row_specs: &[(&str, f32, f32)],
         window: &Window,
         theme: &Theme,
         font: &Font,
     ) -> ImageRowGeometry {
-        let max_label_width = label_widths
+        let row_specs = row_specs
             .iter()
-            .map(|(label, width)| {
-                if *width > 0.0 {
-                    *width
+            .map(|(label, measured_label_width, desired_control_width)| {
+                let label_width = if *measured_label_width > 0.0 {
+                    *measured_label_width
                 } else {
                     Self::text_advance_width(label, window, theme, font)
-                }
+                };
+                (label_width, *desired_control_width)
             })
-            .fold(0.0_f32, f32::max);
+            .collect::<Vec<_>>();
         let available_content_width = Self::panel_content_width(window, theme);
-        let row_width = (max_label_width + IMAGE_ROW_GAP + control_width)
-            .max(IMAGE_ROW_MIN_WIDTH)
+        let row_width = row_specs
+            .iter()
+            .map(|(label_width, desired_control_width)| {
+                label_width + IMAGE_ROW_GAP + desired_control_width
+            })
+            .fold(IMAGE_ROW_MIN_WIDTH, f32::max)
             .min(available_content_width);
-        let available_control = (row_width - max_label_width - IMAGE_ROW_GAP).max(0.0);
-        let floor = IMAGE_CONTROL_MIN_WIDTH.min(row_width * 0.5).max(0.0);
-        let control_width = control_width.min(available_control).max(floor);
+        let dropdown_label_width = row_specs
+            .iter()
+            .filter(|(_, desired_control_width)| {
+                (*desired_control_width - IMAGE_SWITCH_WIDTH).abs() >= f32::EPSILON
+            })
+            .map(|(label_width, _)| *label_width)
+            .fold(0.0_f32, f32::max);
+        let switch_label_width = row_specs
+            .iter()
+            .filter(|(_, desired_control_width)| {
+                (*desired_control_width - IMAGE_SWITCH_WIDTH).abs() < f32::EPSILON
+            })
+            .map(|(label_width, _)| *label_width)
+            .fold(0.0_f32, f32::max);
+        let dropdown_control_width = Self::image_row_control_width(
+            row_width,
+            dropdown_label_width,
+            row_specs
+                .iter()
+                .find_map(|(_, desired_control_width)| {
+                    if (*desired_control_width - IMAGE_SWITCH_WIDTH).abs() >= f32::EPSILON {
+                        Some(*desired_control_width)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(IMAGE_CONTROL_MIN_WIDTH),
+            IMAGE_CONTROL_MIN_WIDTH,
+        );
+        let switch_control_width = Self::image_row_control_width(
+            row_width,
+            switch_label_width,
+            IMAGE_SWITCH_WIDTH,
+            IMAGE_SWITCH_WIDTH,
+        );
         ImageRowGeometry {
             row_width,
-            control_width,
+            dropdown_control_width,
+            switch_control_width,
         }
+    }
+
+    fn image_row_control_width(
+        row_width: f32,
+        label_width: f32,
+        desired_control: f32,
+        floor: f32,
+    ) -> f32 {
+        let available = (row_width - label_width - IMAGE_ROW_GAP).max(0.0);
+        let floor = floor.min(row_width * 0.5).max(0.0);
+        desired_control.min(available).max(floor)
     }
 
     /// Shared row geometry for every Image page widget: a measured fixed-width
@@ -4290,13 +4339,14 @@ impl PreferencesWindow {
         on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
         theme: &Theme,
         geometry: ImageRowGeometry,
+        control_width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         Self::image_row(
             &format!("switch:{label}"),
             label,
             geometry,
-            IMAGE_SWITCH_WIDTH,
+            control_width,
             Self::switch_control(label, checked, on_click, cx),
             theme,
             &self.preference_row_children,
@@ -4610,17 +4660,32 @@ impl PreferencesWindow {
         let content = div().w_full().flex().flex_col().gap(px(14.0));
         let ui_font = Self::image_measure_font(cx);
         let current_option = Self::image_paste_behavior_label(self.image_paste_behavior, strings);
-        let control_width = Self::image_control_width(strings, theme, window, &ui_font);
-        let row_labels = [
-            strings.preferences_image_paste_behavior.as_str(),
-            strings.preferences_reveal_image_source_on_click.as_str(),
-            strings
-                .preferences_reveal_diagram_source_on_double_click
-                .as_str(),
-            strings.preferences_picgo_server_url.as_str(),
+        let dropdown_control_width = Self::image_control_width(strings, theme, window, &ui_font);
+        let row_specs = [
+            (
+                strings.preferences_image_paste_behavior.as_str(),
+                0.0_f32,
+                dropdown_control_width,
+            ),
+            (
+                strings.preferences_reveal_image_source_on_click.as_str(),
+                0.0_f32,
+                IMAGE_SWITCH_WIDTH,
+            ),
+            (
+                strings
+                    .preferences_reveal_diagram_source_on_double_click
+                    .as_str(),
+                0.0_f32,
+                IMAGE_SWITCH_WIDTH,
+            ),
+            (
+                strings.preferences_picgo_server_url.as_str(),
+                0.0_f32,
+                dropdown_control_width,
+            ),
         ];
-        let row_label_widths = row_labels.map(|label| (label, 0.0_f32));
-        let geometry = Self::image_row_geometry(&row_label_widths, control_width, window, theme, &ui_font);
+        let geometry = Self::image_row_geometry(&row_specs, window, theme, &ui_font);
         let weak = cx.entity().downgrade();
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
@@ -4632,7 +4697,7 @@ impl PreferencesWindow {
                     "image-picgo-url",
                     &strings.preferences_picgo_server_url,
                     geometry,
-                    geometry.control_width,
+                    geometry.dropdown_control_width,
                     self.picgo_server_input.clone(),
                     theme,
                     &self.preference_row_children,
@@ -4648,14 +4713,14 @@ impl PreferencesWindow {
                     "image-paste-behavior",
                     &strings.preferences_image_paste_behavior,
                     geometry,
-                    geometry.control_width,
+                    geometry.dropdown_control_width,
                     self.track_dropdown_trigger(
                         DropdownSlot::Image,
                         Self::sized_dropdown_button(
                             "preferences-image-dropdown",
                             current_option,
                             theme,
-                            geometry.control_width,
+                            geometry.dropdown_control_width,
                             Self::toggle_image_dropdown,
                             cx,
                         ),
@@ -4675,6 +4740,7 @@ impl PreferencesWindow {
                     |this, _, window, cx| this.toggle_reveal_image_source_on_click(window, cx),
                     theme,
                     geometry,
+                    geometry.switch_control_width,
                     cx,
                 ),
             ))
@@ -4690,6 +4756,7 @@ impl PreferencesWindow {
                     },
                     theme,
                     geometry,
+                    geometry.switch_control_width,
                     cx,
                 ),
             ));
