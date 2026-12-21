@@ -3945,9 +3945,10 @@ impl PreferencesWindow {
         let c = &theme.colors;
         let t = &theme.typography;
         let recorded = row_children.clone();
-        let key_for_label = format!("preference-row:{debug_key}:label");
-        let key_for_control = format!("preference-row:{debug_key}:control");
-        let key_for_record = format!("preference-row:{debug_key}");
+        let debug_key_owned = debug_key.to_string();
+        let key_for_label = format!("preference-row:{debug_key_owned}:label");
+        let key_for_control = format!("preference-row:{debug_key_owned}:control");
+        let key_for_record = format!("preference-row:{debug_key_owned}");
         let control_selector = key_for_control.clone();
         div()
             .w(px(width))
@@ -4059,15 +4060,13 @@ impl PreferencesWindow {
 
     /// The single row and control-column geometry every Image page row shares.
     ///
-    /// The row is measured from the tallest-localized label plus the gap plus
-    /// the widest measured dropdown trigger, floored at `IMAGE_ROW_MIN_WIDTH`
-    /// while the scroller's content box allows it, and capped at that content
-    /// width so the row and its children can never paint outside the scroll
-    /// viewport. The control column is the measured trigger clamped to a
-    /// sensible band and to the space the row can spare for it, so the label
-    /// column shrinks and the trigger elides instead of overflowing. Every
-    /// state of the page (None, the widest option, and `UsePicGo`) produces the
-    /// same geometry, so label left edges and control right edges coincide.
+    /// The row width is the larger of the label+gap+control measurement and
+    /// `IMAGE_ROW_MIN_WIDTH`, capped by the scrollable content box so the page
+    /// never paints outside its viewport. The control column starts from the
+    /// measured trigger width, but shrinks when needed so the label can keep
+    /// room; it never goes below zero. Every state of the page (None, the
+    /// widest option, and `UsePicGo`) produces the same geometry, so label left
+    /// edges and control right edges coincide.
     fn image_row_geometry(
         label_widths: &[(&str, f32)],
         control_width: f32,
@@ -4085,8 +4084,16 @@ impl PreferencesWindow {
             })
             .fold(0.0_f32, f32::max);
         let available_content_width = Self::panel_content_width(window, theme);
-        let row_width = available_content_width;
-        let control_width = control_width.min((row_width - max_label_width - IMAGE_ROW_GAP).max(0.0));
+        let row_width = (max_label_width + IMAGE_ROW_GAP + control_width)
+            .max(IMAGE_ROW_MIN_WIDTH)
+            .min(available_content_width);
+        let control_width = if control_width <= row_width {
+            control_width
+        } else {
+            control_width
+                .min((IMAGE_CONTROL_MIN_WIDTH).min(row_width * 0.5))
+                .max(0.0)
+        };
         ImageRowGeometry {
             row_width,
             control_width,
@@ -4111,9 +4118,12 @@ impl PreferencesWindow {
         let c = &theme.colors;
         let t = &theme.typography;
         let recorded = row_children.clone();
-        let key_for_label = format!("preference-row:{debug_key}:label");
-        let key_for_control = format!("preference-row:{debug_key}:control");
-        let key_for_record = format!("preference-row:{debug_key}");
+        let debug_key_owned = debug_key.to_string();
+        let key_for_label = format!("preference-row:{debug_key_owned}:label");
+        let key_for_control = format!("preference-row:{debug_key_owned}:control");
+        let key_for_record = format!("preference-row:{debug_key_owned}");
+        let label_text_key = format!("preference-row:{debug_key_owned}:label-text");
+        let control_inner_key = format!("preference-row:{debug_key_owned}:control-inner");
         let control_selector = key_for_control.clone();
         div()
             .w(px(row_width))
@@ -4130,7 +4140,29 @@ impl PreferencesWindow {
                     .text_color(c.dialog_body)
                     .truncate()
                     .debug_selector(move || key_for_label.clone())
-                    .child(SharedString::from(label.to_string())),
+                    .child(
+                        div()
+                            .debug_selector({
+                        let label_text_key = label_text_key.clone();
+                        move || label_text_key.clone()
+                    })
+                            .child(SharedString::from(label.to_string())),
+                    )
+                    .on_children_prepainted({
+                        let label_recorded = recorded.clone();
+                        move |child_bounds, _window, _cx| {
+                            let Some(text_bounds) = child_bounds.first().copied() else {
+                                return;
+                            };
+                            label_recorded.borrow_mut().insert(
+                                label_text_key.clone(),
+                                PreferenceRowChildren {
+                                    label: text_bounds,
+                                    control: text_bounds,
+                                },
+                            );
+                        }
+                    }),
             )
             .child(
                 div()
@@ -4138,7 +4170,23 @@ impl PreferencesWindow {
                     .w(px(control_width))
                     .min_w(px(0.0))
                     .debug_selector(move || control_selector.clone())
-                    .child(control),
+                    .child(control)
+                    .on_children_prepainted({
+                        let control_recorded = recorded.clone();
+                        let control_inner_key = control_inner_key.clone();
+                        move |child_bounds, _window, _cx| {
+                            let Some(inner_bounds) = child_bounds.first().copied() else {
+                                return;
+                            };
+                            control_recorded.borrow_mut().insert(
+                                control_inner_key.clone(),
+                                PreferenceRowChildren {
+                                    label: inner_bounds,
+                                    control: inner_bounds,
+                                },
+                            );
+                        }
+                    }),
             )
             .on_children_prepainted(move |child_bounds, _window, _cx| {
                 let (Some(label), Some(control)) =
