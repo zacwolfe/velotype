@@ -3981,15 +3981,20 @@ impl PreferencesWindow {
             })
     }
 
+    /// Returns the configured UI font used for image measurements.
+    fn image_measure_font(cx: &App) -> Font {
+        FontSettings::ui_font(cx)
+    }
+
     /// The intrinsic advance of a single line of text, shaped with the dialog
-    /// body font an Image row label or dropdown trigger value paints with.
+    /// body size an Image row label or dropdown trigger value paints with.
     ///
     /// The measurement shapes the string itself rather than trusting a line
     /// layout that may already have been truncated: a truncated layout caches
     /// the clipped width and stops answering intrinsic probes with the whole
     /// string, so the geometry would shrink to whatever the last frame happened
     /// to elide.
-    fn text_advance_width(text: &str, window: &Window, theme: &Theme) -> f32 {
+    fn text_advance_width(text: &str, window: &Window, theme: &Theme, font: &Font) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
@@ -3998,7 +4003,7 @@ impl PreferencesWindow {
             .to_pixels(window.rem_size());
         let run = TextRun {
             len: text.len(),
-            font: style.font(),
+            font: font.clone(),
             color: style.color,
             background_color: None,
             underline: None,
@@ -4019,8 +4024,8 @@ impl PreferencesWindow {
 
     /// Measured width of an Image row's trigger: its value text plus the
     /// horizontal padding, caret, inter-child gap, and border.
-    fn image_trigger_width_for(value: &str, theme: &Theme, window: &Window) -> f32 {
-        Self::text_advance_width(value, window, theme)
+    fn image_trigger_width_for(value: &str, theme: &Theme, window: &Window, font: &Font) -> f32 {
+        Self::text_advance_width(value, window, theme, font)
             + IMAGE_TRIGGER_PADDING_X * 2.0
             + IMAGE_TRIGGER_GAP
             + IMAGE_TRIGGER_CARET_WIDTH
@@ -4031,10 +4036,11 @@ impl PreferencesWindow {
         strings: &crate::i18n::I18nStrings,
         theme: &Theme,
         window: &Window,
+        font: &Font,
     ) -> f32 {
         let widest_option = Self::image_paste_option_labels(strings)
             .into_iter()
-            .map(|label| Self::image_trigger_width_for(&label, theme, window))
+            .map(|label| Self::image_trigger_width_for(&label, theme, window, font))
             .fold(0.0_f32, f32::max);
         widest_option.clamp(IMAGE_CONTROL_MIN_WIDTH, IMAGE_CONTROL_MAX_WIDTH)
     }
@@ -4073,6 +4079,7 @@ impl PreferencesWindow {
         control_width: f32,
         window: &Window,
         theme: &Theme,
+        font: &Font,
     ) -> ImageRowGeometry {
         let max_label_width = label_widths
             .iter()
@@ -4080,7 +4087,7 @@ impl PreferencesWindow {
                 if *width > 0.0 {
                     *width
                 } else {
-                    Self::text_advance_width(label, window, theme)
+                    Self::text_advance_width(label, window, theme, font)
                 }
             })
             .fold(0.0_f32, f32::max);
@@ -4563,8 +4570,9 @@ impl PreferencesWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let content = div().w_full().flex().flex_col().gap(px(14.0));
+        let ui_font = Self::image_measure_font(cx);
         let current_option = Self::image_paste_behavior_label(self.image_paste_behavior, strings);
-        let control_width = Self::image_control_width(strings, theme, window);
+        let control_width = Self::image_control_width(strings, theme, window, &ui_font);
         let row_labels = [
             strings.preferences_image_paste_behavior.as_str(),
             strings.preferences_reveal_image_source_on_click.as_str(),
@@ -4574,7 +4582,7 @@ impl PreferencesWindow {
             strings.preferences_picgo_server_url.as_str(),
         ];
         let row_label_widths = row_labels.map(|label| (label, 0.0_f32));
-        let geometry = Self::image_row_geometry(&row_label_widths, control_width, window, theme);
+        let geometry = Self::image_row_geometry(&row_label_widths, control_width, window, theme, &ui_font);
         let mut rows = div().flex().flex_col().items_center().gap(px(12.0));
         if self.image_paste_behavior == ImagePasteBehavior::UsePicGo {
             rows = rows.child(self.field_tab_target(
@@ -5890,7 +5898,7 @@ mod tests {
     };
     use crate::components::SaveDocument;
     use crate::config::VelotypeConfigDirs;
-    use crate::fonts::FontPreferences;
+    use crate::fonts::{FontPreferences, FontSettings};
     use crate::i18n::I18nManager;
     use crate::theme::{ThemeCatalogEntry, ThemeManager};
     use gpui::{AppContext, ClickEvent, Hsla, Keystroke, TestAppContext, WindowHandle, rgba};
@@ -9404,6 +9412,7 @@ mod tests {
     ) {
         init_preferences_test_app(cx);
         let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+        let ui_font = cx.update(|cx| FontSettings::ui_font(cx));
 
         for behavior in IMAGE_PASTE_OPTIONS {
             let window = open_image_page_with_size(
@@ -9469,6 +9478,7 @@ mod tests {
                             &option_label,
                             window,
                             &theme,
+                            &ui_font,
                         )
                     })
                     .expect("preferences window should be updateable");
@@ -9511,6 +9521,7 @@ mod tests {
                         &selected_label,
                         window,
                         &theme,
+                        &ui_font,
                     )
                 })
                 .expect("preferences window should be updateable");
@@ -9690,6 +9701,7 @@ mod tests {
     async fn preferences_image_row_child_bounds_stay_inside_their_widgets(cx: &mut TestAppContext) {
         init_preferences_test_app(cx);
         let theme = cx.update(|cx| cx.global::<ThemeManager>().current().clone());
+        let ui_font = cx.update(|cx| FontSettings::ui_font(cx));
 
         let assert_rows = |
             cx: &mut TestAppContext,
@@ -9779,6 +9791,7 @@ mod tests {
                         strings.preferences_picgo_server_url.as_str(),
                         window,
                         &theme,
+                        &ui_font,
                     )
                 })
                 .expect("preferences window should be updateable");
@@ -9790,6 +9803,7 @@ mod tests {
                             &option_label,
                             window,
                             &theme,
+                            &ui_font,
                         )
                     })
                     .expect("preferences window should be updateable");
@@ -9799,7 +9813,12 @@ mod tests {
             for ((key, row), (_, label, _)) in rows.iter().zip(row_specs.iter()) {
                 let advance = window
                     .update(cx, |_, window, _| {
-                        super::PreferencesWindow::text_advance_width(label, window, &theme)
+                        super::PreferencesWindow::text_advance_width(
+                            label,
+                            window,
+                            &theme,
+                            &ui_font,
+                        )
                     })
                     .expect("preferences window should be updateable");
                 assert!(
@@ -9834,6 +9853,7 @@ mod tests {
                                 &option_label,
                                 window,
                                 &theme,
+                                &ui_font,
                             )
                         })
                         .expect("preferences window should be updateable");
