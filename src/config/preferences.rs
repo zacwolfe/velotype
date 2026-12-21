@@ -4703,9 +4703,25 @@ impl PreferencesWindow {
             };
             return content.child(
                 div()
+                    .debug_selector(|| "preferences-image-picgo-status".to_string())
                     .text_size(px(theme.typography.dialog_body_size))
                     .text_color(theme.colors.dialog_muted)
-                    .child(status.clone()),
+                    .child(status.clone())
+                    .on_children_prepainted({
+                        let recorded = self.preference_row_children.clone();
+                        move |child_bounds, _window, _cx| {
+                            let Some(bounds) = child_bounds.first().copied() else {
+                                return;
+                            };
+                            recorded.borrow_mut().insert(
+                                "preference-row:image-picgo-status".to_string(),
+                                PreferenceRowChildren {
+                                    label: bounds,
+                                    control: bounds,
+                                },
+                            );
+                        }
+                    }),
             );
         }
         content
@@ -10231,6 +10247,7 @@ mod tests {
         let short_handle = short_window
             .read_with(cx, |view, _| view.page_scroll_handle("preferences-image-scroll"))
             .expect("preferences window should be readable");
+
         short_handle.set_offset(gpui::point(px(0.0), px(0.0)));
         redraw_preferences(cx, short_window);
 
@@ -10309,10 +10326,28 @@ mod tests {
             "{short_state} should have a positive max_offset for the last content, got {short_max_offset:?} with first row {short_first_row:?} and pane {short_pane_bounds:?}"
         );
 
-        short_handle.set_offset(gpui::point(px(0.0), short_max_offset.y));
+        let short_requested_bottom_offset = gpui::point(px(0.0), -short_max_offset.y);
+        short_handle.set_offset(short_requested_bottom_offset);
         redraw_preferences(cx, short_window);
+        let short_applied_bottom_offset = short_handle.offset();
+        assert!(
+            (short_applied_bottom_offset.y.as_f32() - short_requested_bottom_offset.y.as_f32()).abs() <= 0.5,
+            "{short_state}: requested scroll offset {short_requested_bottom_offset:?} but applied offset {short_applied_bottom_offset:?} after scrolling to the bottom"
+        );
 
         let short_rows_at_bottom = image_row_children(cx, short_window);
+        let short_picgo_status_bounds = image_row_child_bounds(
+            &short_rows_at_bottom,
+            "preference-row:image-picgo-status",
+            short_state,
+        );
+        assert!(
+            short_picgo_status_bounds.top().as_f32() >= short_pane_bounds.top().as_f32() - 0.5
+                && short_picgo_status_bounds.bottom().as_f32() <= short_pane_bounds.bottom().as_f32() + 0.5
+                && short_picgo_status_bounds.left().as_f32() >= short_pane_bounds.left().as_f32() - 0.5
+                && short_picgo_status_bounds.right().as_f32() <= short_pane_bounds.right().as_f32() + 0.5,
+            "{short_state}: preference-row:image-picgo-status bounds {short_picgo_status_bounds:?} should stay inside pane {short_pane_bounds:?}"
+        );
         let short_last_row = short_window
             .read_with(cx, |view, _| {
                 view.tab_stops
@@ -10332,8 +10367,14 @@ mod tests {
             "{short_state}: prefs-tab-image-reveal-diagram-source row frame {short_last_row:?} should stay inside pane {short_pane_bounds:?}"
         );
 
-        short_handle.set_offset(gpui::point(px(0.0), px(0.0)));
+        let short_requested_zero_offset = gpui::point(px(0.0), px(0.0));
+        short_handle.set_offset(short_requested_zero_offset);
         redraw_preferences(cx, short_window);
+        let short_applied_zero_offset = short_handle.offset();
+        assert!(
+            (short_applied_zero_offset.y.as_f32() - short_requested_zero_offset.y.as_f32()).abs() <= 0.5,
+            "{short_state}: requested scroll offset {short_requested_zero_offset:?} but applied offset {short_applied_zero_offset:?} after scrolling back to zero"
+        );
 
         let short_rows_at_zero = image_row_children(cx, short_window);
         let short_picgo_row = short_window
