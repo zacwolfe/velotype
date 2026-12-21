@@ -202,6 +202,12 @@ const DROPDOWN_ROW_GAP: f32 = 4.0;
 const DROPDOWN_PANEL_MARGIN: f32 = 8.0;
 /// Stable element id for the floating dropdown panel.
 const DROPDOWN_OVERLAY_ID: &str = "preferences-dropdown-overlay";
+/// Shared fixed width for preference switch and option rows. Wide enough to
+/// keep the longest localized label, a 16px gap, and the row's control on one
+/// line while still fitting inside the preferences panel viewport.
+const PREFERENCE_ROW_WIDTH: f32 = 300.0;
+/// Minimum space between a row's label and its right-aligned control.
+const PREFERENCE_ROW_GAP: f32 = 16.0;
 
 impl DropdownSlot {
     /// Index used for the trigger bounds array.
@@ -3870,6 +3876,32 @@ impl PreferencesWindow {
             .child(div().w_full().min_w(px(0.0)).child(control))
     }
 
+    /// Builds a fixed-width preference row with a left-aligned body label, a
+    /// minimum gap, and a right-aligned control that never shrinks or grows.
+    fn preference_row(
+        label: &str,
+        control: impl IntoElement,
+        theme: &Theme,
+        width: f32,
+    ) -> Div {
+        let c = &theme.colors;
+        let t = &theme.typography;
+        div()
+            .w(px(width))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(PREFERENCE_ROW_GAP))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .text_size(px(t.dialog_body_size))
+                    .text_color(c.dialog_body)
+                    .child(SharedString::from(label.to_string())),
+            )
+            .child(div().flex_shrink_0().child(control))
+    }
+
     /// Renders the draft startup document policy dropdown.
     fn switch_row(
         &self,
@@ -3879,26 +3911,63 @@ impl PreferencesWindow {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
+        Self::switch_row_with_width(label, checked, on_click, theme, cx, PREFERENCE_ROW_WIDTH)
+    }
+
+    /// Renders a switch row at an explicit fixed row width.
+    fn switch_row_with_width(
+        label: &str,
+        checked: bool,
+        on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        width: f32,
+    ) -> Div {
+        Self::preference_row(
+            label,
+            Switch::new(ElementId::Name(
+                format!("preferences-toggle-{}", label).into(),
+            ))
+            .checked(checked)
+            .on_click(cx.listener(on_click)),
+            theme,
+            width,
+        )
+    }
+
+    /// Renders the trigger button for a row-level dropdown without the
+    /// full-width stacking used by labeled fields. The button hugs its
+    /// localized value and never shrinks, so it right-aligns cleanly beside a
+    /// row label.
+    fn row_dropdown_button(
+        id: &'static str,
+        label: String,
+        theme: &Theme,
+        on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let c = &theme.colors;
+        let d = &theme.dimensions;
         let t = &theme.typography;
         div()
-            .w(px(280.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(t.dialog_body_size))
-                    .text_color(c.dialog_body)
-                    .child(SharedString::from(label.to_string())),
-            )
-            .child(
-                Switch::new(ElementId::Name(
-                    format!("preferences-toggle-{}", label).into(),
-                ))
-                .checked(checked)
-                .on_click(cx.listener(on_click)),
-            )
+            .gap(px(8.0))
+            .min_h(px(36.0))
+            .px(px(12.0))
+            .rounded(px(d.menu_item_radius))
+            .border(px(d.dialog_border_width))
+            .border_color(c.dialog_border)
+            .bg(c.dialog_secondary_button_bg)
+            .hover(|this| this.bg(c.dialog_secondary_button_hover))
+            .cursor_pointer()
+            .text_size(px(t.dialog_body_size))
+            .text_color(c.dialog_body)
+            .id(id)
+            .child(label)
+            .child("v")
+            .on_click(cx.listener(on_click))
     }
     fn render_startup_page(
         &self,
@@ -4173,6 +4242,9 @@ impl PreferencesWindow {
                         .child(status.clone()),
                 );
         }
+        // Every widget on this page shares the same label edge, gap, and
+        // right-aligned non-shrinking control column.
+        let row_width = PREFERENCE_ROW_WIDTH;
         content = content.child(
             div()
                 .flex()
@@ -4183,13 +4255,22 @@ impl PreferencesWindow {
                     "prefs-tab-image-paste-action",
                     window,
                     theme,
-                    self.track_dropdown_trigger(DropdownSlot::Image,
-                        Self::dropdown_button(
-                            "preferences-image-dropdown",
-                            Self::image_paste_behavior_label(self.image_paste_behavior, strings),
+                    self.track_dropdown_trigger(
+                        DropdownSlot::Image,
+                        Self::preference_row(
+                            &strings.preferences_image_paste_behavior,
+                            Self::row_dropdown_button(
+                                "preferences-image-dropdown",
+                                Self::image_paste_behavior_label(
+                                    self.image_paste_behavior,
+                                    strings,
+                                ),
+                                theme,
+                                Self::toggle_image_dropdown,
+                                cx,
+                            ),
                             theme,
-                            Self::toggle_image_dropdown,
-                            cx,
+                            row_width,
                         ),
                     ),
                 ))
@@ -4197,19 +4278,20 @@ impl PreferencesWindow {
                     "prefs-tab-image-reveal-on-click",
                     window,
                     theme,
-                    self.switch_row(
+                    Self::switch_row_with_width(
                         &strings.preferences_reveal_image_source_on_click,
                         self.reveal_image_source_on_click,
                         |this, _, window, cx| this.toggle_reveal_image_source_on_click(window, cx),
                         theme,
                         cx,
+                        row_width,
                     ),
                 ))
                 .child(self.tab_target(
                     "prefs-tab-image-reveal-diagram-source",
                     window,
                     theme,
-                    self.switch_row(
+                    Self::switch_row_with_width(
                         &strings.preferences_reveal_diagram_source_on_double_click,
                         self.reveal_diagram_source_on_double_click,
                         |this, _, window, cx| {
@@ -4217,6 +4299,7 @@ impl PreferencesWindow {
                         },
                         theme,
                         cx,
+                        row_width,
                     ),
                 )),
         );
@@ -4929,24 +5012,16 @@ impl PreferencesWindow {
                           checked: bool,
                           on_click: fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>),
                           cx: &mut Context<Self>| {
-            div()
-                .w(px(280.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(t.dialog_body_size))
-                        .text_color(c.dialog_body)
-                        .child(SharedString::from(label.to_string())),
-                )
-                .child(
-                    Switch::new(ElementId::Name(
-                        format!("preferences-toggle-{}", label).into(),
-                    ))
-                    .checked(checked)
-                    .on_click(cx.listener(on_click)),
-                )
+            Self::preference_row(
+                label,
+                Switch::new(ElementId::Name(
+                    format!("preferences-toggle-{}", label).into(),
+                ))
+                .checked(checked)
+                .on_click(cx.listener(on_click)),
+                theme,
+                PREFERENCE_ROW_WIDTH,
+            )
         };
 
         let items = div()
