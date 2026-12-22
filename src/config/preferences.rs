@@ -1714,6 +1714,9 @@ pub(crate) struct PreferencesWindow {
     recording_shortcut: Option<ShortcutCommand>,
     /// Localized invalid-key or conflict message for shortcut recording.
     shortcut_error: Option<String>,
+    /// Keystroke chip currently under the pointer, as `(row, key)` indices.
+    /// Drives the chip's remove control between hidden/inactive and clickable.
+    hovered_shortcut_chip: Option<(usize, usize)>,
     /// Draft visibility of the status bar.
     status_bar_enabled: bool,
     /// Draft visibility of word count.
@@ -2223,6 +2226,7 @@ impl PreferencesWindow {
             image_dropdown_open: false,
             recording_shortcut: None,
             shortcut_error: None,
+            hovered_shortcut_chip: None,
             status_bar_enabled: preferences.status_bar.enabled,
             status_bar_show_word_count: preferences.status_bar.show_word_count,
             status_bar_show_cursor_position: preferences.status_bar.show_cursor_position,
@@ -5249,6 +5253,7 @@ impl PreferencesWindow {
         id: &str,
         label: &str,
         theme: &Theme,
+        on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
         let c = &theme.colors;
         let d = &theme.dimensions;
@@ -5279,14 +5284,16 @@ impl PreferencesWindow {
                     .truncate()
                     .child(SharedString::from(label.to_string())),
             )
+            .on_hover(on_hover)
     }
 
-    /// Builds a chip's remove control. It stays transparent until its chip is
-    /// hovered, then fades in without changing the chip's layout.
+    /// Builds a chip's remove control. It stays laid out at all times so its
+    /// bounds can be measured; `hovered` only drives whether it is visible and
+    /// accepts clicks, so the reveal state is part of the rendered tree.
     fn shortcut_remove_button(
-        id: impl Into<ElementId>,
+        id: String,
         label: String,
-        chip_group: SharedString,
+        hovered: bool,
         theme: &Theme,
         on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -5302,10 +5309,10 @@ impl PreferencesWindow {
             .rounded(px(3.0))
             .text_size(px(10.0))
             .text_color(c.dialog_muted)
-            .opacity(0.0)
-            .group_hover(chip_group, move |style| style.opacity(1.0))
-            .cursor_pointer()
-            .on_click(cx.listener(on_click))
+            .opacity(if hovered { 1.0 } else { 0.0 })
+            .when(hovered, |button| {
+                button.cursor_pointer().on_click(cx.listener(on_click))
+            })
             .child(SharedString::from(label))
     }
 
@@ -5367,30 +5374,46 @@ impl PreferencesWindow {
         } else {
             for (key_index, key) in keys.iter().enumerate() {
                 let chip_id = format!("preferences-shortcut-chip-{index}-{key_index}");
-                let mut chip = self.shortcut_key_chip(&chip_id, key, theme);
-                if key_index < shortcut_remove_tab_limit() {
+                let remove_key = (index, key_index);
+                let chip = self.shortcut_key_chip(
+                    &chip_id,
+                    key,
+                    theme,
+                    cx.listener(move |this, hovered: &bool, _: &mut Window, cx| {
+                        let next = if *hovered { Some(remove_key) } else { None };
+                        // Leaving a chip only clears hover when this chip owns it,
+                        // so a stale un-hover of another chip cannot hide the
+                        // remove control of the chip still under the pointer.
+                        let owns = *hovered || this.hovered_shortcut_chip == Some(remove_key);
+                        if owns && this.hovered_shortcut_chip != next {
+                            this.hovered_shortcut_chip = next;
+                            cx.notify();
+                        }
+                    }),
+                );
+                let chip = if key_index < shortcut_remove_tab_limit() {
                     let remove_tab_key = shortcut_remove_tab_key(index, key_index);
-                    chip = chip.child(self.tab_target(
+                    let remove_id = format!("preferences-shortcut-remove-{index}-{key_index}");
+                    chip.child(self.tab_target(
                         &remove_tab_key,
                         window,
                         theme,
                         Self::shortcut_remove_button(
-                            ("preferences-shortcut-remove", index * 64 + key_index),
+                            remove_id,
                             strings.preferences_shortcut_remove.clone(),
-                            SharedString::from(format!("shortcut-chip-{chip_id}")),
+                            self.hovered_shortcut_chip == Some(remove_key),
                             theme,
-                            {
-                                let command = command;
-                                move |this, event, window, cx| {
-                                    this.remove_shortcut_chip(
-                                        command, index, key_index, event, window, cx,
-                                    )
-                                }
+                            move |this, event, window, cx| {
+                                this.remove_shortcut_chip(
+                                    command, index, key_index, event, window, cx,
+                                )
                             },
                             cx,
                         ),
-                    ));
-                }
+                    ))
+                } else {
+                    chip
+                };
                 chips = chips.child(chip);
             }
         }
