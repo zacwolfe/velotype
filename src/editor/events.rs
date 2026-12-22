@@ -1675,14 +1675,25 @@ impl Editor {
         self.set_vertical_scroll_offset(px(0.0), cx);
     }
 
-    /// Resolve the editable endpoint before changing focus. A table's visible
-    /// block is only a container; its offsets are not cell offsets.
+    /// Returns `true` when a trailing `BlockKind::Table` is edited as a
+    /// rendered grid rather than raw Markdown on the container block.
+    fn table_tail_is_rendered_grid(&self, cx: &App) -> bool {
+        self.view_mode != super::ViewMode::Source
+            && !crate::config::EditorSettings::edit_tables_as_markdown(cx)
+    }
+
+    /// Resolve the editable endpoint before changing focus. In rendered grid
+    /// mode a table's visible block is only a container; its offsets are not
+    /// cell offsets. In Source view or with `edit_tables_as_markdown` enabled
+    /// the container block itself is the editable target.
     fn document_end_caret_target(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(Entity<super::Block>, usize)> {
         let tail = self.document.visible_blocks().last()?.entity.clone();
-        let target = if tail.read(cx).kind() == BlockKind::Table {
+        let target = if tail.read(cx).kind() == BlockKind::Table
+            && self.table_tail_is_rendered_grid(cx)
+        {
             if tail.read(cx).table_runtime.is_none() {
                 self.rebuild_table_runtimes(cx);
             }
@@ -1711,16 +1722,27 @@ impl Editor {
         // below clears the queued scroll-into-view pass.
         if let Some((entity, len)) = self.document_end_caret_target(cx) {
             self.clear_cross_block_selection(cx);
-            if let Some(binding) = self.table_cell_binding(entity.entity_id()) {
-                self.focus_table_cell_position(&binding.table_block, binding.position, cx);
-            } else {
-                self.focus_block(entity.entity_id());
-            }
-            Self::reset_block_cursor(&entity, len, cx);
+            let (focused_entity, focused_len) =
+                if let Some(binding) = self.table_cell_binding(entity.entity_id()) {
+                    if self.focus_table_cell_position(&binding.table_block, binding.position, cx) {
+                        (entity, len)
+                    } else {
+                        let table_block = binding.table_block.clone();
+                        let table_len = table_block.read(cx).visible_len();
+                        self.focus_block(table_block.entity_id());
+                        (table_block, table_len)
+                    }
+                } else {
+                    self.focus_block(entity.entity_id());
+                    (entity, len)
+                };
+            Self::reset_block_cursor(&focused_entity, focused_len, cx);
             // Keep follow_caret_movement() from re-arming caret recentering on
             // the next frame: record the jump target as the new baseline so the
             // explicit bottom jump stays authoritative.
-            if self.last_caret_position.as_ref() != Some(&(entity.entity_id(), len..len)) {
+            if self.last_caret_position.as_ref()
+                != Some(&(focused_entity.entity_id(), focused_len..focused_len))
+            {
                 self.suppress_caret_scroll_follow = true;
             }
         }
@@ -4445,6 +4467,63 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[gpui::test]
+    async fn jump_to_bottom_targets_table_container_in_markdown_and_source_modes(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let markdown = "first paragraph\n\n| h1 | h2 |\n| --- | --- |\n| r1c1 | r1c2 |".to_string();
+        let editor = cx.new(|cx| Editor::from_markdown(cx, markdown, None));
+
+        // Rendered view with edit_tables_as_markdown enabled.
+        cx.update(|window, cx| {
+            crate::config::EditorSettings::set_edit_tables_as_markdown(cx, true);
+            editor.update(cx, |editor, cx| {
+                let first = editor.document.visible_blocks().first().unwrap().entity.clone();
+                let table = editor.document.visible_blocks().last().unwrap().entity.clone();
+                let table_len = table.read(cx).visible_len();
+                let cell = table
+                    .read(cx)
+                    .table_runtime
+                    .as_ref()
+                    .unwrap()
+                    .rows[0][1]
+                    .clone();
+                let cell_range_before = cell.read(cx).selected_range.clone();
+
+                editor.focus_block(first.entity_id());
+                let (resolved, resolved_len) = editor.document_end_caret_target(cx).unwrap();
+                assert_eq!(resolved.entity_id(), table.entity_id());
+                assert_eq!(resolved_len, table_len);
+
+                editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
+                assert_eq!(editor.active_entity_id, Some(table.entity_id()));
+                assert_eq!(table.read(cx).selected_range, table_len..table_len);
+                assert_eq!(cell.read(cx).selected_range, cell_range_before);
+            });
+            crate::config::EditorSettings::set_edit_tables_as_markdown(cx, false);
+        });
+
+        // Source view with edit_tables_as_markdown disabled.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.view_mode = crate::editor::ViewMode::Source;
+                let first = editor.document.visible_blocks().first().unwrap().entity.clone();
+                let table = editor.document.visible_blocks().last().unwrap().entity.clone();
+                let table_len = table.read(cx).visible_len();
+
+                editor.focus_block(first.entity_id());
+                let (resolved, resolved_len) = editor.document_end_caret_target(cx).unwrap();
+                assert_eq!(resolved.entity_id(), table.entity_id());
+                assert_eq!(resolved_len, table_len);
+
+                editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
+                assert_eq!(editor.active_entity_id, Some(table.entity_id()));
+                assert_eq!(table.read(cx).selected_range, table_len..table_len);
+            });
+        });
     }
 
     #[gpui::test]
