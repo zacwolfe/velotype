@@ -225,6 +225,10 @@ const IMAGE_TRIGGER_CARET_WIDTH: f32 = 10.0;
 /// Horizontal scrollbar gutter the page scroller reserves with `pr(px(4.0))`.
 /// `scroll_region` applies it on top of the page column's own padding.
 const IMAGE_PAGE_HORIZONTAL_CHROME: f32 = 4.0;
+/// Debug-selector prefix for a shortcut chip's remove control. The suffix is
+/// `on` while the chip hovers and `off` while it is hidden and inactive, so
+/// tests can assert the hover gate through the painted tree.
+const SHORTCUT_REMOVE_DEBUG_PREFIX: &str = "shortcut-remove-state:";
 
 /// Shared Image-row geometry: one fixed row width for every row, with the
 /// paste-behavior dropdown, the PicGo URL input, and the reveal switches each
@@ -5252,6 +5256,7 @@ impl PreferencesWindow {
         &self,
         id: &str,
         debug_selector: String,
+        label_selector: String,
         label: &str,
         theme: &Theme,
         on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -5284,6 +5289,7 @@ impl PreferencesWindow {
                     .min_w(px(0.0))
                     .flex_1()
                     .truncate()
+                    .debug_selector(move || label_selector.clone())
                     .child(SharedString::from(label.to_string())),
             )
             .on_hover(on_hover)
@@ -5302,20 +5308,27 @@ impl PreferencesWindow {
     ) -> impl IntoElement {
         let c = &theme.colors;
         div()
-            .id(id)
-            .flex()
-            .flex_shrink_0()
-            .size(px(14.0))
-            .items_center()
-            .justify_center()
-            .rounded(px(3.0))
-            .text_size(px(10.0))
-            .text_color(c.dialog_muted)
-            .opacity(if hovered { 1.0 } else { 0.0 })
-            .when(hovered, |button| {
-                button.cursor_pointer().on_click(cx.listener(on_click))
+            .child(
+                div()
+                    .id(id.clone())
+                    .debug_selector(move || id.clone())
+                    .flex()
+                    .flex_shrink_0()
+                    .size(px(14.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.0))
+                    .text_size(px(10.0))
+                    .text_color(c.dialog_muted)
+                    .opacity(if hovered { 1.0 } else { 0.0 })
+                    .when(hovered, |button| {
+                        button.cursor_pointer().on_click(cx.listener(on_click))
+                    })
+                    .child(SharedString::from(label)),
+            )
+            .debug_selector(move || {
+                format!("{SHORTCUT_REMOVE_DEBUG_PREFIX}{}", if hovered { "on" } else { "off" })
             })
-            .child(SharedString::from(label))
     }
 
     /// Builds a shortcut row's record or reset button.
@@ -5380,6 +5393,7 @@ impl PreferencesWindow {
                 let chip = self.shortcut_key_chip(
                     &chip_id,
                     format!("shortcut-chip:{index}:{key_index}"),
+                    format!("shortcut-label:{index}:{key_index}"),
                     key,
                     theme,
                     cx.listener(move |this, hovered: &bool, _: &mut Window, cx| {
@@ -5424,6 +5438,7 @@ impl PreferencesWindow {
         let record_key = format!("prefs-tab-shortcut-{index}-record");
         let reset_key = format!("prefs-tab-shortcut-{index}-reset");
         div()
+            .debug_selector(move || format!("shortcut-row:{index}"))
             .w_full()
             .min_h(px(42.0))
             .px(px(10.0))
@@ -6292,7 +6307,7 @@ mod tests {
         ScrollRegion, SearchPreferences, StartupOpenPreference, StatusBarPreferences,
         WorkspacePreferences, bind_preferences_keys,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
-        shortcut_remove_tab_limit,
+        shortcut_remove_tab_limit, SHORTCUT_REMOVE_DEBUG_PREFIX,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs, dropdown_panel_placement, focus_ring_color,
         nav_border_color, page_scroll_id, reveal_scroll_offset, DROPDOWN_PANEL_GAP, Bounds,
@@ -6303,7 +6318,7 @@ mod tests {
     use crate::fonts::{FontPreferences, FontSettings};
     use crate::i18n::I18nManager;
     use crate::theme::{ThemeCatalogEntry, ThemeManager};
-    use gpui::{AppContext, ClickEvent, Hsla, Keystroke, TestAppContext, WindowHandle, rgba};
+    use gpui::{AppContext, ClickEvent, Hsla, Keystroke, Modifiers, TestAppContext, WindowHandle, rgba};
     use std::collections::BTreeMap;
 
     fn redraw_preferences(cx: &mut TestAppContext, window: WindowHandle<PreferencesWindow>) {
@@ -12435,17 +12450,78 @@ mod tests {
         visual.debug_bounds(selector).is_some()
     }
 
+    /// Window-space bounds of a painted debug selector in the rendered frame.
+    fn selector_bounds(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        selector: &'static str,
+    ) -> Option<Bounds<Pixels>> {
+        let any: gpui::AnyWindowHandle = window.into();
+        let mut visual = gpui::VisualTestContext::from_window(any, cx);
+        visual.debug_bounds(selector)
+    }
+
+    /// Whether a shortcut chip's remove control is painted in its revealed
+    /// state, queried through the `on`/`off` debug selectors the button paints.
+    fn shortcut_remove_state_selector(revealed: bool) -> &'static str {
+        Box::leak(
+            format!(
+                "{SHORTCUT_REMOVE_DEBUG_PREFIX}{}",
+                if revealed { "on" } else { "off" }
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    /// Debug-selector id of one rendered chip's keystroke label.
+    fn shortcut_label_selector(row: usize, key_index: usize) -> &'static str {
+        Box::leak(format!("shortcut-label:{row}:{key_index}").into_boxed_str())
+    }
+
+    /// Debug-selector id of one rendered chip's remove control.
+    fn shortcut_remove_selector(row: usize, key_index: usize) -> &'static str {
+        Box::leak(format!("preferences-shortcut-remove-{row}-{key_index}").into_boxed_str())
+    }
+
     /// Opens the preferences window and walks to the shortcuts page, leaving
     /// the draft config untouched so each test starts from platform defaults.
     fn open_shortcuts_page(cx: &mut TestAppContext) -> WindowHandle<PreferencesWindow> {
+        open_shortcuts_page_with_size(cx, gpui::size(px(720.0), px(480.0)))
+    }
+
+    /// Opens the preferences window at `window_size` and walks to the shortcuts page.
+    fn open_shortcuts_page_with_size(
+        cx: &mut TestAppContext,
+        window_size: Size<Pixels>,
+    ) -> WindowHandle<PreferencesWindow> {
         init_preferences_test_app(cx);
         let window = cx.update(|cx| {
-            open_preferences_window_with_state(
-                cx,
-                AppPreferences::default(),
-                default_theme_options(),
-                "Preferences".into(),
-            )
+            let bounds = Bounds::centered(None, window_size, cx);
+            let window_title = gpui::SharedString::from("Velotype - Preferences");
+            let handle = cx
+                .open_window(
+                    crate::window_chrome::velotype_window_options(window_title, bounds),
+                    move |_window, cx| {
+                        cx.new(|cx| {
+                            PreferencesWindow::new(
+                                AppPreferences::default(),
+                                default_theme_options(),
+                                cx,
+                            )
+                        })
+                    },
+                )
+                .expect("preferences window should open");
+            handle
+                .update(cx, |preferences, window, cx| {
+                    crate::ime::install_window_input_filter(window);
+                    window.activate_window();
+                    preferences.focus_handle.focus(window, cx);
+                })
+                .expect("newly opened preferences window should be updateable");
+            bind_preferences_keys(cx);
+            crate::components::single_line_input::install_keybindings(cx);
+            handle
         });
         cx.run_until_parked();
         redraw_preferences(cx, window);
@@ -12471,6 +12547,279 @@ mod tests {
         );
         redraw_preferences(cx, window);
         window
+    }
+
+    /// Opens the preferences window in a viewport large enough that a whole
+    /// shortcut row - its label, chips, and record/reset buttons - fits inside
+    /// the window, so pointer events at the chip's center can reach it.
+    fn open_shortcuts_page_roomy(
+        cx: &mut TestAppContext,
+    ) -> WindowHandle<PreferencesWindow> {
+        open_shortcuts_page_with_size(cx, gpui::size(px(1280.0), px(900.0)))
+    }
+
+    /// Scrolls the shortcuts page so `row`'s painted frame sits inside the page
+    /// viewport, and asserts the row's painted bounds fall inside the window.
+    ///
+    /// The shortcut rows sit far down the scrolling page, so a pointer event at
+    /// their raw page coordinates never reaches the chip. This drives the page's
+    /// own `reveal_tab` (the same path keyboard focus uses) until the row is
+    /// scrolled into the viewport, then returns the row's bounds.
+    fn reveal_shortcut_row(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        row: usize,
+    ) -> Bounds<Pixels> {
+        let row_key = format!("prefs-tab-shortcut-{row}-record");
+        window
+            .update(cx, |view, _window, _cx| view.reveal_tab(&row_key))
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        window
+            .read_with(cx, |view, _| view.tab_stops.borrow().get(&row_key).map(|stop| stop.bounds))
+            .expect("preferences window should be readable")
+            .unwrap_or_else(|| panic!("{row_key} should paint a tab stop"))
+    }
+
+    /// The window-local viewport that pointer events are dispatched in:
+    /// origin `(0, 0)` and the window's content size.
+    fn preferences_window_bounds(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+    ) -> Bounds<Pixels> {
+        window
+            .update(cx, |_, window, _| {
+                Bounds::new(Point::default(), window.viewport_size())
+            })
+            .expect("preferences window should be updateable")
+    }
+
+    /// Bounds of a painted selector, asserting it lies inside the window bounds so
+    /// pointer events at its center can actually reach it.
+    fn visible_selector_bounds(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        window_bounds: Bounds<Pixels>,
+        selector: &'static str,
+        subject: &str,
+    ) -> Bounds<Pixels> {
+        let bounds = selector_bounds(cx, window, selector)
+            .unwrap_or_else(|| panic!("{subject} {selector} should be laid out and painted"));
+        assert!(
+            bounds.left() >= window_bounds.left()
+                && bounds.right() <= window_bounds.right()
+                && bounds.top() >= window_bounds.top()
+                && bounds.bottom() <= window_bounds.bottom(),
+            "{subject} {selector} bounds {bounds:?} should lie inside window bounds {window_bounds:?}"
+        );
+        bounds
+    }
+
+    /// Debug-selector id of one rendered shortcut row's frame.
+    fn shortcut_row_selector(row: usize) -> &'static str {
+        Box::leak(format!("shortcut-row:{row}").into_boxed_str())
+    }
+
+    /// Bounds of a shortcut row's painted frame, asserting it lies inside the
+    /// window viewport so a pointer event at the chip's center can reach it.
+    fn shortcut_row_bounds(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        row: usize,
+        window_bounds: Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        let selector = shortcut_row_selector(row);
+        let bounds = selector_bounds(cx, window, selector)
+            .unwrap_or_else(|| panic!("shortcut row {row} ({selector}) should be laid out and painted"));
+        assert!(
+            bounds.left() >= window_bounds.left()
+                && bounds.right() <= window_bounds.right()
+                && bounds.top() >= window_bounds.top()
+                && bounds.bottom() <= window_bounds.bottom(),
+            "shortcut row {row} bounds {bounds:?} should lie inside window bounds {window_bounds:?}"
+        );
+        bounds
+    }
+
+    /// Whether `row`'s keystroke chip currently owns the hovered-chip state.
+    fn shortcut_chip_hovered(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+    ) -> Option<(usize, usize)> {
+        window
+            .read_with(cx, |view, _| view.hovered_shortcut_chip)
+            .expect("preferences window should be readable")
+    }
+
+    /// A point inside the window but outside `bounds`.
+    fn point_outside_window(window_bounds: Bounds<Pixels>) -> Point<Pixels> {
+        gpui::point(window_bounds.right() - px(2.0), window_bounds.bottom() - px(2.0))
+    }
+
+    /// Hover gating: the chip's remove control is hidden and inactive until the
+    /// pointer reaches the chip, then becomes clickable, then hides again when the
+    /// pointer leaves.
+    #[gpui::test]
+    async fn shortcut_chip_hover_gates_remove_control(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let _revealed_row_bounds = reveal_shortcut_row(cx, window, row);
+
+        let window_bounds = preferences_window_bounds(cx, window);
+        let _row_bounds = shortcut_row_bounds(cx, window, row, window_bounds);
+        let chip_selector = shortcut_chip_selector(row, 0);
+        let chip_bounds = visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        let remove_selector = shortcut_remove_selector(row, 0);
+        let remove_bounds =
+            visible_selector_bounds(cx, window, window_bounds, remove_selector, "remove control");
+        assert!(
+            remove_bounds.left() >= chip_bounds.left()
+                && remove_bounds.right() <= chip_bounds.right()
+                && remove_bounds.top() >= chip_bounds.top()
+                && remove_bounds.bottom() <= chip_bounds.bottom(),
+            "remove control {remove_bounds:?} should be laid out inside chip {chip_bounds:?}"
+        );
+
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "no chip should own hover before the pointer enters one"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "the remove control should be painted hidden/inactive before hover"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no remove control should be clickable before hover"
+        );
+
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let chip_center = chip_bounds.center();
+        visual.simulate_mouse_move(chip_center, None, Modifiers::none());
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, 0)),
+            "hovering chip {chip_selector} at {chip_center:?} should make it the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the remove control should be painted visible/clickable while the chip hovers"
+        );
+
+        let away = point_outside_window(window_bounds);
+        visual.simulate_mouse_move(away, None, Modifiers::none());
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "leaving the chip to {away:?} should clear the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "the remove control should return to hidden/inactive after the pointer leaves"
+        );
+    }
+
+    /// Chip children: the keystroke label and the remove control both stay inside
+    /// the chip, separated by a positive gap, and the chip stays inside its row.
+    #[gpui::test]
+    async fn shortcut_chip_hover_children_fit_inside_chip(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let _revealed_row_bounds = reveal_shortcut_row(cx, window, row);
+
+        let window_bounds = preferences_window_bounds(cx, window);
+        let row_bounds = shortcut_row_bounds(cx, window, row, window_bounds);
+        let chip_selector = shortcut_chip_selector(row, 0);
+        let chip_bounds = visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        let remove_selector = shortcut_remove_selector(row, 0);
+        let remove_bounds =
+            visible_selector_bounds(cx, window, window_bounds, remove_selector, "remove control");
+        let label_bounds = visible_selector_bounds(
+            cx,
+            window,
+            window_bounds,
+            shortcut_label_selector(row, 0),
+            "chip label",
+        );
+
+        for (name, bounds) in [("chip label", label_bounds), ("remove control", remove_bounds)] {
+            assert!(
+                bounds.left() >= chip_bounds.left()
+                    && bounds.right() <= chip_bounds.right()
+                    && bounds.top() >= chip_bounds.top()
+                    && bounds.bottom() <= chip_bounds.bottom(),
+                "{name} bounds {bounds:?} should lie inside chip bounds {chip_bounds:?}"
+            );
+        }
+        assert!(
+            remove_bounds.left() - label_bounds.right() >= px(1.0),
+            "remove control left edge {:?} should sit a positive gap past the label right edge {:?} (no overlap)",
+            remove_bounds.left(),
+            label_bounds.right()
+        );
+        assert!(
+            chip_bounds.left() >= row_bounds.left() && chip_bounds.right() <= row_bounds.right(),
+            "chip bounds {chip_bounds:?} should lie inside row bounds {row_bounds:?}"
+        );
+    }
+
+    /// A command with several assigned keys: every chip and every chip child stays
+    /// inside the row's horizontal extent (no overflow past the row).
+    #[gpui::test]
+    async fn shortcut_chip_hover_multiple_keys_stay_inside_row(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let keys = draft_shortcut_keys(cx, window, command);
+        assert!(
+            keys.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+        let row = shortcut_row_index(command);
+        let _revealed_row_bounds = reveal_shortcut_row(cx, window, row);
+
+        let window_bounds = preferences_window_bounds(cx, window);
+        let row_bounds = shortcut_row_bounds(cx, window, row, window_bounds);
+        for key_index in 0..keys.len() {
+            let chip_selector = shortcut_chip_selector(row, key_index);
+            let chip_bounds =
+                visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+            let remove_selector = shortcut_remove_selector(row, key_index);
+            let remove_bounds = visible_selector_bounds(
+                cx,
+                window,
+                window_bounds,
+                remove_selector,
+                "remove control",
+            );
+            let label_bounds = visible_selector_bounds(
+                cx,
+                window,
+                window_bounds,
+                shortcut_label_selector(row, key_index),
+                "chip label",
+            );
+            for (name, bounds) in [
+                ("chip", chip_bounds),
+                ("chip label", label_bounds),
+                ("remove control", remove_bounds),
+            ] {
+                assert!(
+                    bounds.left() >= row_bounds.left() && bounds.right() <= row_bounds.right(),
+                    "key {key_index}: {name} bounds {bounds:?} should stay inside row bounds {row_bounds:?}"
+                );
+            }
+        }
     }
 
     /// Resolves one command's keys against the window's draft config.
