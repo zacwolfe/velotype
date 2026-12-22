@@ -2863,7 +2863,7 @@ impl PreferencesWindow {
         if let Some(rest) = key.strip_prefix("prefs-tab-shortcut-") {
             if let Some((index_str, action)) = rest.rsplit_once('-') {
                 if let Ok(index) = index_str.parse::<usize>() {
-                    if let Some(definition) = shortcut_definitions().get(index) {
+                    if let Some(definition) = Self::ordered_shortcut_definitions().get(index) {
                         let command = definition.command;
                         match action {
                             "record" => {
@@ -2882,7 +2882,7 @@ impl PreferencesWindow {
                         index_str.parse::<usize>(),
                         key_index_str.parse::<usize>(),
                     ) {
-                        if let Some(definition) = shortcut_definitions().get(index) {
+                        if let Some(definition) = Self::ordered_shortcut_definitions().get(index) {
                             let command = definition.command;
                             if self.remove_shortcut_key_at(command, key_index, window, cx) {
                                 return true;
@@ -5601,6 +5601,31 @@ impl PreferencesWindow {
                         ),
                     ),
             )
+    }
+
+    /// The shortcut catalog in the exact order the shortcuts page renders its
+    /// rows: grouped by category, in category order. Row indices painted by
+    /// `render_shortcuts_page` (and named by `shortcut-row:{index}`,
+    /// `prefs-tab-shortcut-{index}-*`) index into this list.
+    fn ordered_shortcut_definitions() -> Vec<ShortcutDefinition> {
+        const CATEGORY_ORDER: [ShortcutCategory; 6] = [
+            ShortcutCategory::File,
+            ShortcutCategory::Edit,
+            ShortcutCategory::Navigation,
+            ShortcutCategory::Formatting,
+            ShortcutCategory::Block,
+            ShortcutCategory::Other,
+        ];
+        let definitions = shortcut_definitions();
+        CATEGORY_ORDER
+            .iter()
+            .flat_map(|category| {
+                definitions
+                    .iter()
+                    .copied()
+                    .filter(move |definition| definition.category == *category)
+            })
+            .collect()
     }
 
     /// Renders categorized shortcut rows and the current validation error.
@@ -15100,5 +15125,546 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Reads the command currently armed for key capture.
+    fn armed_recording_command(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+    ) -> Option<crate::components::ShortcutCommand> {
+        window
+            .read_with(cx, |view, _| view.recording_shortcut)
+            .expect("preferences window should be readable")
+    }
+
+    /// Reads the current shortcut validation error, if any.
+    fn shortcut_error_message(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+    ) -> Option<String> {
+        window
+            .read_with(cx, |view, _| view.shortcut_error.clone())
+            .expect("preferences window should be readable")
+    }
+
+    /// The localized English label for a shortcut command.
+    fn english_shortcut_command_label(command: crate::components::ShortcutCommand) -> String {
+        let strings = crate::i18n::I18nStrings::en_us();
+        PreferencesWindow::shortcut_command_label(command, &strings)
+    }
+
+    /// Arms `command` for recording through the production Record click handler
+    /// (a real pointer hover + click on the row's Record button).
+    fn arm_record_by_click(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        command: crate::components::ShortcutCommand,
+        row: usize,
+    ) {
+        let window_bounds = preferences_window_bounds(cx, window);
+        let selector = shortcut_record_button_selector(row);
+        click_visible_selector(cx, window, window_bounds, selector, "record button");
+        assert_eq!(
+            armed_recording_command(cx, window),
+            Some(command),
+            "clicking the row's Record button should arm recording for {command:?}"
+        );
+    }
+
+    /// A Reset on a *different* command must end the armed recording state
+    /// everywhere, so the next valid keystroke does not silently bind to the
+    /// command that was being recorded.
+    #[gpui::test]
+    async fn shortcut_gate2_reset_clears_other_command_recording(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let a = ShortcutCommand::SaveDocument;
+        let b = ShortcutCommand::OpenPreferences;
+        let a_row = shortcut_row_index(a);
+        let b_row = shortcut_row_index(b);
+        let a_keys_before = draft_shortcut_keys(cx, window, a);
+        let b_keys_before = draft_shortcut_keys(cx, window, b);
+
+        let _a_row_bounds = reveal_shortcut_row(cx, window, a_row);
+        arm_record_by_click(cx, window, a, a_row);
+
+        // Reset a different command (B) through the production handler.
+        let _b_row_bounds = reveal_shortcut_row(cx, window, b_row);
+        window
+            .update(cx, |view, window, cx| {
+                view.reset_shortcut(b, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            armed_recording_command(cx, window),
+            None,
+            "reset on another command must clear the armed recording state"
+        );
+
+        // A valid, non-conflicting keystroke must no longer be captured.
+        const NEXT_KEY: &str = "ctrl-alt-z";
+        assert!(
+            !a_keys_before.iter().any(|key| key == NEXT_KEY)
+                && !b_keys_before.iter().any(|key| key == NEXT_KEY),
+            "the test keystroke {NEXT_KEY} must not already be bound"
+        );
+        cx.dispatch_keystroke(window.into(), Keystroke::parse(NEXT_KEY).unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, a),
+            a_keys_before,
+            "after the cross-command reset, {NEXT_KEY} must not be appended to the previously armed command"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, b),
+            b_keys_before,
+            "the reset command keeps its own defaults"
+        );
+        assert_eq!(
+            shortcut_error_message(cx, window),
+            None,
+            "the stray keystroke must not surface a shortcut validation error"
+        );
+    }
+
+    /// While a row is armed for recording, its existing chips and their remove
+    /// controls stay rendered and laid out, and a real pointer click on a
+    /// revealed remove control still removes exactly that keystroke.
+    #[gpui::test]
+    async fn shortcut_gate2_recording_keeps_and_removes_chips(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let before = draft_shortcut_keys(cx, window, command);
+        assert!(
+            before.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        arm_record_by_click(cx, window, command, row);
+        redraw_preferences(cx, window);
+
+        // Every existing chip and its remove control stays rendered and laid out
+        // with non-zero bounds inside the row's horizontal extent while recording.
+        let window_bounds = preferences_window_bounds(cx, window);
+        let row_bounds = shortcut_row_bounds(cx, window, row, window_bounds);
+        for key_index in 0..before.len() {
+            let chip_selector = shortcut_chip_selector(row, key_index);
+            let chip_bounds = selector_bounds(cx, window, chip_selector)
+                .unwrap_or_else(|| panic!("chip {chip_selector} should be laid out while recording"));
+            assert!(
+                chip_bounds.size.width > px(0.0) && chip_bounds.size.height > px(0.0),
+                "chip {chip_selector} bounds {chip_bounds:?} should be non-zero while recording"
+            );
+            assert!(
+                chip_bounds.left() >= row_bounds.left() && chip_bounds.right() <= row_bounds.right(),
+                "chip {chip_selector} bounds {chip_bounds:?} should stay inside the row {row_bounds:?}"
+            );
+            let remove_selector = shortcut_remove_selector(row, key_index);
+            let remove_bounds = selector_bounds(cx, window, remove_selector).unwrap_or_else(|| {
+                panic!("remove control {remove_selector} should be laid out while recording")
+            });
+            assert!(
+                remove_bounds.size.width > px(0.0) && remove_bounds.size.height > px(0.0),
+                "remove control {remove_selector} bounds {remove_bounds:?} should be non-zero while recording"
+            );
+            assert!(
+                remove_bounds.left() >= row_bounds.left()
+                    && remove_bounds.right() <= row_bounds.right(),
+                "remove control {remove_selector} bounds {remove_bounds:?} should stay inside the row {row_bounds:?}"
+            );
+        }
+        assert_eq!(
+            rendered_chip_count(cx, window, row),
+            before.len(),
+            "arming recording must not add an addressable chip for the prompt slot"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_chip_selector(row, before.len())),
+            "the recording prompt chip carries no chip id, so the next index is not rendered"
+        );
+
+        // Hover chip 0 and click its revealed remove control with a real pointer.
+        let chip_selector = shortcut_chip_selector(row, 0);
+        let chip_bounds = visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, 0)),
+            "hovering chip {chip_selector} while recording should still reveal it"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the hovered chip's remove control should paint clickable while recording"
+        );
+        assert!(
+            armed_recording_command(cx, window) == Some(command),
+            "hovering a chip must not disarm recording"
+        );
+
+        let remove_selector = shortcut_remove_selector(row, 0);
+        let remove_bounds =
+            visible_selector_bounds(cx, window, window_bounds, remove_selector, "remove control");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_click(remove_bounds.center(), Modifiers::none());
+        }
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            before[1..].to_vec(),
+            "a pointer click on the revealed remove control removes exactly key 0 while recording"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "removing a key while recording must not touch other commands"
+        );
+    }
+
+    /// Reset activated by keyboard while the pointer rests over *another* row's
+    /// chip must clear the stored hover index, so that other row's chip renders
+    /// its remove control hidden/inactive until the pointer actually hovers it.
+    #[gpui::test]
+    async fn shortcut_gate2_reset_clears_hover_in_other_row(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let copy = ShortcutCommand::Copy;
+        let cut = ShortcutCommand::Cut;
+        let copy_row = shortcut_row_index(copy);
+        let cut_row = shortcut_row_index(cut);
+        let copy_defaults = draft_shortcut_keys(cx, window, copy);
+        let cut_defaults = draft_shortcut_keys(cx, window, cut);
+        assert!(
+            !copy_defaults.is_empty(),
+            "copy should resolve at least one platform default keystroke"
+        );
+        assert!(
+            !cut_defaults.iter().any(|key| copy_defaults.contains(key)),
+            "cut must not ship a copy default keystroke: copy {copy_defaults:?} cut {cut_defaults:?}"
+        );
+
+        // Unbind Copy through the production removal handler.
+        let _ = reveal_shortcut_row(cx, window, copy_row);
+        for _ in 0..copy_defaults.len() {
+            let removed = window
+                .update(cx, |view, window, cx| {
+                    view.remove_shortcut_key_at(copy, 0, window, cx)
+                })
+                .expect("preferences window should be updateable");
+            assert!(removed, "each copy default keystroke should be removable");
+            cx.run_until_parked();
+        }
+        redraw_preferences(cx, window);
+        assert!(
+            draft_shortcut_keys(cx, window, copy).is_empty(),
+            "removing every copy keystroke must leave copy unbound"
+        );
+
+        // Record Copy's key (plus a shorter key) on Cut through the production
+        // record path. Cut keeps its own defaults first, so the reassigned key
+        // lands on the trailing chip index.
+        let _cut_row_bounds = reveal_shortcut_row(cx, window, cut_row);
+        let reassigned_key = copy_defaults[0].clone();
+        let shorter_key = if reassigned_key == "ctrl-alt-f13" {
+            "ctrl-alt-f14"
+        } else {
+            "ctrl-alt-f13"
+        };
+        for key in [reassigned_key.as_str(), shorter_key] {
+            window
+                .update(cx, |view, window, cx| {
+                    view.begin_recording_shortcut(cut, &ClickEvent::default(), window, cx)
+                })
+                .expect("preferences window should be updateable");
+            cx.run_until_parked();
+            redraw_preferences(cx, window);
+            cx.dispatch_keystroke(
+                window.into(),
+                Keystroke::parse(key).expect("recorded keystroke should parse"),
+            );
+            cx.run_until_parked();
+            redraw_preferences(cx, window);
+        }
+        let cut_expected: Vec<String> = cut_defaults
+            .iter()
+            .cloned()
+            .chain([reassigned_key.clone(), shorter_key.to_string()])
+            .collect();
+        assert_eq!(
+            draft_shortcut_keys(cx, window, cut),
+            cut_expected,
+            "cut should resolve to its defaults plus the reassigned key and a shorter key, in order"
+        );
+        let reassigned_index = cut_expected
+            .iter()
+            .position(|key| *key == reassigned_key)
+            .expect("the reassigned key should be in cut's resolved keys");
+
+        // Reveal Copy's row, then Tab to focus Copy's Reset button.
+        let _copy_row_bounds = reveal_shortcut_row(cx, window, copy_row);
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_clicked_tab(&format!("prefs-tab-shortcut-{copy_row}-reset"), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(format!("prefs-tab-shortcut-{copy_row}-reset").as_str()),
+            "focus should sit on Copy's Reset button"
+        );
+
+        // Hover Cut's reassigned chip with a real pointer move: it must reveal.
+        let _cut_row_bounds_again = reveal_shortcut_row(cx, window, cut_row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let cut_chip_selector = shortcut_chip_selector(cut_row, reassigned_index);
+        let cut_chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, cut_chip_selector, "chip");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(cut_chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((cut_row, reassigned_index)),
+            "hovering Cut's reassigned chip should make it the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "Cut's hovered chip should reveal its remove control"
+        );
+
+        // Re-focus Copy's Reset button (revealing Cut's row may have moved focus),
+        // then activate it with a real Enter keystroke and no pointer move.
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_clicked_tab(&format!("prefs-tab-shortcut-{copy_row}-reset"), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("enter").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, copy),
+            copy_defaults,
+            "keyboard-activated Reset should restore copy's platform defaults"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "Reset must clear the stored hover index even when the pointer is over another row's chip"
+        );
+
+        // Cut's chip at the affected index still has laid-out bounds but its
+        // remove control must render hidden/inactive until the pointer reaches it.
+        let _cut_row_bounds_after = reveal_shortcut_row(cx, window, cut_row);
+        let cut_chips_after = draft_shortcut_keys(cx, window, cut);
+        assert!(
+            cut_chips_after.len() > reassigned_index,
+            "cut should still resolve a chip at the affected index: {cut_chips_after:?}"
+        );
+        let cut_chip_bounds_after = selector_bounds(cx, window, cut_chip_selector)
+            .unwrap_or_else(|| panic!("chip {cut_chip_selector} should still be laid out"));
+        assert!(
+            cut_chip_bounds_after.size.width > px(0.0) && cut_chip_bounds_after.size.height > px(0.0),
+            "chip {cut_chip_selector} bounds {cut_chip_bounds_after:?} should be non-zero"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "Cut's chip remove control should paint hidden/inactive after the cross-row reset"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no chip's remove control should stay clickable without a live hover"
+        );
+
+        // Moving the pointer onto the chip again reveals it.
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(cut_chip_bounds_after.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((cut_row, reassigned_index)),
+            "the replacement chip should reveal once the pointer actually hovers it"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the hovered replacement chip's remove control should paint clickable again"
+        );
+    }
+
+    /// At the production 720x480 window the longest localized shortcut label is
+    /// painted fully inside the scroll viewport, separated by a positive gap
+    /// from the chips column and the action buttons, and is not ellipsized to a
+    /// single line.
+    #[gpui::test]
+    async fn shortcut_gate2_long_label_wraps_at_production_width(cx: &mut TestAppContext) {
+        use crate::components::{ShortcutCommand, ShortcutCategory, shortcut_definitions};
+
+        let window = open_shortcuts_page(cx);
+
+        // Derive the longest built-in label by scanning the catalog, in the same
+        // render order `render_shortcuts_page` uses.
+        const CATEGORY_ORDER: [ShortcutCategory; 6] = [
+            ShortcutCategory::File,
+            ShortcutCategory::Edit,
+            ShortcutCategory::Navigation,
+            ShortcutCategory::Formatting,
+            ShortcutCategory::Block,
+            ShortcutCategory::Other,
+        ];
+        let definitions = shortcut_definitions();
+        let ordered: Vec<ShortcutCommand> = CATEGORY_ORDER
+            .iter()
+            .flat_map(|category| {
+                definitions
+                    .iter()
+                    .filter(move |definition| definition.category == *category)
+            })
+            .map(|definition| definition.command)
+            .collect();
+        let (row, command, label) = ordered
+            .iter()
+            .enumerate()
+            .map(|(row, command)| {
+                (
+                    row,
+                    *command,
+                    english_shortcut_command_label(*command),
+                )
+            })
+            .max_by_key(|(_, _, label)| label.chars().count())
+            .expect("the shortcut catalog should not be empty");
+        assert!(
+            !label.is_empty(),
+            "the longest built-in label should be a non-empty string"
+        );
+        assert!(
+            label.chars().count() >= 12,
+            "the longest built-in label should be a long name, got {label:?}"
+        );
+        assert_eq!(
+            shortcut_row_index(command),
+            row,
+            "the scanned longest-label row index should match the rendered row order"
+        );
+
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        let viewport = shortcuts_viewport_bounds(cx, window);
+
+        let label_selector = shortcut_command_label_selector(row);
+        let label_bounds = selector_bounds(cx, window, label_selector)
+            .unwrap_or_else(|| panic!("command label {label_selector} should be painted"));
+        assert!(
+            label_bounds.left() >= viewport.left() && label_bounds.right() <= viewport.right(),
+            "command label {label_selector} bounds {label_bounds:?} should lie inside the scroll viewport {viewport:?}"
+        );
+
+        // The chips column starts where the first chip begins; the action buttons
+        // start where the Record button begins. The label must sit a positive gap
+        // to the left of both.
+        let first_chip_bounds = selector_bounds(cx, window, shortcut_chip_selector(row, 0))
+            .unwrap_or_else(|| panic!("the longest-label row should paint its first chip"));
+        let record_selector = shortcut_record_button_selector(row);
+        let record_bounds = selector_bounds(cx, window, record_selector)
+            .unwrap_or_else(|| panic!("Record button {record_selector} should be painted"));
+        assert!(
+            label_bounds.right() + px(1.0) <= first_chip_bounds.left(),
+            "command label right edge {:?} should sit a positive gap before the chips column left edge {:?}",
+            label_bounds.right(),
+            first_chip_bounds.left()
+        );
+        assert!(
+            label_bounds.right() + px(1.0) <= record_bounds.left(),
+            "command label right edge {:?} should sit a positive gap before the Record button {:?} left edge {:?}",
+            label_bounds.right(),
+            record_selector,
+            record_bounds.left()
+        );
+
+        // The label is not squashed to one ellipsized line. A wrapped label paints
+        // taller than a single body line; a truncated single line would paint one
+        // line tall. Derive the single-line advance from the theme body text size
+        // (the label's own text size): either the painted height exceeds one line
+        // (wrapped), or the painted width reaches at least the single-line advance
+        // of the full label (which cannot fit a 180px column unless wrapped).
+        let body_font_size = cx.update(|cx| {
+            cx.try_global::<ThemeManager>()
+                .map(|manager| manager.current().typography.dialog_body_size)
+                .unwrap_or(13.0)
+        });
+        let single_line_height = px(body_font_size * 1.5);
+        let single_line_advance = px(body_font_size * 0.55 * label.chars().count() as f32);
+        assert!(
+            label_bounds.size.height > single_line_height
+                || label_bounds.size.width >= single_line_advance,
+            "the longest built-in label {label:?} painted {label_bounds:?} should wrap beyond a single line (single line height {single_line_height:?}) or span a full single-line advance {single_line_advance:?}, not ellipsize"
+        );
+
+        // The full label string is present in the row: the label element carries
+        // the full name and is painted (not dropped to a truncated prefix).
+        assert!(
+            selector_rendered(cx, window, label_selector),
+            "the longest built-in label element should be rendered"
+        );
+        assert!(
+            label.chars().count() >= 24,
+            "the longest built-in label should be a long command name, got {label:?}"
+        );
+
+        // The widest-label row's chips and buttons all stay inside the viewport.
+        let keys = draft_shortcut_keys(cx, window, command);
+        for key_index in 0..keys.len() {
+            let chip_selector = shortcut_chip_selector(row, key_index);
+            let chip_bounds = selector_bounds(cx, window, chip_selector)
+                .unwrap_or_else(|| panic!("chip {chip_selector} should be laid out and painted"));
+            assert!(
+                chip_bounds.left() >= viewport.left() && chip_bounds.right() <= viewport.right(),
+                "chip {chip_selector} bounds {chip_bounds:?} should lie inside the scroll viewport {viewport:?}"
+            );
+            let remove_selector = shortcut_remove_selector(row, key_index);
+            let remove_bounds = selector_bounds(cx, window, remove_selector).unwrap_or_else(|| {
+                panic!("remove control {remove_selector} should be laid out and painted")
+            });
+            assert!(
+                remove_bounds.left() >= viewport.left()
+                    && remove_bounds.right() <= viewport.right(),
+                "remove control {remove_selector} bounds {remove_bounds:?} should lie inside the scroll viewport {viewport:?}"
+            );
+        }
+        for (selector, subject) in [
+            (record_selector, "Record button"),
+            (shortcut_reset_button_selector(row), "Reset button"),
+        ] {
+            let button_bounds = selector_bounds(cx, window, selector)
+                .unwrap_or_else(|| panic!("{subject} {selector} should be laid out and painted"));
+            assert!(
+                button_bounds.left() >= viewport.left() && button_bounds.right() <= viewport.right(),
+                "{subject} {selector} bounds {button_bounds:?} should lie inside the scroll viewport {viewport:?}"
+            );
+        }
     }
 }
