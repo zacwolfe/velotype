@@ -2315,6 +2315,7 @@ impl PreferencesWindow {
     /// vertical overflow scrolling, and the memoized scroll handle. Pages and
     /// the dropdown overlay both route through here so their div id, scroller,
     /// and reveal logic can never drift apart.
+    ///
     fn scroll_container(&self, region: ScrollRegion, container: Div) -> gpui::Stateful<Div> {
         container
             .id(region.id())
@@ -2712,9 +2713,15 @@ impl PreferencesWindow {
     }
 
     /// Moves keyboard focus to a tab stop after it was clicked.
+    ///
+    /// A tab stop can be unregistered even though its control still renders:
+    /// a shortcut chip's remove control past `shortcut_remove_tab_limit()` has
+    /// no focus handle, and a click on it must not focus anything (and must not
+    /// block the removal the click triggers).
     fn focus_clicked_tab(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(handle) = self.tab_handle(key) {
-            window.focus(&handle, cx);
+        match self.tab_handle(key) {
+            Some(handle) => window.focus(&handle, cx),
+            None => {}
         }
     }
 
@@ -6374,6 +6381,7 @@ mod tests {
         Pixels, Point, px, Size,
     };
     use crate::components::SaveDocument;
+    use crate::components::append_shortcut_key;
     use crate::config::VelotypeConfigDirs;
     use crate::fonts::{FontPreferences, FontSettings};
     use crate::i18n::I18nManager;
@@ -13039,6 +13047,260 @@ mod tests {
             window,
             shortcut_chip_selector(row, 0)
         ));
+    }
+
+    /// Pointer removal works past the row's fixed-size tab registry: a command
+    /// with 17 assigned keystrokes still lays out a remove control inside its
+    /// 17th chip, hovering that chip reveals the control, and a real pointer
+    /// click at the control's center removes exactly the 17th keystroke.
+    #[gpui::test]
+    async fn shortcut_chip_pointer_remove_control_beyond_sixteen_keys(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::ShortcutCommand;
+
+        // A roomy window so a row that wraps 17 chips fits inside the viewport.
+        let window = open_shortcuts_page_roomy(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+        let defaults = draft_shortcut_keys(cx, window, command);
+
+        // Seventeen distinct, valid keystrokes appended through the production
+        // capture helper. The command keeps its resolved defaults and gains one
+        // chip per extra key, so the chip at index 16 is the one past the tab
+        // registry limit.
+        const EXTRA_KEYS: [&str; 15] = [
+            "ctrl-alt-a",
+            "ctrl-alt-b",
+            "ctrl-alt-c",
+            "ctrl-alt-d",
+            "ctrl-alt-e",
+            "ctrl-alt-f",
+            "ctrl-alt-g",
+            "ctrl-alt-h",
+            "ctrl-alt-i",
+            "ctrl-alt-j",
+            "ctrl-alt-k",
+            "ctrl-alt-l",
+            "ctrl-alt-m",
+            "ctrl-alt-n",
+            "ctrl-alt-o",
+        ];
+        assert_eq!(
+            defaults.len() + EXTRA_KEYS.len(),
+            17,
+            "save-document's platform defaults plus the extra keys should total 17 assigned keystrokes, got {defaults:?}"
+        );
+        assert!(
+            EXTRA_KEYS
+                .iter()
+                .all(|key| !defaults.iter().any(|default| default == key)),
+            "the appended keys {EXTRA_KEYS:?} must be distinct from the platform defaults {defaults:?}"
+        );
+        window
+            .update(cx, |view, _window, cx| {
+                for key in EXTRA_KEYS {
+                    match append_shortcut_key(&view.keybindings, command, key) {
+                        Some(updated) => view.keybindings = updated,
+                        None => panic!(
+                            "append_shortcut_key rejected the keystroke {key:?}; pick a different test key"
+                        ),
+                    }
+                }
+                cx.notify();
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        let mut expected = defaults.clone();
+        expected.extend(EXTRA_KEYS.iter().map(|key| key.to_string()));
+        // Fail fast: the override must actually resolve to the 17 appended keys,
+        // in order, before any rendering or pointer assertion is trusted.
+        let keys = draft_shortcut_keys(cx, window, command);
+        assert_eq!(
+            keys.len(),
+            17,
+            "the draft override should resolve to exactly 17 assigned keystrokes, got {keys:?} (defaults {defaults:?})"
+        );
+        assert_eq!(
+            keys, expected,
+            "the draft override should resolve to the platform defaults followed by the appended keys, in order"
+        );
+
+        // Reveal the row and measure the 17th chip directly: the committed
+        // `rendered_chip_count` helper caps at the tab registry limit (16), so
+        // it cannot count past it.
+        let _revealed_row_bounds = reveal_shortcut_row(cx, window, row);
+        let row_selector = shortcut_row_selector(row);
+        let row_bounds = selector_bounds(cx, window, row_selector)
+            .unwrap_or_else(|| panic!("shortcut row {row} ({row_selector}) should be laid out and painted"));
+
+        const BEYOND_LIMIT_INDEX: usize = 16;
+        assert!(
+            BEYOND_LIMIT_INDEX >= shortcut_remove_tab_limit(),
+            "key index {BEYOND_LIMIT_INDEX} should sit past the {}-entry tab registry",
+            shortcut_remove_tab_limit()
+        );
+
+        let chip_selector = shortcut_chip_selector(row, BEYOND_LIMIT_INDEX);
+        let remove_selector = shortcut_remove_selector(row, BEYOND_LIMIT_INDEX);
+
+        // The chip and remove control are laid out even where the row's
+        // wrapped chips run past the window's right edge, so measure them
+        // without a window-containment assertion first.
+        let chip_bounds = selector_bounds(cx, window, chip_selector)
+            .unwrap_or_else(|| panic!("the 17th chip {chip_selector} should be laid out and painted"));
+        assert!(
+            chip_bounds.size.width > px(0.0) && chip_bounds.size.height > px(0.0),
+            "the 17th chip {chip_selector} should be laid out with non-zero bounds, got {chip_bounds:?}"
+        );
+        assert!(
+            chip_bounds.left() >= row_bounds.left()
+                && chip_bounds.right() <= row_bounds.right()
+                && chip_bounds.top() >= row_bounds.top()
+                && chip_bounds.bottom() <= row_bounds.bottom(),
+            "the 17th chip bounds {chip_bounds:?} should lie inside row bounds {row_bounds:?}"
+        );
+        let remove_bounds = selector_bounds(cx, window, remove_selector)
+            .unwrap_or_else(|| panic!("the 17th chip's remove control {remove_selector} should be laid out and painted"));
+        assert!(
+            remove_bounds.size.width > px(0.0) && remove_bounds.size.height > px(0.0),
+            "the 17th chip's remove control {remove_selector} should be laid out with non-zero bounds, got {remove_bounds:?}"
+        );
+        assert!(
+            remove_bounds.left() >= chip_bounds.left()
+                && remove_bounds.right() <= chip_bounds.right()
+                && remove_bounds.top() >= chip_bounds.top()
+                && remove_bounds.bottom() <= chip_bounds.bottom(),
+            "remove control {remove_bounds:?} should lie inside the 17th chip {chip_bounds:?}"
+        );
+        assert!(
+            remove_bounds.left() >= row_bounds.left()
+                && remove_bounds.right() <= row_bounds.right()
+                && remove_bounds.top() >= row_bounds.top()
+                && remove_bounds.bottom() <= row_bounds.bottom(),
+            "remove control {remove_bounds:?} should lie inside row bounds {row_bounds:?}"
+        );
+
+        // A row that wraps 17 chips is wider than the roomy viewport, so the
+        // 17th chip sits past its paint clip. The pointer harness needs the
+        // chip's center inside the window viewport, so nudge the page's own
+        // horizontal scroll offset (the same "scroll the target into view"
+        // move `reveal_tab` makes vertically).
+        let window_bounds = preferences_window_bounds(cx, window);
+        {
+            let viewport = window
+                .read_with(cx, |view, _| {
+                    view.page_scroll_handle(ScrollRegion::Page(PreferencesNav::Shortcuts).id())
+                        .bounds()
+                })
+                .expect("preferences window should be readable");
+            assert!(
+                viewport.size.width > px(0.0) && viewport.size.height > px(0.0),
+                "the shortcuts page scroller should have painted, got {viewport:?}"
+            );
+            let chip_center = chip_bounds.center();
+            if chip_center.x > viewport.right() || chip_center.x < viewport.left() {
+                let dx = viewport.center().x - chip_center.x;
+                window
+                    .update(cx, |view, _window, _cx| {
+                        let handle = view.page_scroll_handle(ScrollRegion::Page(
+                            PreferencesNav::Shortcuts,
+                        )
+                        .id());
+                        let offset = handle.offset();
+                        handle.set_offset(Point::new(offset.x + dx, offset.y));
+                    })
+                    .expect("preferences window should be updateable");
+                cx.run_until_parked();
+                redraw_preferences(cx, window);
+            }
+        }
+        let chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        let remove_bounds =
+            visible_selector_bounds(cx, window, window_bounds, remove_selector, "remove control");
+        assert!(
+            remove_bounds.left() >= chip_bounds.left()
+                && remove_bounds.right() <= chip_bounds.right()
+                && remove_bounds.top() >= chip_bounds.top()
+                && remove_bounds.bottom() <= chip_bounds.bottom(),
+            "remove control {remove_bounds:?} should lie inside the 17th chip {chip_bounds:?}"
+        );
+
+        // The control starts hidden/inactive and reveals when the pointer
+        // reaches the 17th chip.
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "no chip should own hover before the pointer enters one"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no remove control should be clickable before hover"
+        );
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, BEYOND_LIMIT_INDEX)),
+            "hovering chip {chip_selector} at {:?} should make it the hovered chip",
+            chip_bounds.center()
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the 17th chip's remove control should be painted visible/clickable while the chip hovers"
+        );
+
+        // Re-query the revealed control and click its center with a real pointer.
+        let remove_bounds =
+            visible_selector_bounds(cx, window, window_bounds, remove_selector, "remove control");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_click(remove_bounds.center(), Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+
+        let mut after = expected.clone();
+        after.remove(BEYOND_LIMIT_INDEX);
+        assert_eq!(
+            after.len(),
+            16,
+            "removing the 17th keystroke should leave 16 keys"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            after,
+            "clicking the 17th chip's remove control should remove only the 17th keystroke, in order"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "removing a key must not touch other commands"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_chip_selector(row, 16)),
+            "the removed 17th chip should no longer render"
+        );
+        assert!(
+            !selector_rendered(cx, window, remove_selector),
+            "the removed 17th chip's remove control should no longer render"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_chip_selector(row, 15)),
+            "the 16th chip should still render after removing the 17th keystroke"
+        );
+        for key_index in 0..after.len() {
+            assert!(
+                selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
+                "chip {key_index} should still render after removing the 17th keystroke"
+            );
+        }
     }
 
     /// Resolves one command's keys against the window's draft config.
