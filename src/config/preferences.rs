@@ -19,7 +19,7 @@ use crate::components::single_line_input::{InputChanged, SingleLineInput, Single
 use crate::components::{
     SaveDocument, ShortcutCategory, ShortcutCommand, ShortcutDefinition, append_shortcut_key,
     install_keybindings, normalize_shortcut_config, normalize_shortcut_keys, remove_shortcut_key,
-    resolved_shortcut_keys, shortcut_conflict_for, shortcut_definitions,
+    reset_shortcut_key, resolved_shortcut_keys, shortcut_conflict_for, shortcut_definitions,
     switch::{Switch, SwitchRow},
 };
 use crate::editor::search_match::SearchOptions;
@@ -5146,7 +5146,8 @@ impl PreferencesWindow {
         cx.notify();
     }
 
-    /// Removes a command override and clears any recording state for that command.
+    /// Restores a command's defaults and reclaims only the conflicting keys from
+    /// other commands' overrides, as one canonical draft update.
     fn reset_shortcut(
         &mut self,
         command: ShortcutCommand,
@@ -5154,12 +5155,7 @@ impl PreferencesWindow {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(definition) = shortcut_definitions()
-            .iter()
-            .find(|definition| definition.command == command)
-        {
-            self.keybindings.remove(definition.id);
-        }
+        self.keybindings = reset_shortcut_key(&self.keybindings, command);
         if self.recording_shortcut == Some(command) {
             self.recording_shortcut = None;
         }
@@ -13837,6 +13833,208 @@ mod tests {
             window,
             shortcut_chip_selector(row, 0)
         ));
+    }
+
+    /// Reset on a command restores its defaults while reclaiming only the
+    /// conflicting keystrokes from another command's stored override, keeping
+    /// that command's unrelated custom keys in order.
+    ///
+    /// The reclaimed key must also stay owned by the reset command afterwards:
+    /// a later removal on it must not resurrect the other command's discarded
+    /// keystroke.
+    #[test]
+    fn shortcut_reset_canonical_reclaims_only_conflicting_keys() {
+        use crate::components::{
+            normalize_shortcut_config, remove_shortcut_key, reset_shortcut_key,
+            resolved_shortcut_keys, shortcut_definitions, ShortcutCommand,
+        };
+
+        let target = ShortcutCommand::SaveDocument;
+        let other = ShortcutCommand::OpenPreferences;
+        let target_defaults = resolved_shortcut_keys(&BTreeMap::new(), target);
+        assert!(
+            !target_defaults.is_empty(),
+            "save-document ships at least one platform default"
+        );
+        // The reclaimed key must be one another command can hold: same context.
+        let definition = shortcut_definitions()
+            .iter()
+            .find(|definition| definition.command == target)
+            .expect("known shortcut command");
+        assert!(
+            definition.context.is_none(),
+            "save-document is a global command"
+        );
+        let reclaimed = target_defaults[0].clone();
+
+        let other_defaults = resolved_shortcut_keys(&BTreeMap::new(), other);
+        assert!(
+            !other_defaults.iter().any(|key| *key == reclaimed),
+            "the reclaimed key {reclaimed} must not be an open-preferences default"
+        );
+
+        let unrelated = "ctrl-alt-shift-k".to_string();
+        assert!(
+            !other_defaults.contains(&unrelated),
+            "the unrelated custom key must not be a default"
+        );
+
+        // The target command is explicitly unbound and the other command holds
+        // the conflicting key plus an unrelated custom key.
+        let mut config = BTreeMap::new();
+        config.insert("save_document".to_string(), Vec::new());
+        config.insert(
+            "open_preferences".to_string(),
+            vec![unrelated.clone(), reclaimed.clone()],
+        );
+
+        let updated = reset_shortcut_key(&config, target);
+
+        assert_eq!(
+            resolved_shortcut_keys(&updated, target),
+            target_defaults,
+            "reset restores the command's platform defaults"
+        );
+        assert!(
+            !updated.contains_key("save_document"),
+            "the reset command's override is dropped: {updated:?}"
+        );
+        assert_eq!(
+            updated.get("open_preferences"),
+            Some(&vec![unrelated.clone()]),
+            "only the conflicting key is stripped from the other override"
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&updated, other),
+            vec![unrelated.clone()],
+            "the unrelated custom key survives reset"
+        );
+        assert_eq!(
+            updated,
+            normalize_shortcut_config(&updated),
+            "the draft returned by reset is canonical"
+        );
+
+        // Removing the reclaimed key from the reset command afterwards must not
+        // resurrect the other command's previously discarded override key.
+        let after_removal = remove_shortcut_key(&updated, target, 0);
+        assert_eq!(
+            resolved_shortcut_keys(&after_removal, target),
+            target_defaults[1..].to_vec(),
+            "removing the first key drops exactly that key"
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&after_removal, other),
+            vec![unrelated],
+            "the discarded conflicting key must not reappear for the other command"
+        );
+    }
+
+    /// When the other command's only stored key is the reclaimed one, Reset
+    /// keeps it as an explicit unbound override instead of leaking the key back
+    /// to any other command through defaults.
+    #[test]
+    fn shortcut_reset_canonical_keeps_explicit_unbind_when_nothing_remains() {
+        use crate::components::{
+            normalize_shortcut_config, reset_shortcut_key, resolved_shortcut_keys,
+            shortcut_definitions, ShortcutCommand,
+        };
+
+        let target = ShortcutCommand::SaveDocument;
+        let other = ShortcutCommand::OpenPreferences;
+        let target_defaults = resolved_shortcut_keys(&BTreeMap::new(), target);
+        assert!(
+            !target_defaults.is_empty(),
+            "save-document ships at least one platform default"
+        );
+        let reclaimed = target_defaults[0].clone();
+        let other_defaults = resolved_shortcut_keys(&BTreeMap::new(), other);
+        assert!(
+            !other_defaults.iter().any(|key| *key == reclaimed),
+            "the reclaimed key {reclaimed} must not be an open-preferences default"
+        );
+
+        let mut config = BTreeMap::new();
+        config.insert(
+            "open_preferences".to_string(),
+            vec![reclaimed.clone()],
+        );
+
+        let updated = reset_shortcut_key(&config, target);
+
+        assert_eq!(
+            updated.get("open_preferences"),
+            Some(&Vec::<String>::new()),
+            "nothing remains, so the override becomes an explicit unbind: {updated:?}"
+        );
+        assert!(
+            resolved_shortcut_keys(&updated, other).is_empty(),
+            "an explicitly unbound command resolves to no keys"
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&updated, target),
+            target_defaults,
+            "the reset command resolves to its platform defaults"
+        );
+
+        let canonical = normalize_shortcut_config(&updated);
+        assert_eq!(
+            updated, canonical,
+            "the draft returned by reset is already canonical"
+        );
+        assert_eq!(
+            canonical.get("open_preferences"),
+            Some(&Vec::<String>::new()),
+            "canonicalization preserves the explicit empty override"
+        );
+
+        // No definition may resolve the reclaimed key to a command other than
+        // the one that was reset.
+        for definition in shortcut_definitions() {
+            if definition.command == target {
+                continue;
+            }
+            assert!(
+                !resolved_shortcut_keys(&canonical, definition.command).contains(&reclaimed),
+                "{} should not resolve the reclaimed key {reclaimed}",
+                definition.id
+            );
+        }
+    }
+
+    /// Reset on a command that has no override is a canonical no-op.
+    #[test]
+    fn shortcut_reset_canonical_without_override_is_idempotent() {
+        use crate::components::{
+            normalize_shortcut_config, reset_shortcut_key, resolved_shortcut_keys,
+            ShortcutCommand,
+        };
+
+        let command = ShortcutCommand::SaveDocument;
+        let defaults = resolved_shortcut_keys(&BTreeMap::new(), command);
+        let empty = BTreeMap::new();
+
+        let once = reset_shortcut_key(&empty, command);
+        assert!(
+            once.is_empty(),
+            "reset with no overrides keeps a canonical empty draft: {once:?}"
+        );
+        assert_eq!(
+            once,
+            normalize_shortcut_config(&once),
+            "the default draft stays canonical"
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&once, command),
+            defaults,
+            "the command resolves to its platform defaults"
+        );
+
+        let twice = reset_shortcut_key(&once, command);
+        assert_eq!(
+            twice, once,
+            "resetting again produces the same canonical draft"
+        );
     }
 
     #[gpui::test]

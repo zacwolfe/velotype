@@ -1137,6 +1137,76 @@ pub(crate) fn remove_shortcut_key(
     updated
 }
 
+/// Applies Reset to a command as one canonical draft update.
+///
+/// Reset restores the command's platform defaults, which can collide with
+/// keystrokes another command has claimed in its own override. Those reclaimed
+/// keystrokes are the only thing taken away from the other command: its
+/// remaining custom keys keep their order, and a stored list that is emptied
+/// stays as an explicit unbound override so no other keystroke is silently
+/// reassigned. The result is canonicalized through [`normalize_shortcut_config`]
+/// so default-equal overrides are dropped and no conflicts linger.
+///
+/// Reading the other commands' *raw* stored overrides (instead of their resolved
+/// keys) matters: whole-config normalization silently discards a conflicted
+/// override instead of trimming it, so relying on it here would lose keys that
+/// only collided on the reclaimed keystroke.
+pub(crate) fn reset_shortcut_key(
+    config: &BTreeMap<String, Vec<String>>,
+    command: ShortcutCommand,
+) -> BTreeMap<String, Vec<String>> {
+    let mut updated = config.clone();
+    let Some(definition) = SHORTCUT_DEFINITIONS
+        .iter()
+        .find(|definition| definition.command == command)
+    else {
+        return normalize_shortcut_config(config);
+    };
+
+    // Drop the target command's override (and any legacy alias ids) so it falls
+    // back to its platform defaults.
+    updated.remove(definition.id);
+    for alias in legacy_shortcut_ids(*definition) {
+        updated.remove(*alias);
+    }
+
+    // The keystrokes Reset just claimed back from the user.
+    let reclaimed = normalize_shortcut_keys(&default_keys(*definition)).unwrap_or_default();
+
+    if !reclaimed.is_empty() {
+        for other in SHORTCUT_DEFINITIONS {
+            if other.command == command || other.context != definition.context {
+                continue;
+            }
+            let Some(stored) = configured_shortcut_keys(*other, config) else {
+                continue;
+            };
+            if !stored.iter().any(|key| reclaimed.contains(key)) {
+                continue;
+            }
+
+            let remaining: Vec<String> = stored
+                .into_iter()
+                .filter(|key| !reclaimed.contains(key))
+                .collect();
+
+            updated.remove(other.id);
+            for alias in legacy_shortcut_ids(*other) {
+                updated.remove(*alias);
+            }
+            if remaining == default_keys(*other) {
+                // Matches the defaults again: drop the override entirely.
+            } else {
+                // Includes the explicit empty override when the reclaimed key
+                // was the other command's only stored key.
+                updated.insert(other.id.to_string(), remaining);
+            }
+        }
+    }
+
+    normalize_shortcut_config(&updated)
+}
+
 /// Finds the first command conflicting with valid proposed keys, if any.
 pub(crate) fn shortcut_conflict_for(
     command: ShortcutCommand,
