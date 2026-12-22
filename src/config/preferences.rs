@@ -5545,10 +5545,9 @@ impl PreferencesWindow {
             .bg(c.dialog_surface)
             .child(
                 div()
-                    .w(px(144.0))
+                    .w(px(180.0))
                     .min_w(px(0.0))
                     .flex_shrink_0()
-                    .truncate()
                     .text_size(px(t.dialog_body_size))
                     .text_color(c.dialog_body)
                     .debug_selector(move || format!("shortcut-command-label:{index}"))
