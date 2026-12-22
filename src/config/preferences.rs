@@ -5270,6 +5270,11 @@ impl PreferencesWindow {
             return;
         };
         cx.stop_propagation();
+        // Snapshot the stored hover and the resolved key lists of every rendered
+        // row at or above it before the append lands, so the hover can be
+        // reconciled against render order afterwards.
+        let hovered = self.hovered_shortcut_chip;
+        let before = Self::resolved_shortcut_keys_up_to(self, hovered);
         if event.is_held {
             return;
         }
@@ -5309,15 +5314,23 @@ impl PreferencesWindow {
         // replacing them, so previously assigned chips stay in place.
         if let Some(updated) = append_shortcut_key(&self.keybindings, command, &key) {
             self.keybindings = updated;
-            // Appending rebuilds this row's chips, so a stored hover on the row
-            // may name a chip index that has just moved.
-            if let Some((hovered_row, _)) = self.hovered_shortcut_chip {
-                if shortcut_definitions()
-                    .get(hovered_row)
-                    .is_some_and(|definition| definition.command == command)
-                {
-                    self.hovered_shortcut_chip = None;
+            // Appending only adds trailing chips, so a stored (row, key_index)
+            // hover still names the chip under the pointer when no row rendered
+            // above the hovered row grew (which would push the hovered chip out
+            // from under the pointer) and the hovered row's previous key list is
+            // still a prefix of its new one. Otherwise conservatively drop the
+            // hover, since the chip may have been replaced or moved.
+            match (before, Self::resolved_shortcut_keys_up_to(self, hovered)) {
+                (Some(before), Some(after)) => {
+                    let (row, _) = hovered.expect("snapshot implies a hovered row");
+                    let above_unchanged = before[..row] == after[..row];
+                    let prefix_kept = after[row].len() >= before[row].len()
+                        && after[row][..before[row].len()] == before[row][..];
+                    if !(above_unchanged && prefix_kept) {
+                        self.hovered_shortcut_chip = None;
+                    }
                 }
+                _ => self.hovered_shortcut_chip = None,
             }
         }
         self.recording_shortcut = None;
