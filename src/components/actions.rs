@@ -1286,13 +1286,25 @@ pub(crate) fn init_with_keybindings(cx: &mut App, config: &BTreeMap<String, Vec<
 #[cfg(test)]
 mod tests {
     use super::{
-        ShortcutCategory, ShortcutCommand, ShortcutPlatform, append_shortcut_key,
+        SaveDocument, ShortcutCategory, ShortcutCommand, ShortcutPlatform, append_shortcut_key,
         current_shortcut_platform, default_keys_for, default_primary_shortcut_key_for,
         normalize_shortcut_config, platform_default_keys, remove_shortcut_key,
         resolved_keybindings, resolved_shortcut_keys, shortcut_conflict_for,
         shortcut_definitions,
     };
+    use gpui::KeyBinding;
     use std::collections::{BTreeMap, BTreeSet};
+
+    /// Returns whether a GPUI key binding invokes the concrete `SaveDocument`
+    /// action.
+    ///
+    /// `Action::name()` reports the Rust type name (`"SaveDocument"`) while the
+    /// persisted config id is the snake_case `"save_document"`, so comparing the
+    /// two never detects a real binding. `Action::partial_eq` compares the
+    /// concrete action type and is what the keymap itself uses to route keys.
+    fn binds_save_document(binding: &KeyBinding) -> bool {
+        binding.action().partial_eq(&SaveDocument)
+    }
 
     #[test]
     fn custom_shortcut_replaces_command_defaults() {
@@ -2030,9 +2042,18 @@ mod tests {
         );
         assert!(resolved_shortcut_keys(&updated, ShortcutCommand::SaveDocument).is_empty());
         assert!(
-            resolved_keybindings(&updated)
+            !resolved_keybindings(&updated)
                 .iter()
-                .all(|binding| binding.action().name() != "save_document")
+                .any(binds_save_document),
+            "an explicitly unbound command must not get any SaveDocument key binding"
+        );
+
+        // Positive control: the same predicate must detect SaveDocument in the
+        // default binding set, otherwise the assertion above is vacuous.
+        let defaults = resolved_keybindings(&BTreeMap::new());
+        assert!(
+            defaults.iter().any(binds_save_document),
+            "the SaveDocument predicate must detect the default SaveDocument binding"
         );
     }
 

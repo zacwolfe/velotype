@@ -6427,8 +6427,59 @@ mod tests {
     use crate::fonts::{FontPreferences, FontSettings};
     use crate::i18n::I18nManager;
     use crate::theme::{ThemeCatalogEntry, ThemeManager};
-    use gpui::{AppContext, ClickEvent, Hsla, Keystroke, Modifiers, TestAppContext, WindowHandle, rgba};
+    use gpui::{AppContext, ClickEvent, Hsla, KeyBinding, Keystroke, Modifiers, TestAppContext, WindowHandle, rgba};
     use std::collections::BTreeMap;
+
+    /// Returns whether a GPUI key binding invokes the concrete `SaveDocument`
+    /// action.
+    ///
+    /// `Action::name()` reports the Rust type name ("SaveDocument") while the
+    /// persisted config id is the snake_case "save_document"; comparing those
+    /// two never detects a real binding. `Action::partial_eq` compares the
+    /// concrete action type, which is what the keymap itself routes on.
+    fn binds_save_document(binding: &KeyBinding) -> bool {
+        gpui::Action::partial_eq(binding.action(), &SaveDocument)
+    }
+
+    /// Returns whether `keystroke` would dispatch the concrete `SaveDocument`
+    /// action through the app's live keymap.
+    ///
+    /// This reads the keymap `install_keybindings` writes into directly, so
+    /// freshly installed bindings take effect without a redraw or refresh.
+    fn keystroke_dispatches_save_document(cx: &mut TestAppContext, keystroke: &str) -> bool {
+        let parsed = Keystroke::parse(keystroke).expect("keystroke should parse");
+        cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings()
+                .any(|binding| {
+                    binding
+                        .match_keystrokes(&[parsed.clone()])
+                        .is_some_and(|pending| !pending)
+                        && binds_save_document(binding)
+                })
+        })
+    }
+
+    /// Returns whether `keystroke` would dispatch the concrete `OpenPreferences`
+    /// action through the app's live keymap.
+    fn keystroke_dispatches_open_preferences(cx: &mut TestAppContext, keystroke: &str) -> bool {
+        let parsed = Keystroke::parse(keystroke).expect("keystroke should parse");
+        cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings()
+                .any(|binding| {
+                    binding
+                        .match_keystrokes(&[parsed.clone()])
+                        .is_some_and(|pending| !pending)
+                        && gpui::Action::partial_eq(
+                            binding.action(),
+                            &crate::components::OpenPreferences,
+                        )
+                })
+        })
+    }
 
     fn redraw_preferences(cx: &mut TestAppContext, window: WindowHandle<PreferencesWindow>) {
         cx.update_window(window.into(), |_, window, cx| {
@@ -14122,5 +14173,134 @@ mod tests {
                 "chip {key_index} should still render after removing the late keystroke"
             );
         }
+    }
+
+    /// End-to-end regression for an *explicitly unbound* command.
+    ///
+    /// Removing the last key of a command stores an explicit empty override.
+    /// That override must survive saving to `config.toml`, reloading, and
+    /// re-installing key bindings: the former default keystroke must stop
+    /// resolving to the action while every other command keeps its bindings.
+    #[gpui::test]
+    async fn shortcut_unbound_save_install_removes_and_stays_unbound(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::{
+            ShortcutCommand, default_primary_shortcut_key, install_keybindings,
+            resolved_keybindings, resolved_shortcut_keys,
+        };
+
+        init_preferences_test_app(cx);
+
+        let root = std::env::temp_dir().join(format!(
+            "velotype-preferences-shortcut-unbound-save-install-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root should exist");
+        let dirs = VelotypeConfigDirs::from_root(&root);
+
+        // Start from a clean keymap with the platform defaults installed so
+        // SaveDocument has a working shortcut for the positive control.
+        cx.update(|cx| {
+            cx.clear_key_bindings();
+            install_keybindings(cx, &BTreeMap::new());
+        });
+
+        let command = ShortcutCommand::SaveDocument;
+        let former_key = default_primary_shortcut_key(command)
+            .expect("save-document ships a default keystroke");
+        let default_keys = resolved_shortcut_keys(&BTreeMap::new(), command);
+        assert!(
+            default_keys.contains(&former_key),
+            "the primary default keystroke should be part of the resolved defaults: {default_keys:?}"
+        );
+
+        // Positive control: under defaults the former key resolves to the
+        // SaveDocument action through the live keymap, with no redraw needed.
+        assert!(
+            keystroke_dispatches_save_document(cx, &former_key),
+            "defaults must bind {former_key} to the SaveDocument action"
+        );
+        assert!(
+            resolved_keybindings(&BTreeMap::new())
+                .iter()
+                .any(binds_save_document),
+            "the SaveDocument predicate must detect the default bindings"
+        );
+
+        let other_before = resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::OpenPreferences);
+        assert!(
+            !other_before.is_empty(),
+            "open-preferences resolves at least one platform default"
+        );
+
+        // Remove every default key for SaveDocument through the committed
+        // key-model helper, which stores an explicit empty override.
+        let mut draft = BTreeMap::new();
+        for _ in 0..default_keys.len() {
+            draft = super::remove_shortcut_key(&draft, command, 0);
+        }
+        assert_eq!(
+            draft.get("save_document"),
+            Some(&Vec::<String>::new()),
+            "removing every key stores an explicit empty override"
+        );
+
+        // Save that draft through the real preferences save path.
+        let mut preferences = AppPreferences::default();
+        preferences.keybindings = draft;
+        save_app_preferences_with_dirs(&preferences, &dirs)
+            .expect("unbound shortcut preferences should save");
+
+        let saved_text =
+            std::fs::read_to_string(dirs.app_config_file()).expect("config.toml should exist");
+        assert!(
+            saved_text.contains("save_document = []"),
+            "the explicit unbind must be persisted: {saved_text}"
+        );
+
+        // Reload from the file with the existing load path.
+        let reloaded = read_app_preferences_with_dirs(&dirs).expect("preferences should reload");
+        assert_eq!(
+            reloaded.keybindings.get("save_document"),
+            Some(&Vec::new()),
+            "the reloaded keybindings must contain the explicit empty override"
+        );
+        assert!(
+            resolved_shortcut_keys(&reloaded.keybindings, command).is_empty(),
+            "an explicitly unbound command must resolve to no keys, not defaults"
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&reloaded.keybindings, ShortcutCommand::OpenPreferences),
+            other_before,
+            "unbinding SaveDocument must not disturb another command's keys"
+        );
+
+        // Apply the reloaded preferences the way the production apply path does.
+        cx.update(|cx| {
+            cx.clear_key_bindings();
+            install_keybindings(cx, &reloaded.keybindings);
+        });
+
+        assert!(
+            !resolved_keybindings(&reloaded.keybindings)
+                .iter()
+                .any(binds_save_document),
+            "no binding may map to the SaveDocument action once it is unbound"
+        );
+        assert!(
+            !keystroke_dispatches_save_document(cx, &former_key),
+            "the former default keystroke {former_key} must no longer dispatch SaveDocument"
+        );
+
+        // Another command's bindings stayed intact in the live keymap too.
+        for key in &other_before {
+            assert!(
+                keystroke_dispatches_open_preferences(cx, key),
+                "{key} should still dispatch OpenPreferences after the reload"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
