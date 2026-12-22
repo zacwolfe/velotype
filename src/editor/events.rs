@@ -1368,10 +1368,9 @@ impl Editor {
     /// Returns `false` when the caret declines the step, leaving the caller to
     /// fall back to a plain viewport scroll. It declines when the viewport is
     /// unmeasured, when the caret's block has no painted bounds to page from,
-    /// or when the landing row is one the caret already occupies. A table cell
-    /// pages like any other painted block: its painted row is a measured
-    /// extent, so the step leaves the cell and lands on the next measured row
-    /// past it. None of those paths panics or scrolls out of range.
+    /// or when a geometric landing row is one the caret already occupies. A
+    /// table cell pages like any other painted block until the step reaches a
+    /// trailing table's final row, where it lands at the document endpoint.
     fn move_caret_by_page(
         &mut self,
         direction: i32,
@@ -1416,7 +1415,8 @@ impl Editor {
     /// the column anchor to carry, and the document-space travel. Returns
     /// `None` when the caret declines the step, for the same reasons
     /// [`Self::move_caret_by_page`] declines: an unmeasured viewport, a block
-    /// with no painted bounds, or a landing row the caret already occupies.
+    /// with no painted bounds, or a geometric landing row the caret already
+    /// occupies.
     fn page_landing(
         &mut self,
         direction: i32,
@@ -1456,19 +1456,28 @@ impl Editor {
             return None;
         };
         let signed_page = if direction > 0 { page } else { -page };
-        let Some((target_id, target_offset, target_row_y)) =
-            self.caret_row_at_painted_y(origin.row_y + signed_page, direction, cx)
-        else {
-            return None;
+        let target_y = origin.row_y + signed_page;
+        let (target_id, target_offset, target_row_y) =
+            self.caret_row_at_painted_y(target_y, direction, cx)?;
+        // Geometry picks the first cell at a shared row top. At the document
+        // boundary, use the final cell's exact offset instead of a row start.
+        let table_end = if direction > 0
+            && let Some((end, offset)) = self.document_end_caret_target(cx)
+            && end.read(cx).is_table_cell()
+            && let Some(bounds) = end.read(cx).last_bounds
+            && target_y >= bounds.top()
+        {
+            Some((end.entity_id(), offset, bounds.top()))
+        } else {
+            None
         };
-        // A step that lands back on the row the caret already occupies has
-        // nowhere to go: at either end of the document the nearest row on the
-        // travel side is the caret's own row, and stepping onto that row's start
-        // would drag the caret backwards. Decline so the caller's scroll-only
-        // step takes over and clamps against the viewport it cannot leave.
-        if target_id == head.entity_id() && target_row_y == origin.row_y {
-            return None;
-        }
+        let (target_id, target_offset, target_row_y, preferred_x) = match table_end {
+            Some((id, offset, row_y)) => (id, offset, row_y, None),
+            // A geometric step onto the current row would drag the caret back
+            // to its start. Leave that step to viewport scrolling alone.
+            None if target_id == head.entity_id() && target_row_y == origin.row_y => return None,
+            None => (target_id, target_offset, target_row_y, origin.preferred_x),
+        };
         if self.focusable_entity_by_id(target_id).is_none() {
             return None;
         }
@@ -1477,7 +1486,7 @@ impl Editor {
             head_id: head.entity_id(),
             target_id,
             target_offset,
-            preferred_x: origin.preferred_x,
+            preferred_x,
             travelled,
         })
     }
