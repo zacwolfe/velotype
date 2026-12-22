@@ -1735,6 +1735,8 @@ pub(crate) struct PreferencesWindow {
     /// `(row, key)` indices. Used to check whether the pointer is still
     /// physically inside a chip when a hover-end arrives for a non-mouse
     /// reason (keyboard input suppresses hover in the hit-testing modality).
+    /// Cleared at the start of every `render` and repopulated by the frame's
+    /// prepaint, so it only ever describes the chips painted last frame.
     shortcut_chip_bounds: Rc<RefCell<std::collections::HashMap<(usize, usize), Bounds<Pixels>>>>,
     /// Draft visibility of the status bar.
     status_bar_enabled: bool,
@@ -6115,6 +6117,30 @@ impl Render for PreferencesWindow {
         // Rebuilt below by each visible tab target during prepaint.
         self.tab_stops.borrow_mut().clear();
         self.preference_row_children.borrow_mut().clear();
+        // Reconcile the hovered chip against the live pointer before painting,
+        // so a hover-end GPUI swallowed (keyboard input suppresses hover in the
+        // hit-testing modality) cannot latch the remove control on: the
+        // recorded bounds describe the previous frame, so if the pointer has
+        // since left them the chip is no longer hovered and this frame paints
+        // it hidden. Leaving the Shortcuts page drops the latch outright.
+        if self.nav == PreferencesNav::Shortcuts {
+            if let Some(key) = self.hovered_shortcut_chip {
+                let pointer = window.mouse_position();
+                let still_inside = self
+                    .shortcut_chip_bounds
+                    .borrow()
+                    .get(&key)
+                    .is_some_and(|bounds| bounds.contains(&pointer));
+                if !still_inside {
+                    self.hovered_shortcut_chip = None;
+                }
+            }
+        } else {
+            self.hovered_shortcut_chip = None;
+        }
+        // Rebuilt below by each chip's prepaint, so stale bounds from removed
+        // chips or a previously shown page can never re-validate a stale latch.
+        self.shortcut_chip_bounds.borrow_mut().clear();
         let titlebar_height = custom_titlebar_height(window, d);
 
         let nav_list_focused = self.focus_handle.is_focused(window);
