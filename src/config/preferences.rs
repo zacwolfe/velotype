@@ -5142,6 +5142,16 @@ impl PreferencesWindow {
     ) {
         self.recording_shortcut = Some(command);
         self.shortcut_error = None;
+        // Recording replaces the row's chips with the recording chip, so any
+        // stored hover on this row now names a chip that is no longer there.
+        if let Some((hovered_row, _)) = self.hovered_shortcut_chip {
+            if shortcut_definitions()
+                .get(hovered_row)
+                .is_some_and(|definition| definition.command == command)
+            {
+                self.hovered_shortcut_chip = None;
+            }
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -5156,6 +5166,16 @@ impl PreferencesWindow {
         cx: &mut Context<Self>,
     ) {
         self.keybindings = reset_shortcut_key(&self.keybindings, command);
+        // Reset can rebuild this row's chips, so a stored hover index on this
+        // row no longer names the chip that was hovered.
+        if let Some((hovered_row, _)) = self.hovered_shortcut_chip {
+            if shortcut_definitions()
+                .get(hovered_row)
+                .is_some_and(|definition| definition.command == command)
+            {
+                self.hovered_shortcut_chip = None;
+            }
+        }
         if self.recording_shortcut == Some(command) {
             self.recording_shortcut = None;
         }
@@ -5177,6 +5197,9 @@ impl PreferencesWindow {
             return false;
         }
         self.keybindings = remove_shortcut_key(&self.keybindings, command, key_index);
+        // Every chip after the removed index shifts down, so an index-based
+        // hover can no longer name the chip the pointer is over.
+        self.hovered_shortcut_chip = None;
         if self.recording_shortcut == Some(command) {
             self.recording_shortcut = None;
         }
@@ -5185,8 +5208,9 @@ impl PreferencesWindow {
         true
     }
 
-    /// Click handler for a chip's remove control. Focuses the remove control's
-    /// tab stop before the keystroke disappears.
+    /// Click handler for a chip's remove control. Removes the keystroke first,
+    /// then hands keyboard focus to a control in the same row that survives the
+    /// removal: the row's Record tab stop.
     fn remove_shortcut_chip(
         &mut self,
         command: ShortcutCommand,
@@ -5196,9 +5220,13 @@ impl PreferencesWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tab_key = shortcut_remove_tab_key(index, key_index);
-        self.focus_clicked_tab(&tab_key, window, cx);
-        self.remove_shortcut_key_at(command, key_index, window, cx);
+        if !self.remove_shortcut_key_at(command, key_index, window, cx) {
+            return;
+        }
+        // The remove control disappears with the chip, so focus must land on a
+        // surviving in-row tab stop instead of the deleted control.
+        let record_key = format!("prefs-tab-shortcut-{index}-record");
+        self.focus_clicked_tab(&record_key, window, cx);
     }
 
     /// Captures a nonrepeated key, rejecting invalid/conflicting bindings; Escape cancels.
@@ -5251,6 +5279,16 @@ impl PreferencesWindow {
         // replacing them, so previously assigned chips stay in place.
         if let Some(updated) = append_shortcut_key(&self.keybindings, command, &key) {
             self.keybindings = updated;
+            // Appending rebuilds this row's chips, so a stored hover on the row
+            // may name a chip index that has just moved.
+            if let Some((hovered_row, _)) = self.hovered_shortcut_chip {
+                if shortcut_definitions()
+                    .get(hovered_row)
+                    .is_some_and(|definition| definition.command == command)
+                {
+                    self.hovered_shortcut_chip = None;
+                }
+            }
         }
         self.recording_shortcut = None;
         self.shortcut_error = None;
@@ -5446,7 +5484,11 @@ impl PreferencesWindow {
             ));
         } else {
             for (key_index, key) in keys.iter().enumerate() {
-                let chip_id = format!("preferences-shortcut-chip-{index}-{key_index}");
+                // The chip's element id carries the keystroke it shows, so a chip
+                // that survives a removal as a different keystroke is a fresh
+                // element: its hover listener runs again when the pointer lands
+                // on it instead of reusing the previous chip's hover state.
+                let chip_id = format!("preferences-shortcut-chip-{index}-{key_index}-{key}");
                 let remove_key = (index, key_index);
                 let chip = self.shortcut_key_chip(
                     &chip_id,
@@ -13321,6 +13363,114 @@ mod tests {
             rendered_chip_count(cx, window, row),
             remaining,
             "the row should render one fewer chip after the pointer removal"
+        );
+    }
+
+    /// After a hovered chip is removed, its stored hover index is cleared, so a
+    /// chip recreated at the same (row, key) index (e.g. by Reset) renders its
+    /// remove control hidden/inactive until the pointer actually hovers it.
+    #[gpui::test]
+    async fn shortcut_chip_pointer_remove_clears_stale_hover_for_recreated_chip(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let before = draft_shortcut_keys(cx, window, command);
+        assert!(
+            before.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        hover_chip_and_click_remove(cx, window, row, 0);
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            before[1..].to_vec(),
+            "clicking the revealed remove control removes key index 0"
+        );
+
+        // The pointer leaves the row after the removal: the stale hover index
+        // must already have been invalidated, and no chip may own hover.
+        let window_bounds = preferences_window_bounds(cx, window);
+        let away = point_outside_window(window_bounds);
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(away, None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "removing the hovered chip and leaving the row must leave no hovered-chip index"
+        );
+
+        // Reset rebuilds the row's chips, recreating the (row, 0) chip. The
+        // pointer is not on it, so its remove control must stay hidden/inactive.
+        window
+            .update(cx, |view, window, cx| {
+                view.reset_shortcut(command, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            before,
+            "reset restores the command's default keystrokes"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "a chip recreated at the old index must not inherit the stale hover"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "the recreated chip's remove control should paint hidden/inactive"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no recreated chip's remove control should be clickable without a live hover"
+        );
+    }
+
+    /// A successful chip removal moves keyboard focus to a surviving in-row
+    /// control - the row's Record tab stop - never to the removed remove control.
+    #[gpui::test]
+    async fn shortcut_chip_pointer_remove_focuses_row_record_stop(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let before = draft_shortcut_keys(cx, window, command);
+        assert!(
+            before.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        hover_chip_and_click_remove(cx, window, row, 0);
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            before[1..].to_vec(),
+            "clicking the revealed remove control removes key index 0"
+        );
+
+        let expected = format!("prefs-tab-shortcut-{row}-record");
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(expected.as_str()),
+            "removal should move focus to the row's surviving Record tab stop"
+        );
+        assert!(
+            !focused_stop_key(cx, window)
+                .as_deref()
+                .is_some_and(|key| key.contains("-remove-")),
+            "focus must never stay on a removed chip's remove control"
         );
     }
 
