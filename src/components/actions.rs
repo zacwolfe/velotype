@@ -944,19 +944,35 @@ fn legacy_shortcut_ids(definition: ShortcutDefinition) -> &'static [&'static str
     }
 }
 
+/// Normalizes one stored user override.
+///
+/// A stored empty list is a real "fully unbound" override and normalizes to an
+/// empty key list; a missing entry stays `None` so the default keys apply.
+/// Stored keys that fail keystroke parsing are dropped, matching the previous
+/// fall-back-to-defaults behavior.
+fn normalize_stored_shortcut_keys(keys: &[String]) -> Option<Vec<String>> {
+    if keys.is_empty() {
+        return Some(Vec::new());
+    }
+    normalize_shortcut_keys(keys)
+}
+
 /// Reads a user shortcut override, preferring the current id before aliases.
+///
+/// The returned list is `Some(vec![])` when the user explicitly unbound the
+/// command and `None` when the command has no override at all.
 fn configured_shortcut_keys(
     definition: ShortcutDefinition,
     config: &BTreeMap<String, Vec<String>>,
 ) -> Option<Vec<String>> {
     config
         .get(definition.id)
-        .and_then(|keys| normalize_shortcut_keys(keys))
+        .and_then(|keys| normalize_stored_shortcut_keys(keys))
         .or_else(|| {
             legacy_shortcut_ids(definition).iter().find_map(|id| {
                 config
                     .get(*id)
-                    .and_then(|keys| normalize_shortcut_keys(keys))
+                    .and_then(|keys| normalize_stored_shortcut_keys(keys))
             })
         })
 }
@@ -968,6 +984,10 @@ fn shortcuts_conflict(
     right: ShortcutDefinition,
     right_keys: &[String],
 ) -> bool {
+    // An explicitly unbound command (empty key list) never conflicts.
+    if left_keys.is_empty() || right_keys.is_empty() {
+        return false;
+    }
     left.context == right.context && left_keys.iter().any(|key| right_keys.contains(key))
 }
 
@@ -984,6 +1004,11 @@ pub(crate) fn normalize_shortcut_config(
         effective.insert(
             definition.id,
             match custom {
+                // Commands with no platform defaults already resolve to an empty
+                // key list, so an empty override stays equivalent to them.
+                Some(keys) if keys.is_empty() && default_keys(*definition).is_empty() => {
+                    (false, Vec::new())
+                }
                 Some(keys) if keys != default_keys(*definition) => (true, keys),
                 _ => (false, default_keys(*definition)),
             },
@@ -1041,6 +1066,75 @@ pub(crate) fn resolved_shortcut_keys(
         .get(definition.id)
         .cloned()
         .unwrap_or_else(|| default_keys(*definition))
+}
+
+/// Appends a keystroke to a command's resolved key list.
+///
+/// Returns the updated override map, or `None` when the keystroke cannot be
+/// parsed (invalid or IME in progress). The recorded list keeps the existing
+/// resolved keys in order and deduplicates the appended key; when the result
+/// matches the platform defaults the override is dropped so the command falls
+/// back to its defaults.
+pub(crate) fn append_shortcut_key(
+    config: &BTreeMap<String, Vec<String>>,
+    command: ShortcutCommand,
+    key: &str,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let definition = SHORTCUT_DEFINITIONS
+        .iter()
+        .find(|definition| definition.command == command)?;
+    let normalized = normalize_shortcut_keys(&[key.to_string()])?;
+    let appended = normalized.first()?;
+
+    let mut keys = normalize_shortcut_config(config)
+        .get(definition.id)
+        .cloned()
+        .unwrap_or_else(|| default_keys(*definition));
+    if !keys.iter().any(|existing| existing == appended) {
+        keys.push(appended.clone());
+    }
+
+    let mut updated = config.clone();
+    if keys == default_keys(*definition) {
+        updated.remove(definition.id);
+    } else {
+        updated.insert(definition.id.to_string(), keys);
+    }
+    Some(updated)
+}
+
+/// Removes one keystroke, by index, from a command's resolved key list.
+///
+/// Remaining keys keep their order. Removing the final key stores an explicit
+/// empty override so the command stays unbound instead of reverting to its
+/// defaults.
+pub(crate) fn remove_shortcut_key(
+    config: &BTreeMap<String, Vec<String>>,
+    command: ShortcutCommand,
+    key_index: usize,
+) -> BTreeMap<String, Vec<String>> {
+    let Some(definition) = SHORTCUT_DEFINITIONS
+        .iter()
+        .find(|definition| definition.command == command)
+    else {
+        return config.clone();
+    };
+
+    let mut keys = normalize_shortcut_config(config)
+        .get(definition.id)
+        .cloned()
+        .unwrap_or_else(|| default_keys(*definition));
+    if key_index < keys.len() {
+        keys.remove(key_index);
+    }
+
+    let mut updated = config.clone();
+    if keys == default_keys(*definition) {
+        updated.remove(definition.id);
+    } else {
+        updated.insert(definition.id.to_string(), keys);
+    }
+    updated
 }
 
 /// Finds the first command conflicting with valid proposed keys, if any.
@@ -1163,6 +1257,8 @@ pub(crate) fn resolved_keybindings(config: &BTreeMap<String, Vec<String>>) -> Ve
             .get(definition.id)
             .cloned()
             .unwrap_or_else(|| default_keys(*definition));
+        // Commands whose resolved key list is empty (explicitly unbound) get no
+        // GPUI key bindings at all.
         bindings.extend(
             keys.iter()
                 .map(|key| key_binding_for(definition.command, key, definition.context)),
@@ -1190,9 +1286,10 @@ pub(crate) fn init_with_keybindings(cx: &mut App, config: &BTreeMap<String, Vec<
 #[cfg(test)]
 mod tests {
     use super::{
-        ShortcutCategory, ShortcutCommand, ShortcutPlatform, current_shortcut_platform,
-        default_keys_for, default_primary_shortcut_key_for, normalize_shortcut_config,
-        platform_default_keys, resolved_shortcut_keys, shortcut_conflict_for,
+        ShortcutCategory, ShortcutCommand, ShortcutPlatform, append_shortcut_key,
+        current_shortcut_platform, default_keys_for, default_primary_shortcut_key_for,
+        normalize_shortcut_config, platform_default_keys, remove_shortcut_key,
+        resolved_keybindings, resolved_shortcut_keys, shortcut_conflict_for,
         shortcut_definitions,
     };
     use std::collections::{BTreeMap, BTreeSet};
@@ -1752,6 +1849,253 @@ mod tests {
             resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::OpenPreferences),
             vec!["cmd-,".to_string(), "ctrl-,".to_string()]
         );
+    }
+
+    #[test]
+    fn shortcut_key_model_append_extends_default_list() {
+        let defaults = resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SaveDocument);
+        let updated =
+            append_shortcut_key(&BTreeMap::new(), ShortcutCommand::SaveDocument, "ctrl-alt-s")
+                .expect("valid keystroke appends");
+
+        let mut expected = defaults.clone();
+        expected.push("ctrl-alt-s".to_string());
+        assert_eq!(
+            resolved_shortcut_keys(&updated, ShortcutCommand::SaveDocument),
+            expected
+        );
+        assert_eq!(
+            normalize_shortcut_config(&updated).get("save_document"),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn shortcut_key_model_append_deduplicates_existing_key() {
+        // Appending a key the command already resolves to keeps a single copy.
+        let mut config = BTreeMap::new();
+        config.insert(
+            "save_document".to_string(),
+            vec![
+                "ctrl-alt-s".to_string(),
+                "ctrl-alt-shift-s".to_string(),
+            ],
+        );
+        let updated = append_shortcut_key(&config, ShortcutCommand::SaveDocument, "ctrl-alt-s")
+            .expect("duplicate of an existing key stays valid");
+
+        assert_eq!(
+            updated.get("save_document"),
+            Some(&vec![
+                "ctrl-alt-s".to_string(),
+                "ctrl-alt-shift-s".to_string(),
+            ])
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&updated, ShortcutCommand::SaveDocument),
+            vec![
+                "ctrl-alt-s".to_string(),
+                "ctrl-alt-shift-s".to_string(),
+            ]
+        );
+        assert_eq!(
+            normalize_shortcut_config(&updated).get("save_document"),
+            Some(&vec![
+                "ctrl-alt-s".to_string(),
+                "ctrl-alt-shift-s".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn shortcut_key_model_append_reaching_defaults_clears_override() {
+        // A recorded list equal to the defaults is not stored as an override;
+        // editing it records the remaining keys in order.
+        let defaults = resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SaveDocument);
+        let mut config = BTreeMap::new();
+        config.insert("save_document".to_string(), defaults.clone());
+        let cleared = remove_shortcut_key(&config, ShortcutCommand::SaveDocument, 0);
+        assert_eq!(
+            cleared.get("save_document"),
+            Some(&defaults[1..].to_vec())
+        );
+        // Removing every recorded key leaves an explicit unbound override.
+        let unbound = remove_shortcut_key(&cleared, ShortcutCommand::SaveDocument, 0);
+        assert_eq!(unbound.get("save_document"), Some(&Vec::<String>::new()));
+        assert!(resolved_shortcut_keys(&unbound, ShortcutCommand::SaveDocument).is_empty());
+
+        // A recorded list that already differs from the defaults keeps the
+        // appended key in order instead of collapsing onto the defaults.
+        let mut partial = BTreeMap::new();
+        let default_list =
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::OpenPreferences);
+        assert!(default_list.len() > 1, "open-preferences has two defaults");
+        partial.insert(
+            "open_preferences".to_string(),
+            default_list[..default_list.len() - 1].to_vec(),
+        );
+        let still_custom =
+            append_shortcut_key(&partial, ShortcutCommand::OpenPreferences, "ctrl-alt-p")
+                .expect("valid keystroke appends");
+        assert_eq!(
+            still_custom.get("open_preferences"),
+            Some(&vec![default_list[0].clone(), "ctrl-alt-p".to_string()])
+        );
+
+        // Starting from a recorded list, appending a key that completes the
+        // platform defaults drops the override again.
+        partial.clear();
+        partial.insert("open_preferences".to_string(), default_list[1..].to_vec());
+        let restored = append_shortcut_key(
+            &partial,
+            ShortcutCommand::OpenPreferences,
+            &default_list[0],
+        )
+        .expect("valid keystroke appends");
+        assert_eq!(
+            restored.get("open_preferences"),
+            Some(&vec![
+                default_list[1].clone(),
+                default_list[0].clone(),
+            ])
+        );
+
+        // A single-default command that is rebound exactly to its defaults has
+        // the override removed entirely.
+        let mut single = BTreeMap::new();
+        single.insert("select_all".to_string(), Vec::new());
+        let select_all_defaults =
+            resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SelectAll);
+        assert_eq!(select_all_defaults.len(), 1, "select-all has one host default");
+        let rebound =
+            append_shortcut_key(&single, ShortcutCommand::SelectAll, &select_all_defaults[0])
+                .expect("valid keystroke appends");
+        assert!(!rebound.contains_key("select_all"));
+        assert_eq!(
+            resolved_shortcut_keys(&rebound, ShortcutCommand::SelectAll),
+            select_all_defaults
+        );
+    }
+
+    #[test]
+    fn shortcut_key_model_append_rejects_invalid_and_ime_keys() {
+        assert!(
+            append_shortcut_key(&BTreeMap::new(), ShortcutCommand::SaveDocument, "").is_none()
+        );
+        assert!(
+            append_shortcut_key(&BTreeMap::new(), ShortcutCommand::SaveDocument, "not-a-key")
+                .is_none()
+        );
+        assert!(
+            append_shortcut_key(&BTreeMap::new(), ShortcutCommand::SaveDocument, "ime-compose")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shortcut_key_model_remove_middle_key_keeps_order() {
+        let mut config = BTreeMap::new();
+        config.insert(
+            "save_document".to_string(),
+            vec![
+                "ctrl-alt-s".to_string(),
+                "ctrl-alt-shift-s".to_string(),
+                "ctrl-alt-u".to_string(),
+            ],
+        );
+
+        let updated = remove_shortcut_key(&config, ShortcutCommand::SaveDocument, 1);
+        assert_eq!(
+            updated.get("save_document"),
+            Some(&vec!["ctrl-alt-s".to_string(), "ctrl-alt-u".to_string()])
+        );
+        assert_eq!(
+            resolved_shortcut_keys(&updated, ShortcutCommand::SaveDocument),
+            vec!["ctrl-alt-s".to_string(), "ctrl-alt-u".to_string()]
+        );
+    }
+
+    #[test]
+    fn shortcut_key_model_remove_last_key_stores_unbound_override() {
+        let mut config = BTreeMap::new();
+        config.insert("save_document".to_string(), vec!["ctrl-alt-s".to_string()]);
+
+        let updated = remove_shortcut_key(&config, ShortcutCommand::SaveDocument, 0);
+        assert_eq!(updated.get("save_document"), Some(&Vec::<String>::new()));
+
+        let normalized = normalize_shortcut_config(&updated);
+        assert_eq!(
+            normalized.get("save_document"),
+            Some(&Vec::<String>::new())
+        );
+        assert!(resolved_shortcut_keys(&updated, ShortcutCommand::SaveDocument).is_empty());
+        assert!(
+            resolved_keybindings(&updated)
+                .iter()
+                .all(|binding| binding.action().name() != "save_document")
+        );
+    }
+
+    #[test]
+    fn shortcut_key_model_remove_last_default_key_unbinds_command() {
+        let defaults = resolved_shortcut_keys(&BTreeMap::new(), ShortcutCommand::SelectAll);
+        let mut config = BTreeMap::new();
+        for _ in 0..defaults.len() {
+            config = remove_shortcut_key(&config, ShortcutCommand::SelectAll, 0);
+        }
+
+        assert_eq!(config.get("select_all"), Some(&Vec::<String>::new()));
+        assert!(
+            resolved_shortcut_keys(&config, ShortcutCommand::SelectAll).is_empty(),
+            "removing every default key leaves the command unbound"
+        );
+        assert_eq!(
+            normalize_shortcut_config(&config).get("select_all"),
+            Some(&Vec::<String>::new())
+        );
+    }
+
+    #[test]
+    fn shortcut_key_model_unbound_command_does_not_conflict() {
+        let mut config = BTreeMap::new();
+        config.insert("copy".to_string(), Vec::new());
+
+        // Copy is unbound, so binding its default keys to another command is fine.
+        assert!(
+            shortcut_conflict_for(
+                ShortcutCommand::Cut,
+                &["cmd-c".to_string()],
+                &config
+            )
+            .is_none()
+        );
+
+        // ... and the unbound override survives normalization intact.
+        let normalized = normalize_shortcut_config(&config);
+        assert_eq!(normalized.get("copy"), Some(&Vec::<String>::new()));
+        assert!(resolved_shortcut_keys(&config, ShortcutCommand::Copy).is_empty());
+    }
+
+    #[test]
+    fn shortcut_key_model_legacy_select_all_mapping_still_works() {
+        let mut config = BTreeMap::new();
+        config.insert(
+            "select_all_source_text".to_string(),
+            vec!["ctrl-shift-a".to_string()],
+        );
+
+        assert_eq!(
+            resolved_shortcut_keys(&config, ShortcutCommand::SelectAll),
+            vec!["ctrl-shift-a".to_string()]
+        );
+        let appended = append_shortcut_key(&config, ShortcutCommand::SelectAll, "ctrl-shift-b")
+            .expect("valid keystroke appends");
+        assert_eq!(
+            resolved_shortcut_keys(&appended, ShortcutCommand::SelectAll),
+            vec!["ctrl-shift-a".to_string(), "ctrl-shift-b".to_string()]
+        );
+        let normalized = normalize_shortcut_config(&appended);
+        assert!(!normalized.contains_key("select_all_source_text"));
     }
 
     #[test]
