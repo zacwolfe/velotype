@@ -1460,10 +1460,13 @@ impl Editor {
         let (target_id, target_offset, target_row_y) =
             self.caret_row_at_painted_y(target_y, direction, cx)?;
         // Geometry picks the first cell at a shared row top. At the document
-        // boundary, use the final cell's exact offset instead of a row start.
+        // boundary, use the final cell's exact offset instead of a row start,
+        // provided the trailing table painted in the previous frame so its
+        // cached bounds belong to the current scroll offset.
         let table_end = if direction > 0
             && let Some((end, offset)) = self.document_end_caret_target(cx)
             && end.read(cx).is_table_cell()
+            && self.table_cell_painted_in_previous_frame(end.entity_id())
             && let Some(bounds) = end.read(cx).last_bounds
             && target_y >= bounds.top()
         {
@@ -1546,6 +1549,26 @@ impl Editor {
         self.prev_painted_visible
             .iter()
             .any(|&(start, end)| outer_index >= start && outer_index < end)
+    }
+
+    /// Whether a rendered-grid table cell (or non-windowed row) painted in the
+    /// previous frame. Cell entities are not entries in `visible_blocks()`, so
+    /// their paint window comes from their owning table container's visible
+    /// index.
+    fn table_cell_painted_in_previous_frame(&self, entity_id: EntityId) -> bool {
+        let Some(visible_index) = self
+            .document
+            .visible_index_for_entity_id(entity_id)
+            .or_else(|| {
+                self.table_cell_binding(entity_id).and_then(|binding| {
+                    self.document
+                        .visible_index_for_entity_id(binding.table_block.entity_id())
+                })
+            })
+        else {
+            return true;
+        };
+        self.outer_index_painted_in_previous_frame(visible_index)
     }
 
     /// The caret row a page step lands on for `target_y` in viewport-content
