@@ -1011,6 +1011,28 @@ pub(crate) fn load_or_create_app_preferences() -> anyhow::Result<AppPreferences>
     load_or_create_app_preferences_with_dirs_and_locales(&dirs, sys_locale::get_locales())
 }
 
+/// Decodes the `[keybindings]` table into user shortcut overrides.
+///
+/// Only an array that was empty *before* string filtering means the command is
+/// explicitly unbound; a nonempty array with no usable string entries is
+/// malformed and is dropped entirely so the platform defaults still apply.
+fn decode_shortcut_keybindings(table: &toml::map::Map<String, toml::Value>) -> BTreeMap<String, Vec<String>> {
+    table
+        .iter()
+        .filter_map(|(key, value)| {
+            let entries = value.as_array()?;
+            let keys = entries
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect::<Vec<_>>();
+            if !entries.is_empty() && keys.is_empty() {
+                return None;
+            }
+            Some((key.clone(), keys))
+        })
+        .collect()
+}
+
 /// Extracts known settings with per-field defaults and independent font validation.
 fn app_preferences_from_toml_value(
     value: &toml::Value,
@@ -1051,19 +1073,7 @@ fn app_preferences_from_toml_value(
     let keybindings = value
         .get("keybindings")
         .and_then(|keybindings| keybindings.as_table())
-        .map(|table| {
-            table
-                .iter()
-                .filter_map(|(key, value)| {
-                    let keys = value
-                        .as_array()?
-                        .iter()
-                        .filter_map(|value| value.as_str().map(str::to_string))
-                        .collect::<Vec<_>>();
-                    Some((key.clone(), keys))
-                })
-                .collect::<BTreeMap<_, _>>()
-        })
+        .map(decode_shortcut_keybindings)
         .map(|keybindings| normalize_shortcut_config(&keybindings))
         .unwrap_or_default();
 
@@ -8202,6 +8212,172 @@ mod tests {
         let text =
             std::fs::read_to_string(dirs.app_config_file()).expect("config.toml should exist");
         assert!(text.contains("[language]"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shortcut_toml_unbind_nonstring_entries_fall_back_to_defaults() {
+        let root = std::env::temp_dir().join(format!(
+            "velotype-preferences-shortcut-nonstring-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root should exist");
+        let dirs = VelotypeConfigDirs::from_root(&root);
+        std::fs::write(
+            dirs.app_config_file(),
+            r#"
+                [keybindings]
+                delete_back = [42]
+                delete = [true, []]
+            "#,
+        )
+        .expect("malformed shortcut preferences should be written");
+
+        // Loading normalizes and rewrites the file.
+        let preferences = load_or_create_app_preferences_with_dirs_and_locales(&dirs, ["en-US"])
+            .expect("preferences should load");
+        assert!(!preferences.keybindings.contains_key("delete_back"));
+        assert!(!preferences.keybindings.contains_key("delete"));
+        let defaults = BTreeMap::new();
+        assert_eq!(
+            crate::components::resolved_shortcut_keys(
+                &preferences.keybindings,
+                crate::components::ShortcutCommand::DeleteBack,
+            ),
+            crate::components::resolved_shortcut_keys(
+                &defaults,
+                crate::components::ShortcutCommand::DeleteBack,
+            )
+        );
+        assert_eq!(
+            crate::components::resolved_shortcut_keys(
+                &preferences.keybindings,
+                crate::components::ShortcutCommand::Delete,
+            ),
+            crate::components::resolved_shortcut_keys(
+                &defaults,
+                crate::components::ShortcutCommand::Delete,
+            )
+        );
+
+        // The normalization rewrite must not persist an explicit unbind.
+        let text =
+            std::fs::read_to_string(dirs.app_config_file()).expect("config.toml should exist");
+        let value = toml::from_str::<toml::Value>(&text).expect("rewritten file should be TOML");
+        let rewritten = value
+            .get("keybindings")
+            .and_then(|keybindings| keybindings.as_table());
+        assert!(
+            rewritten
+                .map(|table| !table.contains_key("delete_back"))
+                .unwrap_or(true),
+            "delete_back must not be rewritten as an override: {text}"
+        );
+        assert!(!text.contains("delete_back = []"));
+
+        // A deep restart keeps the platform defaults.
+        let reloaded = read_app_preferences_with_dirs(&dirs).expect("preferences should reload");
+        assert!(!reloaded.keybindings.contains_key("delete_back"));
+        assert_eq!(
+            crate::components::resolved_shortcut_keys(
+                &reloaded.keybindings,
+                crate::components::ShortcutCommand::DeleteBack,
+            ),
+            crate::components::resolved_shortcut_keys(
+                &defaults,
+                crate::components::ShortcutCommand::DeleteBack,
+            )
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shortcut_toml_unbind_empty_array_round_trips_as_unbound() {
+        let root = std::env::temp_dir().join(format!(
+            "velotype-preferences-shortcut-unbind-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root should exist");
+        let dirs = VelotypeConfigDirs::from_root(&root);
+        std::fs::write(
+            dirs.app_config_file(),
+            r#"
+                [keybindings]
+                delete_back = []
+            "#,
+        )
+        .expect("unbound shortcut preferences should be written");
+
+        let preferences = load_or_create_app_preferences_with_dirs_and_locales(&dirs, ["en-US"])
+            .expect("preferences should load");
+        assert_eq!(
+            preferences.keybindings.get("delete_back"),
+            Some(&Vec::new())
+        );
+        assert!(
+            crate::components::resolved_shortcut_keys(
+                &preferences.keybindings,
+                crate::components::ShortcutCommand::DeleteBack,
+            )
+            .is_empty(),
+            "an explicit unbind must not resolve to platform defaults"
+        );
+
+        // The normalization rewrite persists the literal empty array.
+        let rewritten =
+            std::fs::read_to_string(dirs.app_config_file()).expect("config.toml should exist");
+        assert!(
+            rewritten.contains("delete_back = []"),
+            "normalization must persist the unbind: {rewritten}"
+        );
+
+        // Saving an unchanged model keeps the same representation.
+        save_app_preferences_with_dirs(&preferences, &dirs).expect("preferences should save");
+        let saved = std::fs::read_to_string(dirs.app_config_file()).expect("config.toml exists");
+        assert!(saved.contains("delete_back = []"));
+
+        let reloaded = read_app_preferences_with_dirs(&dirs).expect("preferences should reload");
+        assert_eq!(reloaded.keybindings.get("delete_back"), Some(&Vec::new()));
+        assert!(
+            crate::components::resolved_shortcut_keys(
+                &reloaded.keybindings,
+                crate::components::ShortcutCommand::DeleteBack,
+            )
+            .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shortcut_toml_unbind_mixed_array_keeps_valid_keystrokes() {
+        let root = std::env::temp_dir().join(format!(
+            "velotype-preferences-shortcut-mixed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root should exist");
+        let dirs = VelotypeConfigDirs::from_root(&root);
+        std::fs::write(
+            dirs.app_config_file(),
+            r#"
+                [keybindings]
+                delete_back = [42, "ctrl-alt-b", true]
+            "#,
+        )
+        .expect("mixed shortcut preferences should be written");
+
+        let preferences = load_or_create_app_preferences_with_dirs_and_locales(&dirs, ["en-US"])
+            .expect("preferences should load");
+        assert_eq!(
+            preferences.keybindings.get("delete_back"),
+            Some(&vec!["ctrl-alt-b".to_string()])
+        );
+        assert_eq!(
+            crate::components::resolved_shortcut_keys(
+                &preferences.keybindings,
+                crate::components::ShortcutCommand::DeleteBack,
+            ),
+            vec!["ctrl-alt-b".to_string()]
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
