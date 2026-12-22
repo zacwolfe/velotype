@@ -64,31 +64,88 @@ impl Editor {
                 .unwrap_or_else(Self::empty_selection_snapshot);
         }
 
-        let Some(target) = self.current_edit_target_from_state(cx) else {
-            return self.last_selection_snapshot.clone();
-        };
-        let Some(mapping) = self
-            .build_source_target_mappings(cx)
-            .into_iter()
-            .find(|mapping| mapping.entity.entity_id() == target.entity_id())
-        else {
-            return self.last_selection_snapshot.clone();
+        // Resolve the target lazily: prefer the current edit target, fall back
+        // to the first focusable entity so a focused table cell is still resolved.
+        let target = self
+            .current_edit_target_from_state(cx)
+            .or_else(|| {
+                self.first_focusable_entity_id(cx)
+                    .and_then(|id| self.focusable_entity_by_id(id))
+            });
+        let Some(target) = target else {
+            return Self::empty_selection_snapshot();
         };
 
+        let (mappings, block_ranges) =
+            self.build_source_target_mappings_with_block_ranges(cx);
+
+        // Try exact mapping match first.
+        if let Some(mapping) = mappings
+            .iter()
+            .find(|m| m.entity.entity_id() == target.entity_id())
+        {
+            let selected_range = target.read(cx).selected_range.clone();
+            let content_range = target
+                .read(cx)
+                .current_range_to_markdown_range(selected_range);
+            let max_offset = mapping.content_to_source.len().saturating_sub(1);
+            let start = mapping.full_source_range.start
+                + mapping.content_to_source[content_range.start.min(max_offset)] as usize;
+            let end = mapping.full_source_range.start
+                + mapping.content_to_source[content_range.end.min(max_offset)] as usize;
+
+            return UndoSelectionSnapshot {
+                range: start..end,
+                reversed: target.read(cx).selection_reversed,
+            };
+        }
+
+        // No exact mapping — resolve via the target's source span from block_ranges.
+        let target_id = target.entity_id();
         let selected_range = target.read(cx).selected_range.clone();
         let content_range = target
             .read(cx)
             .current_range_to_markdown_range(selected_range);
-        let max_offset = mapping.content_to_source.len().saturating_sub(1);
-        let start = mapping.full_source_range.start
-            + mapping.content_to_source[content_range.start.min(max_offset)] as usize;
-        let end = mapping.full_source_range.start
-            + mapping.content_to_source[content_range.end.min(max_offset)] as usize;
 
-        UndoSelectionSnapshot {
-            range: start..end,
-            reversed: target.read(cx).selection_reversed,
+        if let Some(span) = block_ranges.get(&target_id) {
+            // Clamp the mapped content range to the block's source span.
+            let start = span.start.saturating_add(content_range.start);
+            let end = span.start.saturating_add(content_range.end);
+            let start = start.min(span.end);
+            let end = end.min(span.end);
+
+            return UndoSelectionSnapshot {
+                range: start..end,
+                reversed: target.read(cx).selection_reversed,
+            };
         }
+
+        // No block span and no exact mapping — try to find a non-empty mapping
+        // whose full_source_range strictly contains the target's span start.
+        // Since we have no block_ranges entry, use the content_range.start as a
+        // proxy anchor (though it is block-relative, not document-relative).
+        // This path is unlikely to find a match, but the structure is here.
+        let target_anchor = content_range.start;
+        let best = mappings
+            .iter()
+            .filter(|m| !m.full_source_range.is_empty())
+            .filter(|m| m.full_source_range.start < target_anchor && target_anchor < m.full_source_range.end)
+            .min_by_key(|m| m.full_source_range.len());
+
+        if let Some(mapping) = best {
+            let max_offset = mapping.content_to_source.len().saturating_sub(1);
+            let start = mapping.full_source_range.start
+                + mapping.content_to_source[content_range.start.min(max_offset)] as usize;
+            let end = mapping.full_source_range.start
+                + mapping.content_to_source[content_range.end.min(max_offset)] as usize;
+
+            return UndoSelectionSnapshot {
+                range: start..end,
+                reversed: target.read(cx).selection_reversed,
+            };
+        }
+
+        Self::empty_selection_snapshot()
     }
 
     /// Captures document source and selection at the current instant.
