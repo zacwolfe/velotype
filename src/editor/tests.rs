@@ -4618,6 +4618,179 @@ async fn document_end_table_markdown_mode_disabled_still_focuses_last_cell(
 }
 
 #[gpui::test]
+async fn document_end_table_page_down_reaches_final_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, document_end_table_markdown(), None)
+    });
+    document_end_table_prepare(&editor, cx);
+    editor.update(cx, |editor, cx| {
+        editor.set_vertical_scroll_offset(gpui::px(-1_000_000.0), cx);
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let (_origin_id, _origin_row, _origin_scroll) =
+        page_key_focus_table_cell_at(&editor, 0, 0, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let last_cell_id = editor.read_with(cx, |editor, cx| {
+        let row = document_end_table_last_row(editor, cx);
+        let cell = row.last().expect("last cell");
+        assert_eq!(editor.active_entity_id, Some(cell.entity_id()));
+        let block = cell.read(cx);
+        assert!(block.is_table_cell());
+        let len = block.visible_len();
+        assert!(len > 0);
+        assert_eq!(block.cursor_offset(), len);
+        assert_eq!(block.selected_range, len..len);
+        assert!(block.selected_range.end <= len);
+        cell.entity_id()
+    });
+
+    // A second Page Down at the resolved endpoint must not move back to
+    // column 0 or anywhere else.
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let row = document_end_table_last_row(editor, cx);
+        let cell = row.last().expect("last cell");
+        assert_eq!(cell.entity_id(), last_cell_id);
+        assert_eq!(editor.active_entity_id, Some(last_cell_id));
+        let block = cell.read(cx);
+        let len = block.visible_len();
+        assert_eq!(block.cursor_offset(), len);
+        assert_eq!(block.selected_range, len..len);
+        assert!(block.selected_range.end <= len);
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_shift_page_down_reaches_final_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, document_end_table_markdown(), None)
+    });
+    document_end_table_prepare(&editor, cx);
+    editor.update(cx, |editor, cx| {
+        editor.set_vertical_scroll_offset(gpui::px(-1_000_000.0), cx);
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let (origin_id, _origin_row, _origin_scroll) =
+        page_key_focus_table_cell_at(&editor, 0, 0, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step_extending(1, cx));
+    redraw(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let row = document_end_table_last_row(editor, cx);
+        let cell = row.last().expect("last cell");
+        let len = cell.read(cx).visible_len();
+        assert!(len > 0);
+        assert_ne!(origin_id, cell.entity_id());
+        let selection = editor
+            .cross_block_selection
+            .expect("cross-block selection across table rows");
+        assert_eq!(selection.anchor.entity_id, origin_id);
+        assert_eq!(selection.anchor.offset, 0);
+        assert_eq!(selection.focus.entity_id, cell.entity_id());
+        assert_eq!(selection.focus.offset, len);
+        assert!(selection.focus.offset <= len);
+        assert_eq!(editor.active_entity_id, Some(cell.entity_id()));
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_page_down_non_table_tail_unchanged(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = format!("{}\n\nTrailing paragraph", document_end_table_markdown());
+    let (editor, cx) = cx.add_window_view(|_, cx| Editor::from_markdown(cx, markdown, None));
+    document_end_table_prepare(&editor, cx);
+    editor.update(cx, |editor, cx| {
+        editor.set_vertical_scroll_offset(gpui::px(-1_000_000.0), cx);
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let (_origin_id, _origin_row, _origin_scroll) =
+        page_key_focus_table_cell_at(&editor, 0, 0, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let last = editor.document.visible_blocks().last().unwrap().entity.clone();
+        let block = last.read(cx);
+        assert_eq!(block.kind(), BlockKind::Paragraph);
+        assert_eq!(block.display_text(), "Trailing paragraph");
+        assert_eq!(editor.active_entity_id, Some(last.entity_id()));
+        assert!(!block.is_table_cell());
+        assert_eq!(block.cursor_offset(), 0);
+        assert_eq!(block.selected_range, 0..0);
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_page_down_tall_table_paging_preserved(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    // Keep the tall table as the document's trailing element so the redirect
+    // target exists and the guard proves it does not fire before the final row.
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("Intro paragraph before the tall table.".to_string());
+    lines.push(String::new());
+    lines.push("| Header | Column |".to_string());
+    lines.push("| --- | --- |".to_string());
+    for index in 0..40 {
+        lines.push(format!("| cell {index} | data {index} |"));
+    }
+    let markdown = lines.join("\n");
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let table_outer_index = page_key_table_outer_index(&editor, cx);
+    let last_cell_id = editor.read_with(cx, |editor, cx| {
+        document_end_table_last_row(editor, cx)
+            .last()
+            .expect("last cell")
+            .entity_id()
+    });
+    let (origin_id, origin_row, origin_scroll) =
+        page_key_focus_table_cell_at(&editor, 0, 0, cx);
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let (landing_id, landing_outer, landing_row, landing_scroll) =
+        page_key_landing_after_step(&editor, cx);
+    assert_ne!(landing_id, origin_id, "Page Down must advance past the origin cell");
+    assert_eq!(
+        landing_outer,
+        Some(table_outer_index),
+        "Page Down inside a tall trailing table must stay inside the table"
+    );
+    assert_ne!(
+        landing_id, last_cell_id,
+        "Page Down above the end of a tall trailing table must not jump to the final cell"
+    );
+    let travelled = (landing_row - landing_scroll) - (origin_row - origin_scroll);
+    assert!(
+        travelled > 0.0,
+        "Page Down must travel downward in document space, travelled {travelled}"
+    );
+}
+
+#[gpui::test]
 async fn select_document_start_extends_selection_to_document_start(
     cx: &mut TestAppContext,
 ) {
