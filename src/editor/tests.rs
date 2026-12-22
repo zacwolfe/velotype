@@ -4707,6 +4707,288 @@ async fn document_end_table_shift_page_down_reaches_final_cell(cx: &mut TestAppC
     });
 }
 
+fn document_end_table_cell_ids(editor: &Editor, cx: &gpui::App) -> Vec<EntityId> {
+    let table = editor
+        .document
+        .visible_blocks()
+        .last()
+        .expect("table root")
+        .entity
+        .read(cx);
+    assert_eq!(table.kind(), BlockKind::Table);
+    let runtime = table.table_runtime.as_ref().expect("native table runtime");
+    runtime
+        .header
+        .iter()
+        .chain(runtime.rows.iter().flat_map(|row| row.iter()))
+        .map(Entity::entity_id)
+        .collect()
+}
+
+fn document_end_table_paint_then_cull(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+) -> (usize, EntityId, Vec<EntityId>, f32) {
+    document_end_table_prepare(editor, cx);
+
+    // Scroll to the bottom so the trailing table paints and caches fresh
+    // `last_bounds` near the viewport bottom.
+    editor.update(cx, |editor, cx| {
+        editor.set_vertical_scroll_offset(gpui::px(-1_000_000.0), cx);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (table_outer_index, last_cell_id, table_cell_ids, max_offset_y) =
+        editor.read_with(cx, |editor, cx| {
+            let visible = editor.document.visible_blocks();
+            let table_outer_index = visible.len() - 1;
+            let last_cell = document_end_table_last_row(editor, cx)
+                .last()
+                .expect("last cell")
+                .clone();
+            let painted_bounds = last_cell
+                .read(cx)
+                .last_bounds
+                .expect("trailing table cell must paint at the bottom");
+            assert!(
+                painted_bounds.size.height > gpui::px(0.0),
+                "trailing table cell must have positive painted height"
+            );
+            let max_offset_y = page_key_px(editor.scroll_handle.max_offset().y);
+            assert!(max_offset_y > 0.0, "fixture must scroll");
+            (
+                table_outer_index,
+                last_cell.entity_id(),
+                document_end_table_cell_ids(editor, cx),
+                max_offset_y,
+            )
+        });
+
+    // Scroll back to the top so the trailing table container is culled from
+    // the rendered window while keeping its stale `last_bounds`.
+    editor.update(cx, |editor, cx| {
+        editor.set_vertical_scroll_offset(gpui::px(0.0), cx);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    focus_page_key_caret(editor, cx);
+
+    // Sanity check: the table must now be culled yet retain stale bounds.
+    editor.read_with(cx, |editor, cx| {
+        let table_still_painted = editor
+            .prev_painted_visible
+            .iter()
+            .any(|&(start, end)| table_outer_index >= start && table_outer_index < end);
+        assert!(
+            !table_still_painted,
+            "trailing table outer_index {table_outer_index} must be culled at top scroll; prev_painted_visible={:?}",
+            editor.prev_painted_visible
+        );
+        let last_cell = document_end_table_last_row(editor, cx)
+            .last()
+            .expect("last cell")
+            .clone();
+        assert!(
+            last_cell.read(cx).last_bounds.is_some(),
+            "culled trailing table cell must retain stale last_bounds for this regression"
+        );
+    });
+
+    (table_outer_index, last_cell_id, table_cell_ids, max_offset_y)
+}
+
+#[gpui::test]
+async fn page_key_document_end_table_ignores_culled_end_bounds(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) =
+        cx.add_window_view(|_, cx| Editor::from_markdown(cx, document_end_table_markdown(), None));
+    let (table_outer_index, last_cell_id, table_cell_ids, max_offset_y) =
+        document_end_table_paint_then_cull(&editor, cx);
+
+    let (start_offset, start_row, start_scroll, viewport) =
+        editor.read_with(cx, page_key_snapshot);
+    assert_eq!(start_offset, Some(0));
+    let start_row = start_row.expect("origin row must be measured");
+    assert!(viewport > 0.0, "viewport height must be measured");
+    let full_doc_height = max_offset_y + viewport;
+
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let (first_id, first_outer, first_row, first_scroll) =
+        page_key_landing_after_step(&editor, cx);
+    assert_ne!(
+        first_id, last_cell_id,
+        "Page Down must not jump to the culled trailing table's final cell"
+    );
+    assert!(
+        !table_cell_ids.contains(&first_id),
+        "Page Down must not jump into any cell of the culled trailing table"
+    );
+    assert!(
+        first_outer.is_some_and(|index| index < table_outer_index),
+        "Page Down must land on an early block above the trailing table ({table_outer_index}), got {first_outer:?}"
+    );
+    let first_doc_y = first_row - first_scroll;
+    let start_doc_y = start_row - start_scroll;
+    assert!(
+        first_doc_y > start_doc_y,
+        "Page Down must advance downward in document space: start={start_doc_y}, first={first_doc_y}"
+    );
+    assert!(
+        first_doc_y < full_doc_height * 0.5,
+        "Page Down from top must land in the first half of the document (doc_y={first_doc_y}, full={full_doc_height})"
+    );
+    assert!(
+        first_scroll < start_scroll,
+        "scroll must travel downward: start={start_scroll}, first={first_scroll}"
+    );
+    assert!(
+        first_scroll > -max_offset_y + 1.0,
+        "scroll must not jump to document end (-{max_offset_y}): first={first_scroll}"
+    );
+
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.active_entity_id, Some(first_id));
+        let block = editor
+            .focusable_entity_by_id(first_id)
+            .expect("landing block must be focusable");
+        let block = block.read(cx);
+        let len = block.visible_len();
+        assert_eq!(
+            block.selected_range.start, block.selected_range.end,
+            "Page Down caret must be collapsed, got {:?}",
+            block.selected_range
+        );
+        assert!(
+            block.selected_range.end <= len,
+            "Page Down caret {:?} must be within 0..={len}",
+            block.selected_range
+        );
+        assert!(editor.cross_block_selection.is_none());
+    });
+
+    // A second Page Down must continue paging downward rather than stalling.
+    // On a document only ~2 pages tall, the first step may bring the trailing
+    // table into the painted window; if it is still culled, the second step
+    // must likewise ignore its stale bounds.
+    let table_painted_after_first = editor.read_with(cx, |editor, _cx| {
+        editor
+            .prev_painted_visible
+            .iter()
+            .any(|&(start, end)| table_outer_index >= start && table_outer_index < end)
+    });
+    editor.update(cx, |editor, cx| editor.page_step(1, cx));
+    redraw(cx);
+
+    let (second_id, second_outer, second_row, second_scroll) =
+        page_key_landing_after_step(&editor, cx);
+    let second_doc_y = second_row - second_scroll;
+    assert!(
+        second_doc_y > first_doc_y,
+        "second Page Down must continue advancing downward: first={first_doc_y}, second={second_doc_y}"
+    );
+    if !table_painted_after_first {
+        assert_ne!(
+            second_id, last_cell_id,
+            "second Page Down must not jump to the culled trailing table's final cell"
+        );
+        assert!(
+            !table_cell_ids.contains(&second_id),
+            "second Page Down must not jump into any cell of the culled trailing table"
+        );
+        assert!(
+            second_outer.is_some_and(|index| index < table_outer_index),
+            "second Page Down must still stay above the trailing table ({table_outer_index}), got {second_outer:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn page_key_document_end_table_shift_ignores_culled_end_bounds(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) =
+        cx.add_window_view(|_, cx| Editor::from_markdown(cx, document_end_table_markdown(), None));
+    let (table_outer_index, last_cell_id, table_cell_ids, max_offset_y) =
+        document_end_table_paint_then_cull(&editor, cx);
+
+    let origin_id = editor.read_with(cx, |editor, _cx| {
+        editor.document.visible_blocks()[0].entity.entity_id()
+    });
+    let (start_offset, start_row, start_scroll, viewport) =
+        editor.read_with(cx, page_key_snapshot);
+    assert_eq!(start_offset, Some(0));
+    let start_row = start_row.expect("origin row must be measured");
+    assert!(viewport > 0.0, "viewport height must be measured");
+    let full_doc_height = max_offset_y + viewport;
+
+    editor.update(cx, |editor, cx| editor.page_step_extending(1, cx));
+    redraw(cx);
+
+    let (landing_id, landing_outer, landing_row, landing_scroll) =
+        page_key_landing_after_step(&editor, cx);
+    assert_ne!(
+        landing_id, last_cell_id,
+        "Shift+Page Down must not extend to the culled trailing table's final cell"
+    );
+    assert!(
+        !table_cell_ids.contains(&landing_id),
+        "Shift+Page Down must not extend into any cell of the culled trailing table"
+    );
+    assert!(
+        landing_outer.is_some_and(|index| index < table_outer_index),
+        "Shift+Page Down must land on an early block above the trailing table ({table_outer_index}), got {landing_outer:?}"
+    );
+    let landing_doc_y = landing_row - landing_scroll;
+    let start_doc_y = start_row - start_scroll;
+    assert!(
+        landing_doc_y > start_doc_y,
+        "Shift+Page Down must advance downward in document space: start={start_doc_y}, landing={landing_doc_y}"
+    );
+    assert!(
+        landing_doc_y < full_doc_height * 0.5,
+        "Shift+Page Down from top must land in the first half of the document (doc_y={landing_doc_y}, full={full_doc_height})"
+    );
+    assert!(
+        landing_scroll < start_scroll,
+        "scroll must travel downward: start={start_scroll}, landing={landing_scroll}"
+    );
+    assert!(
+        landing_scroll > -max_offset_y + 1.0,
+        "scroll must not jump to document end (-{max_offset_y}): landing={landing_scroll}"
+    );
+
+    editor.read_with(cx, |editor, cx| {
+        let selection = editor
+            .cross_block_selection
+            .expect("Shift+Page Down across paragraphs must create a cross-block selection");
+        assert_eq!(selection.anchor.entity_id, origin_id);
+        assert_eq!(selection.anchor.offset, 0);
+        assert_ne!(selection.focus.entity_id, last_cell_id);
+        assert!(!table_cell_ids.contains(&selection.focus.entity_id));
+        assert_eq!(selection.focus.entity_id, landing_id);
+        assert_eq!(editor.active_entity_id, Some(selection.focus.entity_id));
+
+        let anchor_block = editor
+            .focusable_entity_by_id(selection.anchor.entity_id)
+            .expect("anchor block must be focusable");
+        assert!(selection.anchor.offset <= anchor_block.read(cx).visible_len());
+
+        let focus_block = editor
+            .focusable_entity_by_id(selection.focus.entity_id)
+            .expect("focus block must be focusable");
+        let focus_len = focus_block.read(cx).visible_len();
+        assert!(
+            selection.focus.offset <= focus_len,
+            "focus offset {} must be within 0..={focus_len}",
+            selection.focus.offset
+        );
+    });
+}
+
 #[gpui::test]
 async fn document_end_table_page_down_non_table_tail_unchanged(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
