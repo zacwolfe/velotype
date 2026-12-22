@@ -5142,16 +5142,10 @@ impl PreferencesWindow {
     ) {
         self.recording_shortcut = Some(command);
         self.shortcut_error = None;
-        // Recording replaces the row's chips with the recording chip, so any
-        // stored hover on this row now names a chip that is no longer there.
-        if let Some((hovered_row, _)) = self.hovered_shortcut_chip {
-            if shortcut_definitions()
-                .get(hovered_row)
-                .is_some_and(|definition| definition.command == command)
-            {
-                self.hovered_shortcut_chip = None;
-            }
-        }
+        // Arming recording appends a prompt chip after the row's existing
+        // chips without removing or reindexing any of them, so a stored hover
+        // still names the chip under the pointer and keeps its remove control
+        // usable while recording.
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -5472,60 +5466,64 @@ impl PreferencesWindow {
             .min_w(px(0.0))
             .flex_wrap()
             .gap(px(6.0));
+        // Assigned-key chips render unconditionally: arming recording does not
+        // unassign any keystroke, so existing chips (and their remove controls)
+        // stay visible, hoverable, and removable while recording.
+        for (key_index, key) in keys.iter().enumerate() {
+            // The chip's element id carries the keystroke it shows, so a chip
+            // that survives a removal as a different keystroke is a fresh
+            // element: its hover listener runs again when the pointer lands
+            // on it instead of reusing the previous chip's hover state.
+            let chip_id = format!("preferences-shortcut-chip-{index}-{key_index}-{key}");
+            let remove_key = (index, key_index);
+            let chip = self.shortcut_key_chip(
+                &chip_id,
+                format!("shortcut-chip:{index}:{key_index}"),
+                format!("shortcut-label:{index}:{key_index}"),
+                key,
+                theme,
+                cx.listener(move |this, hovered: &bool, _: &mut Window, cx| {
+                    let next = if *hovered { Some(remove_key) } else { None };
+                    // Leaving a chip only clears hover when this chip owns it,
+                    // so a stale un-hover of another chip cannot hide the
+                    // remove control of the chip still under the pointer.
+                    let owns = *hovered || this.hovered_shortcut_chip == Some(remove_key);
+                    if owns && this.hovered_shortcut_chip != next {
+                        this.hovered_shortcut_chip = next;
+                        cx.notify();
+                    }
+                }),
+            );
+            // Every chip carries a remove control, no matter how many
+            // keystrokes a command has accumulated. Only the keyboard
+            // tab stop and its focus ring depend on the fixed-size tab
+            // registry; pointer removal works for any index.
+            let remove_tab_key = shortcut_remove_tab_key(index, key_index);
+            let remove_id = format!("preferences-shortcut-remove-{index}-{key_index}");
+            let remove_button = Self::shortcut_remove_button(
+                remove_id,
+                strings.preferences_shortcut_remove.clone(),
+                self.hovered_shortcut_chip == Some(remove_key),
+                theme,
+                move |this, event, window, cx| {
+                    this.remove_shortcut_chip(command, index, key_index, event, window, cx)
+                },
+                cx,
+            );
+            let chip = if self.has_tab_handle(&remove_tab_key) {
+                chip.child(self.tab_target(&remove_tab_key, window, theme, remove_button))
+            } else {
+                chip.child(remove_button)
+            };
+            chips = chips.child(chip);
+        }
         if is_recording {
+            // The prompt chip reads as the next slot being captured: plain, so
+            // it carries no id, no hover listener, and no remove control.
             chips = chips.child(Self::shortcut_chip(
                 &strings.preferences_shortcut_recording,
                 theme,
             ));
-        } else {
-            for (key_index, key) in keys.iter().enumerate() {
-                // The chip's element id carries the keystroke it shows, so a chip
-                // that survives a removal as a different keystroke is a fresh
-                // element: its hover listener runs again when the pointer lands
-                // on it instead of reusing the previous chip's hover state.
-                let chip_id = format!("preferences-shortcut-chip-{index}-{key_index}-{key}");
-                let remove_key = (index, key_index);
-                let chip = self.shortcut_key_chip(
-                    &chip_id,
-                    format!("shortcut-chip:{index}:{key_index}"),
-                    format!("shortcut-label:{index}:{key_index}"),
-                    key,
-                    theme,
-                    cx.listener(move |this, hovered: &bool, _: &mut Window, cx| {
-                        let next = if *hovered { Some(remove_key) } else { None };
-                        // Leaving a chip only clears hover when this chip owns it,
-                        // so a stale un-hover of another chip cannot hide the
-                        // remove control of the chip still under the pointer.
-                        let owns = *hovered || this.hovered_shortcut_chip == Some(remove_key);
-                        if owns && this.hovered_shortcut_chip != next {
-                            this.hovered_shortcut_chip = next;
-                            cx.notify();
-                        }
-                    }),
-                );
-                // Every chip carries a remove control, no matter how many
-                // keystrokes a command has accumulated. Only the keyboard
-                // tab stop and its focus ring depend on the fixed-size tab
-                // registry; pointer removal works for any index.
-                let remove_tab_key = shortcut_remove_tab_key(index, key_index);
-                let remove_id = format!("preferences-shortcut-remove-{index}-{key_index}");
-                let remove_button = Self::shortcut_remove_button(
-                    remove_id,
-                    strings.preferences_shortcut_remove.clone(),
-                    self.hovered_shortcut_chip == Some(remove_key),
-                    theme,
-                    move |this, event, window, cx| {
-                        this.remove_shortcut_chip(command, index, key_index, event, window, cx)
-                    },
-                    cx,
-                );
-                let chip = if self.has_tab_handle(&remove_tab_key) {
-                    chip.child(self.tab_target(&remove_tab_key, window, theme, remove_button))
-                } else {
-                    chip.child(remove_button)
-                };
-                chips = chips.child(chip);
-            }
         }
 
         let record_key = format!("prefs-tab-shortcut-{index}-record");
