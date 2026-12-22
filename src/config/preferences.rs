@@ -1731,6 +1731,11 @@ pub(crate) struct PreferencesWindow {
     /// Keystroke chip currently under the pointer, as `(row, key)` indices.
     /// Drives the chip's remove control between hidden/inactive and clickable.
     hovered_shortcut_chip: Option<(usize, usize)>,
+    /// Last painted window-space bounds of each shortcut chip, keyed by
+    /// `(row, key)` indices. Used to check whether the pointer is still
+    /// physically inside a chip when a hover-end arrives for a non-mouse
+    /// reason (keyboard input suppresses hover in the hit-testing modality).
+    shortcut_chip_bounds: Rc<RefCell<std::collections::HashMap<(usize, usize), Bounds<Pixels>>>>,
     /// Draft visibility of the status bar.
     status_bar_enabled: bool,
     /// Draft visibility of word count.
@@ -2248,6 +2253,7 @@ impl PreferencesWindow {
             recording_shortcut: None,
             shortcut_error: None,
             hovered_shortcut_chip: None,
+            shortcut_chip_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
             status_bar_enabled: preferences.status_bar.enabled,
             status_bar_show_word_count: preferences.status_bar.show_word_count,
             status_bar_show_cursor_position: preferences.status_bar.show_cursor_position,
@@ -5517,7 +5523,25 @@ impl PreferencesWindow {
                 format!("shortcut-label:{index}:{key_index}"),
                 key,
                 theme,
-                cx.listener(move |this, hovered: &bool, _: &mut Window, cx| {
+                cx.listener(move |this, hovered: &bool, window: &mut Window, cx| {
+                    // Keyboard input suppresses hover in GPUI's input-modality
+                    // aware hit testing, which would end a hover that is still
+                    // physically live: after a keyboard-activated Reset in
+                    // another row preserves this chip's hover, the deferred
+                    // modality-driven hover-end would immediately drop it and
+                    // hide the remove control under the pointer. Ignore a
+                    // hover-end that no pointer movement caused while the
+                    // pointer is still inside the chip.
+                    if !*hovered
+                        && window.last_input_was_keyboard()
+                        && this
+                            .shortcut_chip_bounds
+                            .borrow()
+                            .get(&remove_key)
+                            .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
+                    {
+                        return;
+                    }
                     let next = if *hovered { Some(remove_key) } else { None };
                     // Leaving a chip only clears hover when this chip owns it,
                     // so a stale un-hover of another chip cannot hide the
@@ -5550,7 +5574,17 @@ impl PreferencesWindow {
             } else {
                 chip.child(remove_button)
             };
-            chips = chips.child(chip);
+            // Record the chip's painted bounds so the hover listener above can
+            // tell a modality-driven hover-end from the pointer actually
+            // leaving the chip.
+            let recorded_bounds = self.shortcut_chip_bounds.clone();
+            chips = chips.child(div().child(chip).on_children_prepainted(
+                move |child_bounds, _window, _cx| {
+                    if let Some(child) = child_bounds.first() {
+                        recorded_bounds.borrow_mut().insert(remove_key, *child);
+                    }
+                },
+            ));
         }
         if is_recording {
             // The prompt chip reads as the next slot being captured: plain, so
@@ -15548,6 +15582,309 @@ mod tests {
         assert!(
             selector_rendered(cx, window, shortcut_remove_state_selector(true)),
             "the hovered replacement chip's remove control should paint clickable again"
+        );
+    }
+
+    /// A no-op Reset (a command already at its platform defaults) must not drop
+    /// the live hover on an unchanged chip in another row: the chip keeps its
+    /// remove control revealed and clickable, so a real pointer click on that
+    /// control still removes exactly key index 0 with no pointer re-entry.
+    #[gpui::test]
+    async fn shortcut_reset_hover_noop_keeps_unchanged_chip_usable(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let a = ShortcutCommand::SaveDocument;
+        let b = ShortcutCommand::Copy;
+        let a_row = shortcut_row_index(a);
+        let b_row = shortcut_row_index(b);
+        assert_ne!(a_row, b_row, "reset and hovered rows must be distinct rows");
+
+        // A must already sit at its platform defaults so Reset is a no-op on
+        // the draft; B resolves normally with at least one chip to hover.
+        let a_defaults = draft_shortcut_keys(cx, window, a);
+        let b_before = draft_shortcut_keys(cx, window, b);
+        assert!(
+            !b_before.is_empty(),
+            "copy should resolve at least one platform default keystroke"
+        );
+
+        // Reveal B's row and hover chip index 0 with a real pointer move.
+        let _b_row_bounds = reveal_shortcut_row(cx, window, b_row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let b_chip_selector = shortcut_chip_selector(b_row, 0);
+        let b_chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, b_chip_selector, "chip");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(b_chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((b_row, 0)),
+            "hovering chip {b_chip_selector} at {:?} should make it the hovered chip",
+            b_chip_bounds.center()
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "B's hovered chip should reveal its remove control"
+        );
+
+        // Focus A's Reset button through the production focus path, without
+        // moving the pointer off B's chip.
+        let reset_key = format!("prefs-tab-shortcut-{a_row}-reset");
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_clicked_tab(&reset_key, window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(reset_key.as_str()),
+            "focus should sit on A's Reset button"
+        );
+
+        // Activate Reset with a real Enter keystroke (keyboard activation).
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("enter").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, a),
+            a_defaults,
+            "Reset on a defaults command should leave its draft keys unchanged"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, b),
+            b_before,
+            "a no-op Reset in another row must not touch B's draft keys"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((b_row, 0)),
+            "a no-op Reset must preserve the live hover on the unchanged chip in another row"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the unchanged hovered chip's remove control must still paint clickable"
+        );
+
+        // B's chip is still on-screen, and its remove control is clickable.
+        let b_chip_bounds_after =
+            visible_selector_bounds(cx, window, window_bounds, b_chip_selector, "chip");
+        let b_remove_selector = shortcut_remove_selector(b_row, 0);
+        let b_remove_bounds = visible_selector_bounds(
+            cx,
+            window,
+            window_bounds,
+            b_remove_selector,
+            "remove control",
+        );
+        assert!(
+            b_remove_bounds.left() >= b_chip_bounds_after.left()
+                && b_remove_bounds.right() <= b_chip_bounds_after.right()
+                && b_remove_bounds.top() >= b_chip_bounds_after.top()
+                && b_remove_bounds.bottom() <= b_chip_bounds_after.bottom(),
+            "remove control {b_remove_bounds:?} should lie inside chip {b_chip_bounds_after:?}"
+        );
+
+        // Remove key 0 with a REAL pointer click at the remove control's center,
+        // with no pointer leave/re-enter to re-arm hover.
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_down(
+                b_remove_bounds.center(),
+                gpui::MouseButton::Left,
+                Modifiers::none(),
+            );
+            visual.simulate_mouse_up(
+                b_remove_bounds.center(),
+                gpui::MouseButton::Left,
+                Modifiers::none(),
+            );
+        }
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, b),
+            b_before[1..].to_vec(),
+            "clicking the revealed remove control removes exactly key index 0 in order"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, a),
+            a_defaults,
+            "removing B's key must not touch A's keys"
+        );
+    }
+
+    /// When Reset changes another row's resolved keys so its chips relayout out
+    /// from under the resting pointer, the stored hover must be dropped: the
+    /// replacement chip's remove control renders hidden/inactive, with extra
+    /// chips potentially wrapped onto another line, until the pointer actually
+    /// moves onto the new chip bounds.
+    #[gpui::test]
+    async fn shortcut_reset_hover_replaced_chip_hides_until_hover(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let reset_command = ShortcutCommand::Copy;
+        let hovered_command = ShortcutCommand::Cut;
+        let reset_row = shortcut_row_index(reset_command);
+        let hovered_row = shortcut_row_index(hovered_command);
+        let hovered_defaults = draft_shortcut_keys(cx, window, hovered_command);
+        assert!(
+            !hovered_defaults.is_empty(),
+            "cut should resolve at least one platform default keystroke"
+        );
+
+        // Unbind the reset command through the production removal handler, then
+        // record one of its default keystrokes on the hovered row. Reset (which
+        // reclaims conflicting keys from other commands) will then change the
+        // hovered row's resolved key list and relayout its chips.
+        let reset_defaults = draft_shortcut_keys(cx, window, reset_command);
+        let tail_key = reset_defaults[0].clone();
+        let _ = reveal_shortcut_row(cx, window, reset_row);
+        for _ in 0..reset_defaults.len() {
+            let removed = window
+                .update(cx, |view, window, cx| {
+                    view.remove_shortcut_key_at(reset_command, 0, window, cx)
+                })
+                .expect("preferences window should be updateable");
+            assert!(removed, "each default keystroke should be removable");
+            cx.run_until_parked();
+        }
+        redraw_preferences(cx, window);
+        assert!(
+            draft_shortcut_keys(cx, window, reset_command).is_empty(),
+            "removing every default keystroke should leave the reset command unbound"
+        );
+
+        let _ = reveal_shortcut_row(cx, window, hovered_row);
+        window
+            .update(cx, |view, window, cx| {
+                view.begin_recording_shortcut(hovered_command, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        cx.dispatch_keystroke(
+            window.into(),
+            Keystroke::parse(tail_key.as_str()).expect("the tail keystroke should parse"),
+        );
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        let hovered_with_tail = draft_shortcut_keys(cx, window, hovered_command);
+        assert_eq!(
+            hovered_with_tail.len(),
+            hovered_defaults.len() + 1,
+            "recording the tail key should append one keystroke to the hovered row"
+        );
+
+        // Hover the tail chip - the one whose keystroke Reset reclaims - with a
+        // real pointer move.
+        let _ = reveal_shortcut_row(cx, window, hovered_row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let hovered_key_index = hovered_with_tail
+            .iter()
+            .position(|key| *key == tail_key)
+            .expect("the tail keystroke should be resolved on the hovered row");
+        let before_chip_selector = shortcut_chip_selector(hovered_row, hovered_key_index);
+        let before_chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, before_chip_selector, "chip");
+        let hover_point = gpui::point(
+            before_chip_bounds.right() - px(2.0),
+            before_chip_bounds.center().y,
+        );
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(hover_point, None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((hovered_row, hovered_key_index)),
+            "hovering chip {before_chip_selector} should make it the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the hovered chip should reveal its remove control"
+        );
+
+        // Reset the OTHER row: it reclaims the hovered row's conflicting tail
+        // keystroke, so the hovered row's resolved key list changes and the chip
+        // under the resting pointer is replaced.
+        window
+            .update(cx, |view, window, cx| {
+                view.reset_shortcut(reset_command, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        assert_eq!(
+            draft_shortcut_keys(cx, window, reset_command),
+            reset_defaults,
+            "Reset should restore the reset command's platform defaults"
+        );
+        let hovered_after = draft_shortcut_keys(cx, window, hovered_command);
+        assert_ne!(
+            hovered_after, hovered_with_tail,
+            "Reset should have changed the hovered row's resolved keys"
+        );
+
+        // The pointer still rests where the reclaimed chip was; that chip is
+        // gone. The stored hover must never keep naming the replaced chip, and
+        // the remove control may only render clickable for a chip whose rendered
+        // bounds actually contain the pointer.
+        let resting = hover_point;
+        let resting_chip = (0..hovered_after.len()).find(|key_index| {
+            selector_bounds(cx, window, shortcut_chip_selector(hovered_row, *key_index))
+                .is_some_and(|bounds| bounds.contains(&resting))
+        });
+        match shortcut_chip_hovered(cx, window) {
+            None => {
+                assert!(
+                    selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+                    "no live hover should leave every remove control hidden/inactive"
+                );
+                assert!(
+                    !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+                    "no remove control should be clickable without a live hover"
+                );
+            },
+            Some((row, key_index)) => {
+                assert_eq!(
+                    (row, key_index),
+                    (hovered_row, resting_chip.unwrap_or(usize::MAX)),
+                    "the stored hover must name the chip that is actually under the pointer"
+                );
+                assert!(
+                    resting_chip.is_some(),
+                    "the stored hover must only be set for a chip the pointer is inside"
+                );
+            },
+        }
+
+        // Moving the pointer onto the surviving chip at the hovered index
+        // reveals it again.
+        let surviving_index = hovered_after.len() - 1;
+        let after_chip_selector = shortcut_chip_selector(hovered_row, surviving_index);
+        let after_chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, after_chip_selector, "chip");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(after_chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((hovered_row, surviving_index)),
+            "the chip should reveal once the pointer actually hovers it"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the hovered chip's remove control should paint clickable again"
         );
     }
 
