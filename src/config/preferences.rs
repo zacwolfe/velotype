@@ -5251,6 +5251,7 @@ impl PreferencesWindow {
     fn shortcut_key_chip(
         &self,
         id: &str,
+        debug_selector: String,
         label: &str,
         theme: &Theme,
         on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -5260,6 +5261,7 @@ impl PreferencesWindow {
         let t = &theme.typography;
         div()
             .id(id.to_string())
+            .debug_selector(move || debug_selector.clone())
             .group(SharedString::from(format!("shortcut-chip-{id}")))
             .h(px(24.0))
             .min_w(px(58.0))
@@ -5377,6 +5379,7 @@ impl PreferencesWindow {
                 let remove_key = (index, key_index);
                 let chip = self.shortcut_key_chip(
                     &chip_id,
+                    format!("shortcut-chip:{index}:{key_index}"),
                     key,
                     theme,
                     cx.listener(move |this, hovered: &bool, _: &mut Window, cx| {
@@ -6289,6 +6292,7 @@ mod tests {
         ScrollRegion, SearchPreferences, StartupOpenPreference, StatusBarPreferences,
         WorkspacePreferences, bind_preferences_keys,
         load_or_create_app_preferences_with_dirs_and_locales, open_preferences_window_with_state,
+        shortcut_remove_tab_limit,
         read_app_preferences_with_dirs, save_app_preferences_with_dirs,
         save_preferences_from_window_with_dirs, dropdown_panel_placement, focus_ring_color,
         nav_border_color, page_scroll_id, reveal_scroll_offset, DROPDOWN_PANEL_GAP, Bounds,
@@ -12417,5 +12421,334 @@ mod tests {
             strings,
             true,
         );
+    }
+
+    /// Whether the shortcuts page painted a debug selector, queried through
+    /// the gpui visual test harness's rendered-frame selector registry.
+    fn selector_rendered(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        selector: &'static str,
+    ) -> bool {
+        let any: gpui::AnyWindowHandle = window.into();
+        let mut visual = gpui::VisualTestContext::from_window(any, cx);
+        visual.debug_bounds(selector).is_some()
+    }
+
+    /// Opens the preferences window and walks to the shortcuts page, leaving
+    /// the draft config untouched so each test starts from platform defaults.
+    fn open_shortcuts_page(cx: &mut TestAppContext) -> WindowHandle<PreferencesWindow> {
+        init_preferences_test_app(cx);
+        let window = cx.update(|cx| {
+            open_preferences_window_with_state(
+                cx,
+                AppPreferences::default(),
+                default_theme_options(),
+                "Preferences".into(),
+            )
+        });
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        window
+            .update(cx, |view, window, cx| window.focus(&view.focus_handle, cx))
+            .expect("preferences window should be updateable");
+        let nav = PreferencesWindow::nav_order();
+        let steps = nav
+            .iter()
+            .position(|entry| *entry == PreferencesNav::Shortcuts)
+            .expect("shortcuts is a nav category");
+        for _ in 0..steps {
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Shortcuts,
+            "down should land on the shortcuts page"
+        );
+        redraw_preferences(cx, window);
+        window
+    }
+
+    /// Resolves one command's keys against the window's draft config.
+    fn draft_shortcut_keys(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        command: crate::components::ShortcutCommand,
+    ) -> Vec<String> {
+        window
+            .read_with(cx, |view, _| {
+                crate::components::resolved_shortcut_keys(&view.keybindings, command)
+            })
+            .expect("preferences window should be readable")
+    }
+
+    /// Row index of `command` inside the categorized shortcuts page, in the
+    /// same render order `render_shortcuts_page` uses.
+    fn shortcut_row_index(command: crate::components::ShortcutCommand) -> usize {
+        use crate::components::ShortcutCategory as Category;
+        const CATEGORY_ORDER: [Category; 6] = [
+            Category::File,
+            Category::Edit,
+            Category::Navigation,
+            Category::Formatting,
+            Category::Block,
+            Category::Other,
+        ];
+        let definitions = crate::components::shortcut_definitions();
+        CATEGORY_ORDER
+            .iter()
+            .flat_map(|category| {
+                definitions.iter().filter(move |definition| definition.category == *category)
+            })
+            .position(|definition| definition.command == command)
+            .expect("command is in the shortcut catalog")
+    }
+
+    /// Debug-selector id of one rendered keystroke chip.
+    ///
+    /// The gpui selector registry is keyed by `&'static str`, so the tests
+    /// intern the handful of chip selectors they query.
+    fn shortcut_chip_selector(row: usize, key_index: usize) -> &'static str {
+        let selector = format!("shortcut-chip:{row}:{key_index}");
+        Box::leak(selector.into_boxed_str())
+    }
+
+    /// Number of chips the shortcuts page rendered for `row`.
+    fn rendered_chip_count(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        row: usize,
+    ) -> usize {
+        (0..shortcut_remove_tab_limit())
+            .take_while(|key_index| {
+                selector_rendered(cx, window, shortcut_chip_selector(row, *key_index))
+            })
+            .count()
+    }
+
+    #[gpui::test]
+    async fn shortcut_chip_basic_record_appends(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let before = draft_shortcut_keys(cx, window, command);
+        assert!(
+            !before.is_empty(),
+            "save-document resolves at least one platform default"
+        );
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+
+        for key_index in 0..before.len() {
+            assert!(
+                selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
+                "key {key_index} should render a chip before recording starts"
+            );
+        }
+
+        window
+            .update(cx, |view, window, cx| {
+                view.begin_recording_shortcut(command, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("ctrl-alt-s").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        let mut expected = before.clone();
+        expected.push("ctrl-alt-s".to_string());
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            expected,
+            "recording appends to the resolved keys instead of replacing them"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "recording one command must not touch other commands"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_chip_selector(row, before.len())),
+            "the appended keystroke should render its own chip"
+        );
+    }
+
+    #[gpui::test]
+    async fn shortcut_chip_basic_one_chip_per_key(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let keys = draft_shortcut_keys(cx, window, command);
+        assert!(
+            keys.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+        for key_index in 0..keys.len() {
+            assert!(
+                selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
+                "key {key_index} of {command:?} should render a chip"
+            );
+        }
+        assert!(
+            !selector_rendered(cx, window, shortcut_chip_selector(row, keys.len())),
+            "no extra chip should render past the resolved keys"
+        );
+    }
+
+    #[gpui::test]
+    async fn shortcut_chip_basic_remove_single_key(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let before = draft_shortcut_keys(cx, window, command);
+        assert!(
+            before.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+
+        let removed = window
+            .update(cx, |view, window, cx| {
+                view.remove_shortcut_key_at(command, 0, window, cx)
+            })
+            .expect("preferences window should be updateable");
+        assert!(removed, "key index 0 exists and should be removable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            before[1..].to_vec(),
+            "removing key 0 leaves the remaining keystrokes in order"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "removing a key must not touch other commands"
+        );
+
+        for key_index in 0..before.len() - 1 {
+            assert!(
+                selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
+                "chip {key_index} should still render after one removal"
+            );
+        }
+        assert_eq!(
+            rendered_chip_count(cx, window, row),
+            before.len() - 1,
+            "the row should render one fewer chip"
+        );
+    }
+
+    #[gpui::test]
+    async fn shortcut_chip_basic_remove_last_key_unbinds(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let mut remaining = draft_shortcut_keys(cx, window, command);
+        assert!(
+            !remaining.is_empty(),
+            "save-document resolves at least one platform default"
+        );
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+
+        while !remaining.is_empty() {
+            let removed = window
+                .update(cx, |view, window, cx| {
+                    view.remove_shortcut_key_at(command, 0, window, cx)
+                })
+                .expect("preferences window should be updateable");
+            assert!(removed, "the remaining key should be removable");
+            cx.run_until_parked();
+            remaining.remove(0);
+            assert_eq!(
+                draft_shortcut_keys(cx, window, command),
+                remaining,
+                "each removal leaves exactly the unremoved keys"
+            );
+        }
+        redraw_preferences(cx, window);
+
+        assert!(
+            draft_shortcut_keys(cx, window, command).is_empty(),
+            "removing the final key leaves the command unbound instead of restoring defaults"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "unbinding one command must not touch other commands"
+        );
+
+        assert_eq!(
+            rendered_chip_count(cx, window, row),
+            0,
+            "an unbound row renders zero chips"
+        );
+        assert!(!selector_rendered(
+            cx,
+            window,
+            shortcut_chip_selector(row, 0)
+        ));
+    }
+
+    #[gpui::test]
+    async fn shortcut_chip_basic_reset_restores_defaults(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let defaults = draft_shortcut_keys(cx, window, command);
+        assert!(
+            !defaults.is_empty(),
+            "save-document resolves at least one platform default"
+        );
+
+        window
+            .update(cx, |view, window, cx| {
+                view.remove_shortcut_key_at(command, 0, window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        assert_ne!(
+            draft_shortcut_keys(cx, window, command),
+            defaults,
+            "removing a key should change the draft config"
+        );
+
+        window
+            .update(cx, |view, window, cx| {
+                view.reset_shortcut(command, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            defaults,
+            "reset should restore the platform default keys"
+        );
+
+        for key_index in 0..defaults.len() {
+            assert!(
+                selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
+                "reset should re-render chip {key_index}"
+            );
+        }
     }
 }
