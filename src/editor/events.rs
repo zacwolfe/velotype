@@ -1416,7 +1416,7 @@ impl Editor {
     /// [`Self::move_caret_by_page`] declines: an unmeasured viewport, a block
     /// with no painted bounds, or a landing row the caret already occupies.
     fn page_landing(
-        &self,
+        &mut self,
         direction: i32,
         page: Pixels,
         cx: &mut Context<Self>,
@@ -1430,6 +1430,15 @@ impl Editor {
             .cross_block_selection
             .map(|selection| selection.focus.entity_id)
             .or(self.active_entity_id)?;
+        // Cells in the same table row share a painted top. A geometric
+        // search alone can move back to the first column at document end.
+        if direction > 0
+            && let Some((end, offset)) = self.document_end_caret_target(cx)
+            && head_id == end.entity_id()
+            && end.read(cx).cursor_offset() == offset
+        {
+            return None;
+        }
         let Some(head) = self.focusable_entity_by_id(head_id) else {
             return None;
         };
@@ -1664,6 +1673,30 @@ impl Editor {
         self.set_vertical_scroll_offset(px(0.0), cx);
     }
 
+    /// Resolve the editable endpoint before changing focus. A table's visible
+    /// block is only a container; its offsets are not cell offsets.
+    fn document_end_caret_target(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<super::Block>, usize)> {
+        let tail = self.document.visible_blocks().last()?.entity.clone();
+        let target = if tail.read(cx).kind() == BlockKind::Table {
+            if tail.read(cx).table_runtime.is_none() {
+                self.rebuild_table_runtimes(cx);
+            }
+            let runtime = tail.read(cx).table_runtime.as_ref()?;
+            let row = runtime.rows.last().unwrap_or(&runtime.header);
+            runtime.cell(TableCellPosition {
+                row: runtime.rows.len(),
+                column: row.len().saturating_sub(1),
+            }).or_else(|| runtime.header.last().cloned())?
+        } else {
+            tail
+        };
+        let offset = target.read(cx).visible_len();
+        Some((target, offset))
+    }
+
     /// Scrolls the viewport to its bottom and moves the caret to the document
     /// end.
     pub(crate) fn on_jump_to_bottom(
@@ -1674,17 +1707,13 @@ impl Editor {
     ) {
         // Same caret-first ordering as on_jump_to_top: the explicit scroll
         // below clears the queued scroll-into-view pass.
-        let boundary = self
-            .document
-            .visible_blocks()
-            .last()
-            .map(|visible| visible.entity.clone());
-        if let Some(entity) = boundary {
-            // Read the length before the focus/caret updates so the block can
-            // never be read while a nested update holds it mutably.
-            let len = entity.read(cx).visible_len();
+        if let Some((entity, len)) = self.document_end_caret_target(cx) {
             self.clear_cross_block_selection(cx);
-            self.focus_block(entity.entity_id());
+            if let Some(binding) = self.table_cell_binding(entity.entity_id()) {
+                self.focus_table_cell_position(&binding.table_block, binding.position, cx);
+            } else {
+                self.focus_block(entity.entity_id());
+            }
             Self::reset_block_cursor(&entity, len, cx);
         }
         let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
@@ -1708,7 +1737,27 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.extend_cross_block_selection_to_document_boundary(false, cx);
+        let Some((end, offset)) = self.document_end_caret_target(cx) else {
+            return;
+        };
+        if !end.read(cx).is_table_cell() {
+            self.extend_cross_block_selection_to_document_boundary(false, cx);
+            return;
+        }
+        // The page-selection path accepts cell endpoints and preserves the
+        // existing anchor without requiring a viewport measurement.
+        if let Some(head_id) = self.cross_block_selection
+            .map(|selection| selection.focus.entity_id)
+            .or(self.active_entity_id)
+        {
+            self.extend_selection_to_page_landing(&PageLanding {
+                head_id,
+                target_id: end.entity_id(),
+                target_offset: offset,
+                preferred_x: None,
+                travelled: px(0.0),
+            }, cx);
+        }
     }
 
     /// Scrolls the viewport vertically by `delta`. A positive `delta` moves
@@ -2012,6 +2061,19 @@ impl Editor {
             }
             BlockEvent::RequestTableCellMoveVertical { delta, extend } => {
                 if *extend {
+                    if *delta > 0
+                        && let Some((end, offset)) = self.document_end_caret_target(cx)
+                        && binding.cell.entity_id() == end.entity_id()
+                    {
+                        self.extend_selection_to_page_landing(&PageLanding {
+                            head_id: end.entity_id(),
+                            target_id: end.entity_id(),
+                            target_offset: offset,
+                            preferred_x: None,
+                            travelled: px(0.0),
+                        }, cx);
+                        return;
+                    }
                     self.extend_cell_selection_vertically(
                         &binding.table_block,
                         binding.position,
@@ -3027,6 +3089,13 @@ impl Editor {
                 preferred_x,
                 anchor,
             } => {
+                if *direction > 0
+                    && let Some((end, offset)) = self.document_end_caret_target(cx)
+                    && block.entity_id() == end.entity_id()
+                    && block.read(cx).cursor_offset() == offset
+                {
+                    return;
+                }
                 self.extend_cross_block_selection_vertically(
                     block.entity_id(),
                     *direction,
@@ -4249,6 +4318,32 @@ mod tests {
                 assert_eq!(visible[0].entity.read(cx).display_text(), text);
                 assert_eq!(visible[1].entity.read(cx).kind(), BlockKind::Paragraph);
                 assert_eq!(visible[1].entity.read(cx).display_text(), "");
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn jump_to_bottom_targets_last_editable_table_cell(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for body in ["", "\n| r1c1 | r1c2 |\n| r2c1 | r2c2 |"] {
+            let markdown = format!("first paragraph\n\n| h1 | h2 |\n| --- | --- |{body}");
+            let editor = cx.new(|cx| Editor::from_markdown(cx, markdown, None));
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    let table = editor.document.visible_blocks().last().unwrap().entity.clone();
+                    let runtime = table.read(cx).table_runtime.as_ref().unwrap();
+                    let cell = if body.is_empty() {
+                        runtime.header[1].clone()
+                    } else {
+                        runtime.rows[1][1].clone()
+                    };
+                    for _ in 0..2 {
+                        editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
+                        assert_eq!(editor.active_entity_id, Some(cell.entity_id()));
+                        let len = cell.read(cx).visible_len();
+                        assert_eq!(cell.read(cx).selected_range, len..len);
+                    }
+                });
             });
         }
     }
