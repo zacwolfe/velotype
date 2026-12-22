@@ -16052,4 +16052,421 @@ mod tests {
             );
         }
     }
+
+    /// Records `key` for `command` through the production record path, without
+    /// touching the pointer: arms recording (which opens the command's row,
+    /// possibly scrolled away) and dispatches the keystroke through the window.
+    fn record_shortcut_key_without_pointer(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        command: crate::components::ShortcutCommand,
+        key: &str,
+    ) {
+        let row = shortcut_row_index(command);
+        let _ = reveal_shortcut_row(cx, window, row);
+        window
+            .update(cx, |view, window, cx| {
+                view.begin_recording_shortcut(command, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        cx.dispatch_keystroke(
+            window.into(),
+            Keystroke::parse(key).expect("recorded keystroke should parse"),
+        );
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+    }
+
+    /// The rendered order of the shortcuts page is the raw catalog order grouped
+    /// by category, so a raw index can name a different command than the row at
+    /// that index. Capturing a keystroke for such a raw-index-colliding command
+    /// renders in a row below the hovered one, which leaves the hovered chip (and
+    /// its revealed remove control) untouched: the chip keeps its hover, and a
+    /// real pointer click on the remove control still removes exactly that key.
+    #[gpui::test]
+    async fn shortcut_capture_hover_unchanged_chip_survives_capture(cx: &mut TestAppContext) {
+        let window = open_shortcuts_page_roomy(cx);
+
+        // Derive the raw-index collision from the production catalog order
+        // helpers: find the first raw catalog entry whose command renders at a
+        // lower rendered row than its raw index.
+        let raw = crate::components::shortcut_definitions();
+        let ordered = PreferencesWindow::ordered_shortcut_definitions();
+        let (hovered_row, colliding_row) = raw
+            .iter()
+            .enumerate()
+            .find_map(|(raw_index, definition)| {
+                let rendered_row = ordered
+                    .iter()
+                    .position(|ordered_definition| {
+                        ordered_definition.command == definition.command
+                    })
+                    .expect("every raw command is rendered");
+                (raw_index > rendered_row).then_some((rendered_row, raw_index))
+            })
+            .expect("the catalog should contain a raw-index-colliding command");
+        let hovered_command = ordered[hovered_row].command;
+        let colliding_command = ordered[colliding_row].command;
+        assert_ne!(
+            hovered_command, colliding_command,
+            "the raw-index collision should resolve two distinct commands"
+        );
+        assert_eq!(
+            shortcut_row_index(colliding_command),
+            colliding_row,
+            "the colliding command should render at its rendered row"
+        );
+        assert_eq!(
+            shortcut_row_index(hovered_command),
+            hovered_row,
+            "the hovered command should render at its rendered row"
+        );
+        assert!(
+            colliding_row > hovered_row,
+            "the colliding command should render in a row below the hovered row"
+        );
+        // Skip raw commands that resolve no keys, since there is nothing to
+        // append to (the record path would only store an override for them).
+        let colliding_before = draft_shortcut_keys(cx, window, colliding_command);
+        assert!(
+            !colliding_before.is_empty(),
+            "the colliding command should resolve at least one platform default"
+        );
+
+        // Hover a fully visible chip on the hovered row with a real pointer move.
+        //
+        // Arming recording for the colliding command reveals its row, which
+        // scrolls the shortcuts page; at the roomy window size both rows fit
+        // inside the page viewport together, so the hovered chip stays inside
+        // the window and under the resting pointer. Only choose a hovered row
+        // pair that has that property.
+        let hovered_key_count = draft_shortcut_keys(cx, window, hovered_command).len();
+        assert!(
+            hovered_key_count > 0,
+            "the hovered row's command should resolve at least one keystroke"
+        );
+        // `reveal_shortcut_row` scrolls just enough to bring a row into the page
+        // viewport, so the pair is chosen such that revealing the colliding row
+        // (as arming recording does) and then the hovered row leaves the chip in
+        // place and both rows visible together; otherwise the hovered chip would
+        // scroll out from under the resting pointer and the hover would
+        // legitimately change.
+        let mut pair_choice = None;
+        for candidate_row in 0..colliding_row {
+            let candidate_command = ordered[candidate_row].command;
+            let candidate_keys = draft_shortcut_keys(cx, window, candidate_command);
+            if candidate_keys.is_empty() {
+                continue;
+            }
+            let _ = reveal_shortcut_row(cx, window, candidate_row);
+            let window_bounds = preferences_window_bounds(cx, window);
+            let Some(row_bounds) =
+                selector_bounds(cx, window, shortcut_row_selector(candidate_row))
+            else {
+                continue;
+            };
+            if row_bounds.top() < window_bounds.top()
+                || row_bounds.bottom() > window_bounds.bottom()
+            {
+                continue;
+            }
+            // Reveal the colliding row first, then the candidate row, and check
+            // the colliding row is still fully inside the window afterwards.
+            let _ = reveal_shortcut_row(cx, window, colliding_row);
+            let colliding_inside = selector_bounds(
+                cx,
+                window,
+                shortcut_row_selector(colliding_row),
+            )
+            .is_some_and(|bounds| {
+                bounds.top() >= window_bounds.top() && bounds.bottom() <= window_bounds.bottom()
+            });
+            if !colliding_inside {
+                continue;
+            }
+            for key_index in 0..candidate_keys.len() {
+                let selector = shortcut_chip_selector(candidate_row, key_index);
+                let Some(chip_bounds) = selector_bounds(cx, window, selector) else {
+                    continue;
+                };
+                // The chip must sit fully inside the window, inside the page
+                // viewport, and clear of its edges so no scrolling is needed and
+                // the resting pointer never lands on a neighbor row.
+                let viewport = shortcuts_viewport_bounds(cx, window);
+                if chip_bounds.left() < window_bounds.left()
+                    || chip_bounds.right() > window_bounds.right()
+                    || chip_bounds.top() < window_bounds.top()
+                    || chip_bounds.bottom() > window_bounds.bottom()
+                    || chip_bounds.top() < viewport.top() + px(24.0)
+                    || chip_bounds.bottom() > viewport.bottom() - px(24.0)
+                {
+                    continue;
+                }
+                // Re-reveal the candidate row and confirm the chip keeps its
+                // bounds and the colliding row is still visible, so nothing has
+                // to scroll when recording is armed.
+                let _ = reveal_shortcut_row(cx, window, candidate_row);
+                let colliding_still_inside = selector_bounds(
+                    cx,
+                    window,
+                    shortcut_row_selector(colliding_row),
+                )
+                .is_some_and(|bounds| {
+                    bounds.top() >= window_bounds.top()
+                        && bounds.bottom() <= window_bounds.bottom()
+                });
+                let stayed_in_place = selector_bounds(cx, window, selector)
+                    .is_some_and(|bounds| bounds == chip_bounds);
+                if colliding_still_inside && stayed_in_place {
+                    pair_choice = Some((
+                        candidate_row,
+                        candidate_command,
+                        key_index,
+                        chip_bounds,
+                        window_bounds,
+                    ));
+                    break;
+                }
+            }
+            if pair_choice.is_some() {
+                break;
+            }
+        }
+        let (hovered_row, hovered_command, chip_index, chip_bounds, window_bounds) =
+            pair_choice.expect(
+                "the catalog should render a hoverable chip on a row above a raw-index-colliding row, with both rows visible together",
+            );
+        assert!(
+            hovered_row < colliding_row,
+            "the hovered row should render above the colliding row"
+        );
+        let hovered_before = draft_shortcut_keys(cx, window, hovered_command);
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((hovered_row, chip_index)),
+            "hovering the row {hovered_row} chip at {:?} should make it the hovered chip",
+            chip_bounds.center()
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the hovered chip should reveal its remove control"
+        );
+
+        // Arm recording for the colliding command and capture a non-conflicting
+        // keystroke, with no pointer movement at all.
+        const RECORDED_KEY: &str = "ctrl-alt-shift-k";
+        assert!(
+            !colliding_before.iter().any(|key| key == RECORDED_KEY),
+            "the recorded keystroke must not already be bound to the colliding command"
+        );
+        record_shortcut_key_without_pointer(cx, window, colliding_command, RECORDED_KEY);
+
+        let mut colliding_expected = colliding_before.clone();
+        colliding_expected.push(RECORDED_KEY.to_string());
+        assert_eq!(
+            draft_shortcut_keys(cx, window, colliding_command),
+            colliding_expected,
+            "the captured keystroke should append to the colliding command in order"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, hovered_command),
+            hovered_before,
+            "capturing in another row must not change the hovered row's keys"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((hovered_row, chip_index)),
+            "capturing in a lower row must keep the unchanged chip named as hovered"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the unchanged hovered chip's remove control must stay painted clickable"
+        );
+
+        // The pointer still rests inside the chip's laid-out bounds.
+        let _ = reveal_shortcut_row(cx, window, hovered_row);
+        let chip_bounds_after = visible_selector_bounds(
+            cx,
+            window,
+            window_bounds,
+            shortcut_chip_selector(hovered_row, chip_index),
+            "chip",
+        );
+        assert!(
+            chip_bounds_after.contains(&chip_bounds.center()),
+            "the hovered chip bounds {chip_bounds_after:?} should still contain the resting pointer {:?}",
+            chip_bounds.center()
+        );
+
+        // Activate the remove control with a REAL pointer click at its center,
+        // with no pointer leave/re-enter to re-arm hover.
+        let remove_bounds = visible_selector_bounds(
+            cx,
+            window,
+            window_bounds,
+            shortcut_remove_selector(hovered_row, chip_index),
+            "remove control",
+        );
+        assert!(
+            remove_bounds.left() >= chip_bounds_after.left()
+                && remove_bounds.right() <= chip_bounds_after.right()
+                && remove_bounds.top() >= chip_bounds_after.top()
+                && remove_bounds.bottom() <= chip_bounds_after.bottom(),
+            "remove control {remove_bounds:?} should lie inside chip {chip_bounds_after:?}"
+        );
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_click(remove_bounds.center(), Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+
+        let mut hovered_expected = hovered_before.clone();
+        hovered_expected.remove(chip_index);
+        assert_eq!(
+            draft_shortcut_keys(cx, window, hovered_command),
+            hovered_expected,
+            "clicking the revealed remove control removes exactly key index {chip_index}"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, colliding_command),
+            colliding_expected,
+            "removing a key from the hovered row must not touch the colliding command's keys"
+        );
+    }
+
+    /// Invalidation is not over-relaxed: capturing a keystroke for a command
+    /// rendered strictly above the hovered chip must drop the stored hover, so no
+    /// stale revealed remove control is left behind; hovering the chip again
+    /// reveals it.
+    #[gpui::test]
+    async fn shortcut_capture_hover_clears_when_row_above_changes(cx: &mut TestAppContext) {
+        let window = open_shortcuts_page_roomy(cx);
+        let ordered = PreferencesWindow::ordered_shortcut_definitions();
+        assert!(
+            ordered.len() > 1,
+            "the shortcuts page should render more than one row"
+        );
+
+        // Pick a hovered row whose recorded chip is last, so a keystroke captured
+        // in a row above cannot shift its chip; any hover drop is therefore the
+        // capture's invalidation, not a relayout.
+        let mut choice = None;
+        for hovered_row in 1..ordered.len() {
+            let hovered_command = ordered[hovered_row].command;
+            let hovered_keys = draft_shortcut_keys(cx, window, hovered_command);
+            if hovered_keys.is_empty() {
+                continue;
+            }
+            let _ = reveal_shortcut_row(cx, window, hovered_row);
+            let window_bounds = preferences_window_bounds(cx, window);
+            let chip_index = hovered_keys.len() - 1;
+            let selector = shortcut_chip_selector(hovered_row, chip_index);
+            if let Some(bounds) = selector_bounds(cx, window, selector) {
+                if bounds.left() >= window_bounds.left()
+                    && bounds.right() <= window_bounds.right()
+                    && bounds.top() >= window_bounds.top()
+                    && bounds.bottom() <= window_bounds.bottom()
+                {
+                    choice = Some((hovered_row, hovered_command, chip_index, bounds));
+                    break;
+                }
+            }
+        }
+        let (hovered_row, _hovered_command, chip_index, chip_bounds) =
+            choice.expect("a chip on a row below the first row should be fully visible");
+        assert!(
+            hovered_row > 0,
+            "the hovered row should have a row rendered above it"
+        );
+
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((hovered_row, chip_index)),
+            "hovering the row {hovered_row} chip at {:?} should make it the hovered chip",
+            chip_bounds.center()
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the hovered chip should reveal its remove control"
+        );
+
+        // Record a custom keystroke on a command rendered strictly above the
+        // hovered row, so that row's resolved keys actually change.
+        let above_row = 0;
+        assert!(
+            above_row < hovered_row,
+            "the recorded command should render strictly above the hovered row"
+        );
+        let above_command = ordered[above_row].command;
+        let above_before = draft_shortcut_keys(cx, window, above_command);
+        const RECORDED_KEY: &str = "ctrl-alt-shift-k";
+        assert!(
+            !above_before.iter().any(|key| key == RECORDED_KEY),
+            "the recorded keystroke must not already be bound to the recorded command"
+        );
+        record_shortcut_key_without_pointer(cx, window, above_command, RECORDED_KEY);
+
+        let mut above_expected = above_before.clone();
+        above_expected.push(RECORDED_KEY.to_string());
+        assert_eq!(
+            draft_shortcut_keys(cx, window, above_command),
+            above_expected,
+            "the captured keystroke should append to the row above in order"
+        );
+        assert_ne!(
+            draft_shortcut_keys(cx, window, above_command),
+            above_before,
+            "the row above's resolved keys should actually have changed"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "a capture changing a row above the hovered chip must drop the stored hover"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "no remove control should be left painted clickable after the hover is dropped"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "a stale revealed remove control must not survive the capture"
+        );
+
+        // Hovering a chip again reveals its remove control.
+        let _ = reveal_shortcut_row(cx, window, hovered_row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let chip_bounds_again = visible_selector_bounds(
+            cx,
+            window,
+            window_bounds,
+            shortcut_chip_selector(hovered_row, chip_index),
+            "chip",
+        );
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds_again.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((hovered_row, chip_index)),
+            "hovering the chip again should make it the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the chip should reveal its remove control once the pointer hovers it"
+        );
+    }
 }
