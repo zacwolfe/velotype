@@ -4311,6 +4311,141 @@ async fn jump_to_bottom_moves_caret_to_document_end(cx: &mut TestAppContext) {
     });
 }
 
+/// A scrollable document whose final root is a native table, not a paragraph.
+fn document_end_table_markdown() -> String {
+    let mut markdown = (0..45)
+        .map(|i| format!("Lead paragraph {i} with some text.\n\n"))
+        .collect::<String>();
+    markdown.push_str("```rust\nlet lead = 1;\n```\n\n| First | Second |\n| --- | --- |\n| alpha | beta |\n| gamma | final cell |");
+    markdown
+}
+
+fn document_end_table_last_row(editor: &Editor, cx: &gpui::App) -> Vec<Entity<crate::components::Block>> {
+    let table = editor.document.visible_blocks().last().expect("table root").entity.clone();
+    let table = table.read(cx);
+    assert_eq!(table.kind(), BlockKind::Table);
+    table.table_runtime.as_ref().expect("native table runtime")
+        .rows.last().expect("body row").clone()
+}
+
+fn document_end_table_prepare(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        let first = editor.document.visible_blocks()[0].entity.clone();
+        editor.focus_block(first.entity_id());
+        first.update(cx, |block, cx| block.move_to(0, cx));
+    });
+    redraw(cx);
+}
+
+fn document_end_table_jump(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::JumpToBottom));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+}
+
+#[gpui::test]
+async fn document_end_table_jump_to_bottom_lands_in_last_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| Editor::from_markdown(cx, document_end_table_markdown(), None));
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let row = document_end_table_last_row(editor, cx);
+        let cell = row.last().expect("last cell");
+        assert_eq!(editor.active_entity_id, Some(cell.entity_id()));
+        let cell = cell.read(cx);
+        assert!(cell.is_table_cell());
+        let len = cell.visible_len();
+        assert!(len > 0);
+        assert_eq!(cell.cursor_offset(), len);
+        assert_eq!(cell.selected_range, len..len);
+        assert!(cell.selected_range.end <= len);
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_jump_to_bottom_scrolls_to_full_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| Editor::from_markdown(cx, document_end_table_markdown(), None));
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let max = editor.scroll_handle.max_offset().y;
+        let offset = editor.scroll_handle.offset().y;
+        assert!(max > gpui::px(0.0), "fixture must scroll");
+        assert!((f32::from(offset + max)).abs() < 1.0, "offset {offset:?}, max {max:?}");
+        let viewport = editor.scroll_handle.bounds();
+        for cell in document_end_table_last_row(editor, cx) {
+            let bounds = cell.read(cx).last_bounds.expect("last row cell painted");
+            assert!(bounds.size.height > gpui::px(0.0));
+            assert!(bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                "last row cell {bounds:?} must be inside viewport {viewport:?}");
+        }
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_typing_after_jump_to_bottom_edits_last_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| Editor::from_markdown(cx, document_end_table_markdown(), None));
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+    let before = editor.read_with(cx, |editor, cx| editor.document.markdown_text(cx));
+    cx.simulate_input("X");
+    for _ in 0..3 { redraw(cx); }
+    editor.read_with(cx, |editor, cx| {
+        let after = editor.document.markdown_text(cx);
+        assert_ne!(after, before);
+        assert!(after.contains("final cellX"), "last cell must receive input: {after}");
+        let row = document_end_table_last_row(editor, cx);
+        assert_eq!(row.last().unwrap().read(cx).display_text(), "final cellX");
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_select_document_end_extends_into_last_cell(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| Editor::from_markdown(cx, document_end_table_markdown(), None));
+    document_end_table_prepare(&editor, cx);
+    cx.simulate_keystrokes(&primary_shortcut_keystroke(ShortcutCommand::SelectDocumentEnd));
+    for _ in 0..3 { redraw(cx); }
+    editor.read_with(cx, |editor, cx| {
+        let first = editor.document.visible_blocks()[0].entity.entity_id();
+        let row = document_end_table_last_row(editor, cx);
+        let cell = row.last().unwrap();
+        let selection = editor.cross_block_selection.expect("cross-block selection");
+        assert_eq!(selection.anchor.entity_id, first);
+        assert_eq!(selection.anchor.offset, 0);
+        assert_ne!(selection.anchor.entity_id, cell.entity_id());
+        assert_eq!(selection.focus.entity_id, cell.entity_id());
+        assert_eq!(selection.focus.offset, cell.read(cx).visible_len());
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_trailing_paragraph_remains_jump_target(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    let markdown = format!("{}\n\nTrailing paragraph", document_end_table_markdown());
+    let (editor, cx) = cx.add_window_view(|_, cx| Editor::from_markdown(cx, markdown, None));
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+    editor.read_with(cx, |editor, cx| {
+        let last = editor.document.visible_blocks().last().unwrap().entity.clone();
+        let block = last.read(cx);
+        assert_eq!(block.kind(), BlockKind::Paragraph);
+        assert_eq!(block.display_text(), "Trailing paragraph");
+        assert_eq!(editor.active_entity_id, Some(last.entity_id()));
+        assert_eq!(block.selected_range, block.visible_len()..block.visible_len());
+        assert_eq!(block.cursor_offset(), block.visible_len());
+    });
+}
+
 #[gpui::test]
 async fn select_document_start_extends_selection_to_document_start(
     cx: &mut TestAppContext,
