@@ -294,6 +294,8 @@ pub struct I18nStrings {
     pub preferences_shortcut_record: String,
     /// Button label for restoring a command's default shortcuts.
     pub preferences_shortcut_reset: String,
+    /// Accessible label and tooltip for removing a single shortcut chip.
+    pub preferences_shortcut_remove: String,
     /// Label shown while waiting for a shortcut keystroke.
     pub preferences_shortcut_recording: String,
     /// Conflict message with `{command}` replaced by the conflicting command label.
@@ -797,6 +799,8 @@ struct I18nStringsDe {
     preferences_shortcut_record: Option<String>,
     /// Optional shortcut reset button label.
     preferences_shortcut_reset: Option<String>,
+    /// Accessible label and tooltip for removing a single shortcut chip.
+    preferences_shortcut_remove: Option<String>,
     /// Optional awaiting-keystroke label.
     preferences_shortcut_recording: Option<String>,
     /// Optional shortcut conflict message with a `{command}` placeholder.
@@ -1185,6 +1189,7 @@ const I18N_STRING_KEYS: &[&str] = &[
     "preferences_shortcuts_group_other",
     "preferences_shortcut_record",
     "preferences_shortcut_reset",
+    "preferences_shortcut_remove",
     "preferences_shortcut_recording",
     "preferences_shortcut_conflict_template",
     "preferences_shortcut_invalid_template",
@@ -1682,6 +1687,9 @@ impl I18nStringsDe {
             preferences_shortcut_reset: self
                 .preferences_shortcut_reset
                 .unwrap_or(defaults.preferences_shortcut_reset),
+            preferences_shortcut_remove: self
+                .preferences_shortcut_remove
+                .unwrap_or(defaults.preferences_shortcut_remove),
             preferences_shortcut_recording: self
                 .preferences_shortcut_recording
                 .unwrap_or(defaults.preferences_shortcut_recording),
@@ -2207,6 +2215,7 @@ impl I18nStrings {
             preferences_shortcuts_group_other: "其他".into(),
             preferences_shortcut_record: "录制".into(),
             preferences_shortcut_reset: "重置".into(),
+            preferences_shortcut_remove: "移除".into(),
             preferences_shortcut_recording: "按下快捷键...".into(),
             preferences_shortcut_conflict_template: "该快捷键已被“{command}”使用".into(),
             preferences_shortcut_invalid_template: "无法使用快捷键“{shortcut}”".into(),
@@ -2540,6 +2549,7 @@ impl I18nStrings {
             preferences_shortcuts_group_other: "Other".into(),
             preferences_shortcut_record: "Record".into(),
             preferences_shortcut_reset: "Reset".into(),
+            preferences_shortcut_remove: "Remove".into(),
             preferences_shortcut_recording: "Press shortcut...".into(),
             preferences_shortcut_conflict_template: "This shortcut is already used by {command}"
                 .into(),
