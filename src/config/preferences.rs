@@ -14523,6 +14523,464 @@ mod tests {
         }
     }
 
+    /// Clicks a painted button with a real pointer move + click at its center.
+    ///
+    /// The pre-move mirrors a real pointer landing on the control before the
+    /// click, so hover-driven controls reveal before they are pressed.
+    fn click_visible_selector(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        window_bounds: Bounds<Pixels>,
+        selector: &'static str,
+        subject: &str,
+    ) {
+        let bounds = visible_selector_bounds(cx, window, window_bounds, selector, subject);
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_click(bounds.center(), Modifiers::none());
+        }
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+    }
+
+    /// The reported Reset scenario, driven end to end through the view's draft
+    /// and its production handlers: Copy is unbound, Cut then records Copy's
+    /// platform default keystroke plus one unrelated custom key, and Reset on
+    /// Copy must reclaim only the conflicting key.
+    ///
+    /// A later removal on Copy must not resurrect Cut's discarded override.
+    #[gpui::test]
+    async fn shortcut_rowfix_reset_reclaims_only_conflicting_keys(cx: &mut TestAppContext) {
+        use crate::components::{
+            ShortcutCommand, normalize_shortcut_config, resolved_shortcut_keys,
+            shortcut_definitions,
+        };
+
+        let window = open_shortcuts_page(cx);
+        let copy = ShortcutCommand::Copy;
+        let cut = ShortcutCommand::Cut;
+        let copy_row = shortcut_row_index(copy);
+        let copy_defaults = draft_shortcut_keys(cx, window, copy);
+        let cut_defaults = draft_shortcut_keys(cx, window, cut);
+        assert!(
+            !copy_defaults.is_empty(),
+            "copy should resolve at least one platform default keystroke"
+        );
+        let copy_definition = shortcut_definitions()
+            .iter()
+            .find(|definition| definition.command == copy)
+            .expect("copy has a shortcut definition");
+        let cut_definition = shortcut_definitions()
+            .iter()
+            .find(|definition| definition.command == cut)
+            .expect("cut has a shortcut definition");
+        assert_eq!(
+            copy_definition.context, cut_definition.context,
+            "copy and cut share a context so their keystrokes can conflict"
+        );
+        assert!(
+            !cut_defaults.iter().any(|key| copy_defaults.contains(key)),
+            "cut must not ship a copy default keystroke: copy {copy_defaults:?} cut {cut_defaults:?}"
+        );
+
+        // Make Copy unbound by removing every one of its keystrokes through the
+        // production removal handler, then redraw.
+        let _ = reveal_shortcut_row(cx, window, copy_row);
+        for _ in 0..copy_defaults.len() {
+            let removed = window
+                .update(cx, |view, window, cx| {
+                    view.remove_shortcut_key_at(copy, 0, window, cx)
+                })
+                .expect("preferences window should be updateable");
+            assert!(removed, "each copy default keystroke should be removable");
+            cx.run_until_parked();
+        }
+        redraw_preferences(cx, window);
+        assert!(
+            draft_shortcut_keys(cx, window, copy).is_empty(),
+            "removing every copy keystroke must leave copy unbound"
+        );
+
+        // Record the conflicting key for Cut through the production record path,
+        // then add one unrelated custom key to Cut through the same path.
+        let cut_row = shortcut_row_index(cut);
+        let _cut_row_bounds = reveal_shortcut_row(cx, window, cut_row);
+        window
+            .update(cx, |view, window, cx| {
+                view.begin_recording_shortcut(cut, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        cx.dispatch_keystroke(
+            window.into(),
+            Keystroke::parse(&copy_defaults[0]).expect("copy default keystroke should parse"),
+        );
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        const UNRELATED_KEY: &str = "ctrl-shift-f13";
+        assert!(
+            !cut_defaults.iter().any(|key| key == UNRELATED_KEY),
+            "the unrelated custom key {UNRELATED_KEY} must not be a cut default"
+        );
+        assert!(
+            copy_defaults[0] != UNRELATED_KEY,
+            "the unrelated custom key {UNRELATED_KEY} must not be the recorded copy default"
+        );
+        window
+            .update(cx, |view, window, cx| {
+                view.begin_recording_shortcut(cut, &ClickEvent::default(), window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        cx.dispatch_keystroke(
+            window.into(),
+            Keystroke::parse(UNRELATED_KEY).expect("unrelated custom keystroke should parse"),
+        );
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        // At this point Cut holds its own defaults plus the recorded conflicting
+        // key and the unrelated custom key, in that order.
+        let mut cut_expected = cut_defaults.clone();
+        cut_expected.push(copy_defaults[0].clone());
+        cut_expected.push(UNRELATED_KEY.to_string());
+        assert_eq!(
+            draft_shortcut_keys(cx, window, cut),
+            cut_expected,
+            "cut should resolve to its defaults plus the conflicting key and the unrelated custom key in order"
+        );
+        let cut_override_before = window
+            .read_with(cx, |view, _| view.keybindings.clone())
+            .expect("preferences window should be readable")
+            .get(cut_definition.id)
+            .cloned()
+            .expect("cut should store a draft override");
+        assert!(
+            cut_override_before.contains(&copy_defaults[0])
+                && cut_override_before.contains(&UNRELATED_KEY.to_string()),
+            "cut's stored override should hold both the conflicting and the unrelated key: {cut_override_before:?}"
+        );
+
+        // Reset Copy through the production click path (a real pointer click on
+        // the row's Reset button).
+        let window_bounds = preferences_window_bounds(cx, window);
+        let copy_reset_selector = shortcut_reset_button_selector(copy_row);
+        click_visible_selector(cx, window, window_bounds, copy_reset_selector, "reset button");
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, copy),
+            copy_defaults,
+            "reset restores copy's platform defaults"
+        );
+        let draft = window
+            .read_with(cx, |view, _| view.keybindings.clone())
+            .expect("preferences window should be readable");
+        let cut_override_after = draft
+            .get(cut_definition.id)
+            .cloned()
+            .expect("cut should keep its draft override after copy's reset");
+        assert!(
+            !cut_override_after.contains(&copy_defaults[0]),
+            "the reclaimed keystroke {} must be stripped from cut's override: {cut_override_after:?}",
+            copy_defaults[0]
+        );
+        assert_eq!(
+            cut_override_after,
+            cut_override_before
+                .iter()
+                .filter(|key| **key != copy_defaults[0])
+                .cloned()
+                .collect::<Vec<_>>(),
+            "cut's override should keep its own keys in order with only the reclaimed key removed: {draft:?}"
+        );
+        let cut_after_reset = draft_shortcut_keys(cx, window, cut);
+        assert!(
+            !cut_after_reset.contains(&copy_defaults[0]),
+            "cut must not resolve to the reclaimed keystroke: {cut_after_reset:?}"
+        );
+        assert_eq!(
+            cut_after_reset,
+            cut_override_after,
+            "cut should resolve to its surviving override keys"
+        );
+        let normalized = normalize_shortcut_config(&draft);
+        assert_eq!(
+            normalized, draft,
+            "reset leaves a canonical draft with no conflicting pairs"
+        );
+        for (index, left) in shortcut_definitions().iter().enumerate() {
+            let left_keys = resolved_shortcut_keys(&normalized, left.command);
+            for right in shortcut_definitions().iter().skip(index + 1) {
+                if left.context != right.context {
+                    continue;
+                }
+                let right_keys = resolved_shortcut_keys(&normalized, right.command);
+                assert!(
+                    !left_keys.iter().any(|key| right_keys.contains(key)),
+                    "{} and {} must not share a keystroke after reset: {left_keys:?} {right_keys:?}",
+                    left.id,
+                    right.id
+                );
+            }
+        }
+
+        // Removing Copy's first key again must not resurrect Cut's discarded
+        // conflicting key.
+        let _copy_row_bounds = reveal_shortcut_row(cx, window, copy_row);
+        window
+            .update(cx, |view, window, cx| {
+                view.remove_shortcut_key_at(copy, 0, window, cx)
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, copy),
+            copy_defaults[1..].to_vec(),
+            "removing the first copy key drops exactly that key"
+        );
+        let after_removal = window
+            .read_with(cx, |view, _| view.keybindings.clone())
+            .expect("preferences window should be readable");
+        let cut_override_final = after_removal
+            .get(cut_definition.id)
+            .cloned()
+            .expect("cut should still store its draft override");
+        assert_eq!(
+            cut_override_final, cut_override_after,
+            "cut's override must stay unchanged after copy loses a key: {after_removal:?}"
+        );
+        assert!(
+            !cut_override_final.contains(&copy_defaults[0]),
+            "the discarded conflicting keystroke must not reappear for cut: {cut_override_final:?}"
+        );
+    }
+
+    /// Removing the only hovered chip clears the stored hover index, and a chip
+    /// recreated by Reset stays hidden until the pointer actually reaches it.
+    #[gpui::test]
+    async fn shortcut_rowfix_hover_cleared_when_chip_removed(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let defaults = draft_shortcut_keys(cx, window, command);
+        assert!(
+            defaults.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+
+        // Drive the row down to a single remaining key through the production
+        // removal path.
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        while draft_shortcut_keys(cx, window, command).len() > 1 {
+            let removed = window
+                .update(cx, |view, window, cx| {
+                    view.remove_shortcut_key_at(command, 1, window, cx)
+                })
+                .expect("preferences window should be updateable");
+            assert!(removed, "the trailing key should be removable");
+            cx.run_until_parked();
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            vec![defaults[0].clone()],
+            "the row should now resolve to a single key"
+        );
+        assert_eq!(
+            rendered_chip_count(cx, window, row),
+            1,
+            "the row should render exactly one chip"
+        );
+
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        hover_chip_and_click_remove(cx, window, row, 0);
+
+        assert!(
+            draft_shortcut_keys(cx, window, command).is_empty(),
+            "removing the last chip leaves the command unbound"
+        );
+        assert_eq!(
+            rendered_chip_count(cx, window, row),
+            0,
+            "an unbound row renders zero chips"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_chip_selector(row, 0)),
+            "no chip should render after removing the last one"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "removing the hovered chip must clear the stored hovered-chip index"
+        );
+
+        // Click Reset through the real pointer path without ever moving the
+        // pointer back over a chip: the pointer goes to the Reset button.
+        let window_bounds = preferences_window_bounds(cx, window);
+        let reset_selector = shortcut_reset_button_selector(row);
+        click_visible_selector(cx, window, window_bounds, reset_selector, "reset button");
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            defaults,
+            "reset restores the command's platform default keys"
+        );
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        assert!(
+            selector_rendered(cx, window, shortcut_chip_selector(row, 0)),
+            "reset should re-render the default chip at index 0"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "the pointer is on the Reset button, so no chip owns hover"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "the restored remove control should paint hidden/inactive while unhovered"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the restored remove control must not be clickable until the chip is hovered"
+        );
+
+        // Moving the pointer onto the restored chip reveals its remove control.
+        let window_bounds = preferences_window_bounds(cx, window);
+        let chip_selector = shortcut_chip_selector(row, 0);
+        let chip_bounds = visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, 0)),
+            "hovering the restored chip should make it the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the restored remove control should become visible/clickable on hover"
+        );
+    }
+
+    /// A pointer removal on a mid-list row hands keyboard focus to a surviving
+    /// control of that same row, and Tab/Shift-Tab keep moving within it instead
+    /// of jumping to the page's first shortcut control.
+    #[gpui::test]
+    async fn shortcut_rowfix_remove_focus_continues_from_row(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let command = ShortcutCommand::BoldSelection;
+        let row = shortcut_row_index(command);
+        assert!(
+            row > 0,
+            "the targeted row {row} should sit below the page's first shortcut row"
+        );
+        let before = draft_shortcut_keys(cx, window, command);
+        assert!(
+            before.len() > 1,
+            "the targeted command should resolve multiple platform default keys"
+        );
+
+        // Walking focus into the page and onto a later stop mirrors a keyboard
+        // user who then clicks a remove control; the first stop the page owns is
+        // shortcut row 0, so walk on until focus has left that control.
+        for _ in 0..64 {
+            let focused = focused_stop_key(cx, window);
+            if focused
+                .as_deref()
+                .is_some_and(|key| key.starts_with("prefs-tab-shortcut-") && key != "prefs-tab-shortcut-0-record")
+            {
+                break;
+            }
+            cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+            cx.run_until_parked();
+            redraw_preferences(cx, window);
+        }
+
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        let before_focus = focused_stop_key(cx, window);
+        assert!(
+            before_focus
+                .as_deref()
+                .is_some_and(|key| key.starts_with("prefs-tab-shortcut-")
+                    && !key.contains("-remove-")),
+            "a shortcut tab stop should hold focus before the removal, got {before_focus:?}"
+        );
+        assert_ne!(
+            before_focus.as_deref(),
+            Some("prefs-tab-shortcut-0-record"),
+            "focus should not already sit on the page's first shortcut control"
+        );
+
+        hover_chip_and_click_remove(cx, window, row, 0);
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            before[1..].to_vec(),
+            "clicking the revealed remove control removes key index 0 in order"
+        );
+
+        let record_key = format!("prefs-tab-shortcut-{row}-record");
+        let reset_key = format!("prefs-tab-shortcut-{row}-reset");
+        let first_key = "prefs-tab-shortcut-0-record";
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(record_key.as_str()),
+            "removal should move focus to the same row's surviving Record tab stop"
+        );
+        assert!(
+            !focused_stop_key(cx, window)
+                .as_deref()
+                .is_some_and(|key| key.contains("-remove-")),
+            "focus must never stay on a removed chip's remove control"
+        );
+        assert_ne!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(first_key),
+            "focus must not jump to the page's first shortcut control"
+        );
+
+        // Tab advances within the same row, to its Reset tab stop.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("tab").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(reset_key.as_str()),
+            "tab should land on the same row's Reset tab stop"
+        );
+
+        // Shift-Tab returns within the same row, never to the first shortcut
+        // control.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("shift-tab").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(record_key.as_str()),
+            "shift-tab should stay in the same row"
+        );
+        assert_ne!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(first_key),
+            "shift-tab must never jump to the page's first shortcut control"
+        );
+    }
+
     /// End-to-end regression for an *explicitly unbound* command.
     ///
     /// Removing the last key of a command stores an explicit empty override.
