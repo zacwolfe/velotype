@@ -2317,7 +2317,9 @@ impl PreferencesWindow {
     /// and reveal logic can never drift apart.
     ///
     fn scroll_container(&self, region: ScrollRegion, container: Div) -> gpui::Stateful<Div> {
+        let selector = region.id();
         container
+            .debug_selector(move || selector.to_string())
             .id(region.id())
             .overflow_y_scroll()
             .track_scroll(&self.page_scroll_handle(region.id()))
@@ -5377,16 +5379,18 @@ impl PreferencesWindow {
     /// Builds a shortcut row's record or reset button.
     fn shortcut_action_button(
         id: impl Into<ElementId>,
+        debug_selector: String,
         label: String,
         theme: &Theme,
         on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let c = &theme.colors;
         let d = &theme.dimensions;
         let t = &theme.typography;
         div()
             .id(id)
+            .debug_selector(move || debug_selector.clone())
             .h(px(28.0))
             .px(px(10.0))
             .flex()
@@ -5423,7 +5427,12 @@ impl PreferencesWindow {
         let label = Self::shortcut_command_label(definition.command, strings);
         let command = definition.command;
 
-        let mut chips = div().flex().flex_wrap().gap(px(6.0));
+        let mut chips = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_wrap()
+            .gap(px(6.0));
         if is_recording {
             chips = chips.child(Self::shortcut_chip(
                 &strings.preferences_shortcut_recording,
@@ -5478,9 +5487,12 @@ impl PreferencesWindow {
 
         let record_key = format!("prefs-tab-shortcut-{index}-record");
         let reset_key = format!("prefs-tab-shortcut-{index}-reset");
+        let record_debug = format!("preferences-shortcut-record-row-{index}");
+        let reset_debug = format!("preferences-shortcut-reset-row-{index}");
         div()
             .debug_selector(move || format!("shortcut-row:{index}"))
             .w_full()
+            .min_w(px(0.0))
             .min_h(px(42.0))
             .px(px(10.0))
             .py(px(6.0))
@@ -5492,44 +5504,62 @@ impl PreferencesWindow {
             .bg(c.dialog_surface)
             .child(
                 div()
-                    .min_w(px(144.0))
+                    .w(px(144.0))
+                    .min_w(px(0.0))
+                    .flex_shrink_0()
+                    .truncate()
                     .text_size(px(t.dialog_body_size))
                     .text_color(c.dialog_body)
+                    .debug_selector(move || format!("shortcut-command-label:{index}"))
                     .child(label),
             )
-            .child(div().flex_1().child(chips))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_wrap()
+                    .child(chips),
+            )
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .gap(px(6.0))
-                    .child(self.tab_target(
-                        &record_key,
-                        window,
-                        theme,
-                        Self::shortcut_action_button(
-                            ("preferences-shortcut-record", definition.command as u32),
-                            strings.preferences_shortcut_record.clone(),
+                    .child(
+                        self.tab_target(
+                            &record_key,
+                            window,
                             theme,
-                            move |this, event, window, cx| {
-                                this.begin_recording_shortcut(command, event, window, cx)
-                            },
-                            cx,
+                            Self::shortcut_action_button(
+                                ("preferences-shortcut-record", definition.command as u32),
+                                record_debug,
+                                strings.preferences_shortcut_record.clone(),
+                                theme,
+                                move |this, event, window, cx| {
+                                    this.begin_recording_shortcut(command, event, window, cx)
+                                },
+                                cx,
+                            ),
                         ),
-                    ))
-                    .child(self.tab_target(
-                        &reset_key,
-                        window,
-                        theme,
-                        Self::shortcut_action_button(
-                            ("preferences-shortcut-reset", definition.command as u32),
-                            strings.preferences_shortcut_reset.clone(),
+                    )
+                    .child(
+                        self.tab_target(
+                            &reset_key,
+                            window,
                             theme,
-                            move |this, event, window, cx| {
-                                this.reset_shortcut(command, event, window, cx)
-                            },
-                            cx,
+                            Self::shortcut_action_button(
+                                ("preferences-shortcut-reset", definition.command as u32),
+                                reset_debug,
+                                strings.preferences_shortcut_reset.clone(),
+                                theme,
+                                move |this, event, window, cx| {
+                                    this.reset_shortcut(command, event, window, cx)
+                                },
+                                cx,
+                            ),
                         ),
-                    )),
+                    ),
             )
     }
 
@@ -5544,7 +5574,7 @@ impl PreferencesWindow {
         let c = &theme.colors;
         let d = &theme.dimensions;
         let t = &theme.typography;
-        let mut content = div().flex().flex_col().gap(px(18.0));
+        let mut content = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(18.0));
 
         let categories = [
             ShortcutCategory::File,
@@ -5596,14 +5626,15 @@ impl PreferencesWindow {
             content = content.child(group);
         }
 
+        // The scroller measures its content size from its direct children, so
+        // the page is a plain full-width column: no extra wrapper divs and no
+        // centering, which would otherwise let the column lay out at
+        // max-content and overflow horizontally.
         let mut page = div()
             .w_full()
-            .h_full()
-            .flex_1()
-            .min_h(px(0.0))
+            .min_w(px(0.0))
             .flex()
             .flex_col()
-            .items_center()
             .gap(px(8.0));
         if let Some(error) = &self.shortcut_error {
             page = page.child(
@@ -12546,6 +12577,83 @@ mod tests {
         Box::leak(format!("shortcut-label:{row}:{key_index}").into_boxed_str())
     }
 
+    /// Debug-selector id of one rendered row's command label.
+    fn shortcut_command_label_selector(row: usize) -> &'static str {
+        Box::leak(format!("shortcut-command-label:{row}").into_boxed_str())
+    }
+
+    /// Debug-selector id of the shortcuts page's scroll viewport.
+    fn shortcuts_scroll_viewport_selector() -> &'static str {
+        ScrollRegion::Page(PreferencesNav::Shortcuts).id()
+    }
+
+    /// Painted bounds of the shortcuts page's scroll viewport, asserting it has
+    /// a non-zero size so child bounds can be compared against it.
+    fn shortcuts_viewport_bounds(
+        cx: &TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+    ) -> Bounds<Pixels> {
+        let selector = shortcuts_scroll_viewport_selector();
+        let bounds = selector_bounds(cx, window, selector)
+            .unwrap_or_else(|| panic!("shortcuts scroll viewport {selector} should be painted"));
+        assert!(
+            bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
+            "shortcuts scroll viewport {selector} should have a non-zero painted size, got {bounds:?}"
+        );
+        bounds
+    }
+
+    /// Scrolls the shortcuts page's own scroll handle vertically until `selector`
+    /// sits inside the painted scroll viewport, leaving the horizontal offset at
+    /// zero. Returns the chip's painted bounds after the scroll has been drawn.
+    fn shortcut_chip_viewport_scroll_to_chip(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        selector: &'static str,
+    ) -> Bounds<Pixels> {
+        for _ in 0..16 {
+            let viewport = selector_bounds(cx, window, shortcuts_scroll_viewport_selector())
+                .unwrap_or_else(|| panic!("shortcuts scroll viewport should be painted"));
+            let bounds = selector_bounds(cx, window, selector)
+                .unwrap_or_else(|| panic!("{selector} should be laid out and painted"));
+            if bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom() {
+                return bounds;
+            }
+            let delta = if bounds.bottom() > viewport.bottom() {
+                viewport.bottom() - bounds.bottom()
+            } else {
+                viewport.top() - bounds.top()
+            };
+            window
+                .update(cx, |view, _window, _cx| {
+                    let handle = view.page_scroll_handle(shortcuts_scroll_viewport_selector());
+                    let offset = handle.offset();
+                    handle.set_offset(Point::new(offset.x, offset.y + delta));
+                })
+                .expect("preferences window should be updateable");
+            redraw_preferences(cx, window);
+        }
+        let viewport = selector_bounds(cx, window, shortcuts_scroll_viewport_selector())
+            .expect("shortcuts scroll viewport should be painted");
+        let bounds = selector_bounds(cx, window, selector)
+            .unwrap_or_else(|| panic!("{selector} should be laid out and painted"));
+        assert!(
+            bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+            "{selector} bounds {bounds:?} should scroll into the scroll viewport {viewport:?}"
+        );
+        bounds
+    }
+
+    /// Debug-selector id of one rendered Record button.
+    fn shortcut_record_button_selector(row: usize) -> &'static str {
+        Box::leak(format!("preferences-shortcut-record-row-{row}").into_boxed_str())
+    }
+
+    /// Debug-selector id of one rendered Reset button.
+    fn shortcut_reset_button_selector(row: usize) -> &'static str {
+        Box::leak(format!("preferences-shortcut-reset-row-{row}").into_boxed_str())
+    }
+
     /// Debug-selector id of one rendered chip's remove control.
     fn shortcut_remove_selector(row: usize, key_index: usize) -> &'static str {
         Box::leak(format!("preferences-shortcut-remove-{row}-{key_index}").into_boxed_str())
@@ -13184,40 +13292,9 @@ mod tests {
             "remove control {remove_bounds:?} should lie inside row bounds {row_bounds:?}"
         );
 
-        // A row that wraps 17 chips is wider than the roomy viewport, so the
-        // 17th chip sits past its paint clip. The pointer harness needs the
-        // chip's center inside the window viewport, so nudge the page's own
-        // horizontal scroll offset (the same "scroll the target into view"
-        // move `reveal_tab` makes vertically).
+        // Rows now wrap inside the shortcuts scroll viewport, so the 17th chip
+        // is reachable with no horizontal scroll offset at all.
         let window_bounds = preferences_window_bounds(cx, window);
-        {
-            let viewport = window
-                .read_with(cx, |view, _| {
-                    view.page_scroll_handle(ScrollRegion::Page(PreferencesNav::Shortcuts).id())
-                        .bounds()
-                })
-                .expect("preferences window should be readable");
-            assert!(
-                viewport.size.width > px(0.0) && viewport.size.height > px(0.0),
-                "the shortcuts page scroller should have painted, got {viewport:?}"
-            );
-            let chip_center = chip_bounds.center();
-            if chip_center.x > viewport.right() || chip_center.x < viewport.left() {
-                let dx = viewport.center().x - chip_center.x;
-                window
-                    .update(cx, |view, _window, _cx| {
-                        let handle = view.page_scroll_handle(ScrollRegion::Page(
-                            PreferencesNav::Shortcuts,
-                        )
-                        .id());
-                        let offset = handle.offset();
-                        handle.set_offset(Point::new(offset.x + dx, offset.y));
-                    })
-                    .expect("preferences window should be updateable");
-                cx.run_until_parked();
-                redraw_preferences(cx, window);
-            }
-        }
         let chip_bounds =
             visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
         let remove_bounds =
@@ -13578,6 +13655,295 @@ mod tests {
             assert!(
                 selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
                 "reset should re-render chip {key_index}"
+            );
+        }
+    }
+
+    /// Appends `extra_keys` to `command`'s resolved keys through the production
+    /// capture helper, writes the updated bindings through the entity and
+    /// notifies, then returns the expected ordered key list.
+    fn shortcut_chip_viewport_append_keys(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        command: crate::components::ShortcutCommand,
+        extra_keys: &[&str],
+    ) -> Vec<String> {
+        let defaults = draft_shortcut_keys(cx, window, command);
+        assert!(
+            extra_keys
+                .iter()
+                .all(|key| !defaults.iter().any(|default| default == key)),
+            "the appended keys {extra_keys:?} must be distinct from the platform defaults {defaults:?}"
+        );
+        window
+            .update(cx, |view, _window, cx| {
+                for key in extra_keys {
+                    match append_shortcut_key(&view.keybindings, command, key) {
+                        Some(updated) => view.keybindings = updated,
+                        None => panic!(
+                            "append_shortcut_key rejected the keystroke {key:?}; pick a different test key"
+                        ),
+                    }
+                }
+                cx.notify();
+            })
+            .expect("preferences window should be updateable");
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        let mut expected = defaults;
+        expected.extend(extra_keys.iter().map(|key| key.to_string()));
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            expected,
+            "the draft override should resolve to the platform defaults followed by the appended keys, in order"
+        );
+        expected
+    }
+
+    /// Every painted child of a shortcut row - the command label, every chip
+    /// and its keystroke label, the Record button and the Reset button - stays
+    /// inside the shortcuts scroll viewport at the production 720x480 window
+    /// size, even for a row that has accumulated 17 keystrokes and must wrap.
+    #[gpui::test]
+    async fn shortcut_chip_viewport_rows_fit_painted_viewport_width(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+
+        const EXTRA_KEYS: [&str; 15] = [
+            "ctrl-alt-a",
+            "ctrl-alt-b",
+            "ctrl-alt-c",
+            "ctrl-alt-d",
+            "ctrl-alt-e",
+            "ctrl-alt-f",
+            "ctrl-alt-g",
+            "ctrl-alt-h",
+            "ctrl-alt-i",
+            "ctrl-alt-j",
+            "ctrl-alt-k",
+            "ctrl-alt-l",
+            "ctrl-alt-m",
+            "ctrl-alt-n",
+            "ctrl-alt-o",
+        ];
+        let expected = shortcut_chip_viewport_append_keys(cx, window, command, &EXTRA_KEYS);
+        assert_eq!(
+            expected.len(),
+            17,
+            "save-document should resolve to 17 assigned keystrokes, got {expected:?}"
+        );
+
+        let _revealed_row_bounds = reveal_shortcut_row(cx, window, row);
+        let viewport = shortcuts_viewport_bounds(cx, window);
+        let window_bounds = preferences_window_bounds(cx, window);
+        assert!(
+            viewport.left() >= window_bounds.left() && viewport.right() <= window_bounds.right(),
+            "the shortcuts scroll viewport {viewport:?} should lie inside the window bounds {window_bounds:?}"
+        );
+
+        let row_bounds = selector_bounds(cx, window, shortcut_row_selector(row))
+            .unwrap_or_else(|| panic!("shortcut row {row} should be laid out and painted"));
+        assert!(
+            row_bounds.left() >= viewport.left() && row_bounds.right() <= viewport.right(),
+            "shortcut row {row} bounds {row_bounds:?} should lie inside the scroll viewport {viewport:?}"
+        );
+
+        let label_selector = shortcut_command_label_selector(row);
+        let label_bounds = selector_bounds(cx, window, label_selector)
+            .unwrap_or_else(|| panic!("command label {label_selector} should be painted"));
+        assert!(
+            label_bounds.left() >= viewport.left() && label_bounds.right() <= viewport.right(),
+            "command label {label_selector} bounds {label_bounds:?} should lie inside the scroll viewport {viewport:?}"
+        );
+
+        for key_index in 0..expected.len() {
+            let chip_selector = shortcut_chip_selector(row, key_index);
+            let chip_bounds = selector_bounds(cx, window, chip_selector)
+                .unwrap_or_else(|| panic!("chip {chip_selector} should be laid out and painted"));
+            assert!(
+                chip_bounds.left() >= viewport.left() && chip_bounds.right() <= viewport.right(),
+                "chip {chip_selector} bounds {chip_bounds:?} should lie inside the scroll viewport {viewport:?}"
+            );
+            let chip_label_selector = shortcut_label_selector(row, key_index);
+            let chip_label_bounds = selector_bounds(cx, window, chip_label_selector)
+                .unwrap_or_else(|| panic!("chip label {chip_label_selector} should be painted"));
+            assert!(
+                chip_label_bounds.left() >= viewport.left()
+                    && chip_label_bounds.right() <= viewport.right(),
+                "chip label {chip_label_selector} bounds {chip_label_bounds:?} should lie inside the scroll viewport {viewport:?}"
+            );
+        }
+
+        for (selector, subject) in [
+            (shortcut_record_button_selector(row), "Record button"),
+            (shortcut_reset_button_selector(row), "Reset button"),
+        ] {
+            let button_bounds = selector_bounds(cx, window, selector)
+                .unwrap_or_else(|| panic!("{subject} {selector} should be laid out and painted"));
+            assert!(
+                button_bounds.left() >= viewport.left()
+                    && button_bounds.right() <= viewport.right(),
+                "{subject} {selector} bounds {button_bounds:?} should lie inside the scroll viewport {viewport:?}"
+            );
+        }
+    }
+
+    /// A late chip - index 16 of a row carrying 17 keystrokes - is reachable at
+    /// 720x480 with no horizontal scroll offset at all: hovering its painted
+    /// center reveals its remove control and a real pointer click there removes
+    /// exactly that keystroke.
+    #[gpui::test]
+    async fn shortcut_chip_viewport_late_chip_pointer_without_horizontal_offset(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+
+        const EXTRA_KEYS: [&str; 15] = [
+            "ctrl-alt-a",
+            "ctrl-alt-b",
+            "ctrl-alt-c",
+            "ctrl-alt-d",
+            "ctrl-alt-e",
+            "ctrl-alt-f",
+            "ctrl-alt-g",
+            "ctrl-alt-h",
+            "ctrl-alt-i",
+            "ctrl-alt-j",
+            "ctrl-alt-k",
+            "ctrl-alt-l",
+            "ctrl-alt-m",
+            "ctrl-alt-n",
+            "ctrl-alt-o",
+        ];
+        let expected = shortcut_chip_viewport_append_keys(cx, window, command, &EXTRA_KEYS);
+        assert_eq!(
+            expected.len(),
+            17,
+            "save-document should resolve to 17 assigned keystrokes, got {expected:?}"
+        );
+
+        let _revealed_row_bounds = reveal_shortcut_row(cx, window, row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let viewport = shortcuts_viewport_bounds(cx, window);
+
+        // The page is never scrolled horizontally: the offset stays at zero and
+        // this test never writes scroll x directly.
+        let offset_before = window
+            .read_with(cx, |view, _| {
+                view.page_scroll_handle(shortcuts_scroll_viewport_selector())
+                    .offset()
+            })
+            .expect("preferences window should be readable");
+        assert_eq!(
+            offset_before.x,
+            px(0.0),
+            "the shortcuts page must not be scrolled horizontally, got {offset_before:?}"
+        );
+
+        const LATE_CHIP_INDEX: usize = 16;
+        let chip_selector = shortcut_chip_selector(row, LATE_CHIP_INDEX);
+        // The late chip must already fit inside the scroll viewport's width, so
+        // no horizontal scroll offset is needed to reach it.
+        let chip_bounds = selector_bounds(cx, window, chip_selector)
+            .unwrap_or_else(|| panic!("late chip {chip_selector} should be laid out and painted"));
+        assert!(
+            chip_bounds.left() >= viewport.left() && chip_bounds.right() <= viewport.right(),
+            "late chip {chip_selector} bounds {chip_bounds:?} should lie inside the scroll viewport {viewport:?}"
+        );
+        // Bring the late chip into the fold with the page's own scroll handle,
+        // touching only its vertical offset: scroll x is never written directly.
+        let chip_in_view = shortcut_chip_viewport_scroll_to_chip(cx, window, chip_selector);
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view
+                    .page_scroll_handle(shortcuts_scroll_viewport_selector())
+                    .offset()
+                    .x)
+                .expect("preferences window should be readable"),
+            px(0.0),
+            "reaching the late chip must not need a horizontal scroll offset"
+        );
+        let chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        assert!(
+            chip_in_view.left() >= viewport.left() && chip_in_view.right() <= viewport.right(),
+            "late chip {chip_selector} bounds {chip_in_view:?} should lie inside the scroll viewport {viewport:?}"
+        );
+
+        // The control starts hidden/inactive and reveals when the pointer
+        // reaches the late chip.
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "no chip should own hover before the pointer enters one"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no remove control should be clickable before hover"
+        );
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, LATE_CHIP_INDEX)),
+            "hovering chip {chip_selector} at {:?} should make it the hovered chip",
+            chip_bounds.center()
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "the 17th chip's remove control should be painted visible/clickable while the chip hovers"
+        );
+
+        // Re-query the revealed control and click its center with a real pointer.
+        let remove_selector = shortcut_remove_selector(row, LATE_CHIP_INDEX);
+        let remove_bounds =
+            visible_selector_bounds(cx, window, window_bounds, remove_selector, "remove control");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_click(remove_bounds.center(), Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+
+        let mut after = expected.clone();
+        after.remove(LATE_CHIP_INDEX);
+        assert_eq!(
+            after.len(),
+            16,
+            "removing the 17th keystroke should leave 16 keys"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            after,
+            "clicking the late chip's remove control should remove only that keystroke, in order"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "removing a key must not touch other commands"
+        );
+        assert!(
+            !selector_rendered(cx, window, chip_selector),
+            "the removed late chip should no longer render"
+        );
+        assert!(
+            !selector_rendered(cx, window, remove_selector),
+            "the removed late chip's remove control should no longer render"
+        );
+        for key_index in 0..after.len() {
+            assert!(
+                selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
+                "chip {key_index} should still render after removing the late keystroke"
             );
         }
     }
