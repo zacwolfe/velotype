@@ -236,8 +236,6 @@ impl Editor {
     /// Ends pointer selection and captures its source position before switching views.
     pub(super) fn toggle_view_mode_from_ui(&mut self, cx: &mut Context<Self>) {
         self.end_block_pointer_selection_sessions(cx);
-        self.last_selection_snapshot = self.capture_source_selection_snapshot(cx);
-        self.last_selection_snapshot_key = None;
         self.bump_document_revision();
         self.toggle_view_mode(cx);
     }
@@ -346,6 +344,8 @@ impl Editor {
     pub(crate) fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
         self.end_block_pointer_selection_sessions(cx);
         let selection_snapshot = self.capture_source_selection_snapshot(cx);
+        self.last_selection_snapshot = selection_snapshot.clone();
+        self.last_selection_snapshot_key = None;
         // The viewport anchor is a SOURCE line (plus its clip): the two modes
         // share the canonical Markdown text but not their pixel layout, so a raw
         // scroll offset cannot survive the relayout. Capture it before the roots
