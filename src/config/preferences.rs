@@ -16495,4 +16495,230 @@ mod tests {
             "the chip should reveal its remove control once the pointer hovers it"
         );
     }
+
+    /// After a keyboard-activated no-op Reset preserves hover on a chip in
+    /// another row, a single real pointer move straight to empty background
+    /// (without crossing any other chip) must reconcile and clear the hover latch
+    /// even if GPUI swallowed the modality-driven hover-end.
+    #[gpui::test]
+    async fn shortcut_hover_reconcile_clears_after_swallowed_keyboard_hover_end(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let a = ShortcutCommand::SaveDocument;
+        let b = ShortcutCommand::Copy;
+        let a_row = shortcut_row_index(a);
+        let b_row = shortcut_row_index(b);
+        assert_ne!(a_row, b_row, "reset and hovered rows must be distinct rows");
+
+        let a_defaults = draft_shortcut_keys(cx, window, a);
+        let b_before = draft_shortcut_keys(cx, window, b);
+        assert!(
+            !b_before.is_empty(),
+            "copy should resolve at least one platform default keystroke"
+        );
+
+        let _a_row_bounds = reveal_shortcut_row(cx, window, a_row);
+        let _b_row_bounds = reveal_shortcut_row(cx, window, b_row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let b_chip_selector = shortcut_chip_selector(b_row, 0);
+        let b_chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, b_chip_selector, "chip");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(b_chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((b_row, 0)),
+            "hovering chip {b_chip_selector} at {:?} should make it the hovered chip",
+            b_chip_bounds.center()
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "B's hovered chip should reveal its remove control"
+        );
+
+        // Focus A's Reset button through the production focus path without
+        // moving the pointer off B's chip, then activate Reset with Enter.
+        let reset_key = format!("prefs-tab-shortcut-{a_row}-reset");
+        window
+            .update(cx, |view, window, cx| {
+                view.focus_clicked_tab(&reset_key, window, cx)
+            })
+            .expect("preferences window should be updateable");
+        redraw_preferences(cx, window);
+        assert_eq!(
+            focused_stop_key(cx, window).as_deref(),
+            Some(reset_key.as_str()),
+            "focus should sit on A's Reset button"
+        );
+
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("enter").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, a),
+            a_defaults,
+            "Reset on a defaults command should leave its draft keys unchanged"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, b),
+            b_before,
+            "a no-op Reset in another row must not touch B's draft keys"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((b_row, 0)),
+            "the resting-pointer hover reveal should stay intact after a no-op Reset"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "B's hovered chip remove control should still render revealed"
+        );
+
+        // Move the pointer in a single real move straight to empty background
+        // in the left navigation column without crossing any other chip.
+        let empty_point = gpui::point(
+            window_bounds.origin.x + px(10.0),
+            window_bounds.origin.y + window_bounds.size.height * 0.5,
+        );
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(empty_point, None, Modifiers::none());
+        }
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "moving the pointer to empty background must clear the hovered chip latch"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "remove controls should render inactive after leaving the chip"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no remove control should remain revealed after leaving the chip"
+        );
+        let b_remove_bounds = selector_bounds(cx, window, shortcut_remove_selector(b_row, 0))
+            .expect("B chip 0 remove control should still be laid out");
+        assert!(
+            b_remove_bounds.size.width > px(0.0) && b_remove_bounds.size.height > px(0.0),
+            "B chip 0 remove control should have non-zero laid out bounds, got {b_remove_bounds:?}"
+        );
+    }
+
+    /// Leaving and re-entering the Shortcuts page via the keyboard without
+    /// moving the pointer must drop any latched chip hover so no chip renders
+    /// revealed until the pointer actually moves onto it again.
+    #[gpui::test]
+    async fn shortcut_hover_reconcile_clears_across_keyboard_page_switch(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page_roomy(cx);
+        let command = ShortcutCommand::Copy;
+        let row = shortcut_row_index(command);
+        let _row_bounds = reveal_shortcut_row(cx, window, row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let chip_selector = shortcut_chip_selector(row, 0);
+        let chip_bounds =
+            visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, 0)),
+            "hovering chip {chip_selector} should make it the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "hovered chip should reveal its remove control"
+        );
+
+        // Leave the Shortcuts page via the production keyboard nav path without
+        // moving the pointer.
+        window
+            .update(cx, |view, window, cx| window.focus(&view.focus_handle, cx))
+            .expect("preferences window should be updateable");
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("up").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        assert_ne!(
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Shortcuts,
+            "up should leave the shortcuts page"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "leaving the shortcuts page must drop the hovered chip latch"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no remove control should render revealed off the shortcuts page"
+        );
+
+        // Re-enter the Shortcuts page via the keyboard without moving the pointer.
+        cx.dispatch_keystroke(window.into(), Keystroke::parse("down").unwrap());
+        cx.run_until_parked();
+        redraw_preferences(cx, window);
+        assert_eq!(
+            window
+                .read_with(cx, |view, _| view.nav)
+                .expect("preferences window should be readable"),
+            PreferencesNav::Shortcuts,
+            "down should return to the shortcuts page"
+        );
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            None,
+            "re-entering the shortcuts page without moving the pointer must not restore a stale hover"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(false)),
+            "remove controls should render inactive upon re-entering shortcuts"
+        );
+        assert!(
+            !selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "no chip should render revealed until the pointer actually hovers it"
+        );
+
+        // Hovering the chip again restores the reveal.
+        let _row_bounds_again = reveal_shortcut_row(cx, window, row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        let chip_bounds_again =
+            visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+        let rehover_point = gpui::point(
+            chip_bounds_again.center().x + px(1.0),
+            chip_bounds_again.center().y,
+        );
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(rehover_point, None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, 0)),
+            "hovering the chip again should make it the hovered chip"
+        );
+        assert!(
+            selector_rendered(cx, window, shortcut_remove_state_selector(true)),
+            "hover reveal should work again after moving the pointer onto the chip"
+        );
+    }
 }
