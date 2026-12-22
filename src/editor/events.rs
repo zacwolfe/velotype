@@ -1736,6 +1736,19 @@ impl Editor {
                     self.focus_block(entity.entity_id());
                     (entity, len)
                 };
+            let focused_len = if self.view_mode != super::ViewMode::Source
+                && crate::config::EditorSettings::edit_tables_as_markdown(cx)
+                && focused_entity.read(cx).kind() == BlockKind::Table
+            {
+                // Entering raw edit mode populates the title and resets the caret.
+                // Do it here so the next render preserves the document-end offset.
+                focused_entity.update(cx, |block, _cx| {
+                    block.sync_table_markdown_focus_state(true, true);
+                    block.visible_len()
+                })
+            } else {
+                focused_len
+            };
             Self::reset_block_cursor(&focused_entity, focused_len, cx);
             // Keep follow_caret_movement() from re-arming caret recentering on
             // the next frame: record the jump target as the new baseline so the
@@ -4497,10 +4510,23 @@ mod tests {
                 let (resolved, resolved_len) = editor.document_end_caret_target(cx).unwrap();
                 assert_eq!(resolved.entity_id(), table.entity_id());
                 assert_eq!(resolved_len, table_len);
+                assert!(!table.read(cx).is_table_markdown_editing());
+
+                editor.last_caret_position = Some((table.entity_id(), table_len..table_len));
+                editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
+                let post_jump_len = table.read(cx).visible_len();
+                assert!(post_jump_len > 0);
+                assert!(editor.suppress_caret_scroll_follow);
+                assert_eq!(editor.active_entity_id, Some(table.entity_id()));
+                assert!(table.read(cx).is_table_markdown_editing());
+                assert_eq!(table.read(cx).selected_range, post_jump_len..post_jump_len);
+                assert_eq!(cell.read(cx).selected_range, cell_range_before);
 
                 editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
                 assert_eq!(editor.active_entity_id, Some(table.entity_id()));
-                assert_eq!(table.read(cx).selected_range, table_len..table_len);
+                assert!(table.read(cx).is_table_markdown_editing());
+                assert_eq!(table.read(cx).visible_len(), post_jump_len);
+                assert_eq!(table.read(cx).selected_range, post_jump_len..post_jump_len);
                 assert_eq!(cell.read(cx).selected_range, cell_range_before);
             });
             crate::config::EditorSettings::set_edit_tables_as_markdown(cx, false);
