@@ -5272,11 +5272,6 @@ impl PreferencesWindow {
             return;
         };
         cx.stop_propagation();
-        // Snapshot the stored hover and the resolved key lists of every rendered
-        // row at or above it before the append lands, so the hover can be
-        // reconciled against render order afterwards.
-        let hovered = self.hovered_shortcut_chip;
-        let before = Self::resolved_shortcut_keys_up_to(self, hovered);
         if event.is_held {
             return;
         }
@@ -5316,24 +5311,11 @@ impl PreferencesWindow {
         // replacing them, so previously assigned chips stay in place.
         if let Some(updated) = append_shortcut_key(&self.keybindings, command, &key) {
             self.keybindings = updated;
-            // Appending only adds trailing chips, so a stored (row, key_index)
-            // hover still names the chip under the pointer when no row rendered
-            // above the hovered row grew (which would push the hovered chip out
-            // from under the pointer) and the hovered row's previous key list is
-            // still a prefix of its new one. Otherwise conservatively drop the
-            // hover, since the chip may have been replaced or moved.
-            match (before, Self::resolved_shortcut_keys_up_to(self, hovered)) {
-                (Some(before), Some(after)) => {
-                    let (row, _) = hovered.expect("snapshot implies a hovered row");
-                    let above_unchanged = before[..row] == after[..row];
-                    let prefix_kept = after[row].len() >= before[row].len()
-                        && after[row][..before[row].len()] == before[row][..];
-                    if !(above_unchanged && prefix_kept) {
-                        self.hovered_shortcut_chip = None;
-                    }
-                }
-                _ => self.hovered_shortcut_chip = None,
-            }
+            // Appending only adds trailing chips in the target row, so each
+            // surviving chip keeps its (row, key_index) and element id
+            // (preferences-shortcut-chip-{index}-{key_index}-{key}). Preserve
+            // hover until prepaint can hit-test the current frame's bounds:
+            // a key-list change in an earlier row need not move the chip.
         }
         self.recording_shortcut = None;
         self.shortcut_error = None;
@@ -5591,12 +5573,27 @@ impl PreferencesWindow {
             };
             // Record the chip's painted bounds so the hover listener above can
             // tell a modality-driven hover-end from the pointer actually
-            // leaving the chip.
+            // leaving the chip. Also reconcile a stored hover if layout moved
+            // the chip away from a resting pointer.
             let recorded_bounds = self.shortcut_chip_bounds.clone();
+            let weak = cx.entity().downgrade();
             chips = chips.child(div().child(chip).on_children_prepainted(
-                move |child_bounds, _window, _cx| {
-                    if let Some(child) = child_bounds.first() {
-                        recorded_bounds.borrow_mut().insert(remove_key, *child);
+                move |child_bounds, window, cx| {
+                    let Some(child) = child_bounds.first() else {
+                        return;
+                    };
+                    recorded_bounds.borrow_mut().insert(remove_key, *child);
+                    if !child.contains(&window.mouse_position()) {
+                        let Some(entity) = weak.upgrade() else {
+                            return;
+                        };
+                        entity.update(cx, |this, cx| {
+                            if this.hovered_shortcut_chip == Some(remove_key) {
+                                this.hovered_shortcut_chip = None;
+                                cx.notify();
+                                cx.refresh_windows();
+                            }
+                        });
                     }
                 },
             ));
