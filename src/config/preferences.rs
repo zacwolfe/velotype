@@ -2023,6 +2023,12 @@ fn nav_border_color(theme: &Theme, selected: bool, list_focused: bool) -> Hsla {
     }
 }
 
+/// Glyph painted by a shortcut chip's remove control. Matches the close glyph
+/// the find bar uses, so every dismiss/remove control reads the same.
+fn shortcut_remove_glyph() -> &'static str {
+    "\u{00D7}"
+}
+
 /// Tab-stop key for one shortcut chip's remove control.
 fn shortcut_remove_tab_key(index: usize, key_index: usize) -> String {
     format!("prefs-tab-shortcut-{index}-remove-{key_index}")
@@ -2031,8 +2037,9 @@ fn shortcut_remove_tab_key(index: usize, key_index: usize) -> String {
 /// Highest number of remove controls registered per shortcut row.
 ///
 /// A user can keep appending keystrokes, so the registry is sized past the
-/// longest platform default list; remove controls beyond the final bound are
-/// skipped when the row renders.
+/// longest platform default list. Remove controls past the final bound still
+/// render and still remove their keystroke; they only lose their keyboard tab
+/// stop and focus ring.
 fn shortcut_remove_tab_limit() -> usize {
     16
 }
@@ -2261,6 +2268,12 @@ impl PreferencesWindow {
 
     fn tab_handle(&self, key: &str) -> Option<FocusHandle> {
         self.tab_handles.get(key).cloned()
+    }
+
+    /// Whether a tab stop was registered for `key`. Unregistered targets still
+    /// render, they just carry no tab stop or focus ring.
+    fn has_tab_handle(&self, key: &str) -> bool {
+        self.tab_handles.contains_key(key)
     }
 
     /// Returns the scroll handle for the page container with the given div id,
@@ -5297,7 +5310,9 @@ impl PreferencesWindow {
 
     /// Builds a chip's remove control. It stays laid out at all times so its
     /// bounds can be measured; `hovered` only drives whether it is visible and
-    /// accepts clicks, so the reveal state is part of the rendered tree.
+    /// accepts clicks, so the reveal state is part of the rendered tree. The
+    /// painted child is the close glyph; the localized label only names the
+    /// control for assistive technology and the hover tooltip.
     fn shortcut_remove_button(
         id: String,
         label: String,
@@ -5307,11 +5322,15 @@ impl PreferencesWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = &theme.colors;
+        let tooltip_label: SharedString = label.clone().into();
         div()
             .child(
                 div()
                     .id(id.clone())
                     .debug_selector(move || id.clone())
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(label.clone()))
+                    .aria_description(SharedString::from(label))
                     .flex()
                     .flex_shrink_0()
                     .size(px(14.0))
@@ -5322,9 +5341,26 @@ impl PreferencesWindow {
                     .text_color(c.dialog_muted)
                     .opacity(if hovered { 1.0 } else { 0.0 })
                     .when(hovered, |button| {
-                        button.cursor_pointer().on_click(cx.listener(on_click))
+                        button
+                            .cursor_pointer()
+                            .on_click(cx.listener(on_click))
+                            .tooltip({
+                                let bg = c.dialog_surface;
+                                let fg = c.dialog_body;
+                                let border = c.dialog_border;
+                                move |_window, cx| {
+                                    let label = tooltip_label.clone();
+                                    cx.new(|_| ShortcutRemoveTooltip {
+                                        label,
+                                        bg,
+                                        fg,
+                                        border,
+                                    })
+                                    .into()
+                                }
+                            })
                     })
-                    .child(SharedString::from(label)),
+                    .child(SharedString::from(shortcut_remove_glyph())),
             )
             .debug_selector(move || {
                 format!("{SHORTCUT_REMOVE_DEBUG_PREFIX}{}", if hovered { "on" } else { "off" })
@@ -5408,28 +5444,26 @@ impl PreferencesWindow {
                         }
                     }),
                 );
-                let chip = if key_index < shortcut_remove_tab_limit() {
-                    let remove_tab_key = shortcut_remove_tab_key(index, key_index);
-                    let remove_id = format!("preferences-shortcut-remove-{index}-{key_index}");
-                    chip.child(self.tab_target(
-                        &remove_tab_key,
-                        window,
-                        theme,
-                        Self::shortcut_remove_button(
-                            remove_id,
-                            strings.preferences_shortcut_remove.clone(),
-                            self.hovered_shortcut_chip == Some(remove_key),
-                            theme,
-                            move |this, event, window, cx| {
-                                this.remove_shortcut_chip(
-                                    command, index, key_index, event, window, cx,
-                                )
-                            },
-                            cx,
-                        ),
-                    ))
+                // Every chip carries a remove control, no matter how many
+                // keystrokes a command has accumulated. Only the keyboard
+                // tab stop and its focus ring depend on the fixed-size tab
+                // registry; pointer removal works for any index.
+                let remove_tab_key = shortcut_remove_tab_key(index, key_index);
+                let remove_id = format!("preferences-shortcut-remove-{index}-{key_index}");
+                let remove_button = Self::shortcut_remove_button(
+                    remove_id,
+                    strings.preferences_shortcut_remove.clone(),
+                    self.hovered_shortcut_chip == Some(remove_key),
+                    theme,
+                    move |this, event, window, cx| {
+                        this.remove_shortcut_chip(command, index, key_index, event, window, cx)
+                    },
+                    cx,
+                );
+                let chip = if self.has_tab_handle(&remove_tab_key) {
+                    chip.child(self.tab_target(&remove_tab_key, window, theme, remove_button))
                 } else {
-                    chip
+                    chip.child(remove_button)
                 };
                 chips = chips.child(chip);
             }
@@ -5852,6 +5886,32 @@ impl PreferencesWindow {
             .items_center()
             .justify_center()
             .child(items)
+    }
+}
+
+/// Minimal hover tooltip for a shortcut chip's remove control.
+///
+/// gpui only accepts an `AnyView` tooltip, so the control's localized label
+/// and its resolved colours are baked in when the chip is built instead of
+/// looking up the theme at hover time.
+struct ShortcutRemoveTooltip {
+    label: SharedString,
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+}
+
+impl Render for ShortcutRemoveTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .bg(self.bg)
+            .border(px(1.0))
+            .border_color(self.border)
+            .text_color(self.fg)
+            .child(self.label.clone())
     }
 }
 
