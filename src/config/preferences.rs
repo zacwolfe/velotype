@@ -5166,19 +5166,14 @@ impl PreferencesWindow {
         cx: &mut Context<Self>,
     ) {
         self.keybindings = reset_shortcut_key(&self.keybindings, command);
-        // Reset can rebuild this row's chips, so a stored hover index on this
-        // row no longer names the chip that was hovered.
-        if let Some((hovered_row, _)) = self.hovered_shortcut_chip {
-            if shortcut_definitions()
-                .get(hovered_row)
-                .is_some_and(|definition| definition.command == command)
-            {
-                self.hovered_shortcut_chip = None;
-            }
-        }
-        if self.recording_shortcut == Some(command) {
-            self.recording_shortcut = None;
-        }
+        // Reset can reclaim keys from other commands' overrides and shift chip
+        // indices, so a stored (row, key_index) hover may no longer name the
+        // chip under the pointer in any row. Clear it unconditionally and let
+        // live hit testing re-arm hover.
+        self.hovered_shortcut_chip = None;
+        // Reset ends any armed recording state, regardless of which command was
+        // being recorded, so the next keystroke is not captured.
+        self.recording_shortcut = None;
         self.shortcut_error = None;
         cx.notify();
     }
