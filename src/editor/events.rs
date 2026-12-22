@@ -260,6 +260,7 @@ impl Editor {
 
     /// Queues focus and scroll for a block entity.
     pub(crate) fn focus_block(&mut self, entity_id: EntityId) {
+        self.clear_bottom_scroll_pin();
         self.pending_focus = Some(entity_id);
         self.active_entity_id = Some(entity_id);
         self.scroll_recheck_attempts = 0;
@@ -1282,6 +1283,7 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_bottom_scroll_pin();
         self.bump_scrollbar_visibility(cx);
     }
 
@@ -1702,7 +1704,7 @@ impl Editor {
     pub(crate) fn on_jump_to_bottom(
         &mut self,
         _: &crate::components::JumpToBottom,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Same caret-first ordering as on_jump_to_top: the explicit scroll
@@ -1715,9 +1717,16 @@ impl Editor {
                 self.focus_block(entity.entity_id());
             }
             Self::reset_block_cursor(&entity, len, cx);
+            // Keep follow_caret_movement() from re-arming caret recentering on
+            // the next frame: record the jump target as the new baseline so the
+            // explicit bottom jump stays authoritative.
+            if self.last_caret_position.as_ref() != Some(&(entity.entity_id(), len..len)) {
+                self.suppress_caret_scroll_follow = true;
+            }
         }
         let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
         self.set_vertical_scroll_offset(-max_offset_y, cx);
+        self.pin_scroll_to_bottom(window, cx);
     }
 
     /// Extends the selection to the start of the document.
@@ -1780,8 +1789,94 @@ impl Editor {
         self.pending_scroll_active_block_into_view = false;
         self.pending_scroll_target = None;
         self.pending_scroll_recheck_after_layout = false;
+        self.clear_bottom_scroll_pin();
         self.bump_scrollbar_visibility(cx);
         cx.notify();
+    }
+
+    /// Cancels an active document-end scroll pin (or any pending scroll recheck).
+    fn clear_bottom_scroll_pin(&mut self) {
+        self.scroll_recheck_task = None;
+    }
+
+    /// Re-clamps the viewport offset to `-max_offset().y` and returns `true`
+    /// when the offset actually moved.
+    fn reclamp_scroll_to_bottom(&mut self, cx: &mut Context<Self>) -> bool {
+        let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
+        let target_y = -max_offset_y;
+        let mut offset = self.scroll_handle.offset();
+        if (f32::from(target_y) - f32::from(offset.y)).abs() <= 0.5 {
+            return false;
+        }
+        offset.y = target_y;
+        self.scroll_handle.set_offset(offset);
+        self.bump_scrollbar_visibility(cx);
+        cx.notify();
+        true
+    }
+
+    /// Keeps the viewport pinned to `-max_offset().y` across layout frames
+    /// until the measured maximum scroll offset stabilises or the scroll
+    /// recheck budget (`MAX_SCROLL_RECHECK_ATTEMPTS`) is exhausted.
+    ///
+    /// Stored in `self.scroll_recheck_task` so any manual scroll, edit, caret
+    /// move, or focus change drops the pin immediately by clearing or
+    /// replacing that task.
+    fn pin_scroll_to_bottom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_recheck_attempts = 0;
+        let this = cx.entity().downgrade();
+        let pin_alive = std::sync::Arc::new(());
+        let pin_weak = std::sync::Arc::downgrade(&pin_alive);
+
+        self.scroll_recheck_task = Some(window.spawn(cx, async move |cx| {
+            let _pin_alive = pin_alive;
+            let mut stable_passes = 0u8;
+            loop {
+                let mut should_continue = false;
+                let updated = cx.update(|_window, cx| {
+                    this.update(cx, |editor, cx| {
+                        // A caret-follow pass or scrollbar drag takes priority.
+                        if editor.pending_scroll_active_block_into_view
+                            || editor.scrollbar_drag.is_some()
+                        {
+                            editor.scroll_recheck_task = None;
+                            return;
+                        }
+                        if editor.reclamp_scroll_to_bottom(cx) {
+                            stable_passes = 0;
+                        } else {
+                            stable_passes = stable_passes.saturating_add(1);
+                        }
+                        if stable_passes >= 2 {
+                            editor.scroll_recheck_attempts = 0;
+                            editor.scroll_recheck_task = None;
+                            return;
+                        }
+                        should_continue = editor.consume_scroll_recheck_attempt();
+                        if !should_continue {
+                            editor.scroll_recheck_task = None;
+                        }
+                    })
+                    .is_ok()
+                });
+                if !matches!(updated, Ok(true)) || !should_continue {
+                    break;
+                }
+
+                let (tx, rx) = oneshot::channel::<()>();
+                let weak_for_frame = pin_weak.clone();
+                let scheduled = cx.update(|window, _cx| {
+                    window.on_next_frame(move |_window, _cx| {
+                        if weak_for_frame.upgrade().is_some() {
+                            let _ = tx.send(());
+                        }
+                    });
+                });
+                if scheduled.is_err() || rx.await.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Starts dragging a scrollbar thumb and cancels caret recentering.
@@ -1801,6 +1896,7 @@ impl Editor {
         });
         self.pending_scroll_active_block_into_view = false;
         self.pending_scroll_recheck_after_layout = false;
+        self.clear_bottom_scroll_pin();
         self.bump_scrollbar_visibility(cx);
         cx.notify();
     }
@@ -2025,6 +2121,7 @@ impl Editor {
         event: &BlockEvent,
         cx: &mut Context<Self>,
     ) {
+        self.clear_bottom_scroll_pin();
         if Self::block_event_clears_cross_block_selection(event) {
             self.rendered_select_all_cycle = None;
             self.clear_cross_block_selection(cx);
@@ -2366,6 +2463,8 @@ impl Editor {
             self.prepare_undo_capture_from_stable_snapshot(*kind);
             return;
         }
+
+        self.clear_bottom_scroll_pin();
 
         if let BlockEvent::RequestReplaceCrossBlockSelection {
             text,
@@ -4346,6 +4445,117 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[gpui::test]
+    async fn jump_to_bottom_table_terminated_doc_reclamps_to_true_end(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::i18n::I18nManager::init(cx);
+            crate::theme::ThemeManager::init(cx);
+            crate::components::init(cx);
+        });
+        let paragraphs = (0..80)
+            .map(|i| format!("paragraph {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let table_rows = (0..25)
+            .map(|i| format!("| row {i} col A | row {i} col B |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let markdown = format!("{paragraphs}\n\n| Header A | Header B |\n| --- | --- |\n{table_rows}");
+        let (editor, cx) =
+            cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        for _ in 0..2 {
+            draw(cx);
+        }
+
+        let last_cell_id = editor.read_with(cx, |editor, cx| {
+            let table = editor.document.visible_blocks().last().unwrap().entity.clone();
+            let runtime = table.read(cx).table_runtime.as_ref().unwrap();
+            runtime.rows.last().unwrap().last().unwrap().entity_id()
+        });
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
+                assert!(
+                    !editor.pending_scroll_active_block_into_view,
+                    "explicit bottom jump must keep caret recentering suppressed"
+                );
+                assert!(
+                    editor.scroll_recheck_task.is_some(),
+                    "bottom jump should arm the bottom scroll pin"
+                );
+            });
+        });
+
+        draw(cx);
+        draw(cx);
+
+        editor.read_with(cx, |editor, _cx| {
+            let offset_y = f32::from(editor.scroll_handle.offset().y);
+            let max_offset_y = f32::from(editor.scroll_handle.max_offset().y.max(gpui::px(0.0)));
+            assert!(
+                (offset_y - (-max_offset_y)).abs() <= 0.5,
+                "expected viewport offset {offset_y} to equal -max_offset -{max_offset_y} after two redraws"
+            );
+            assert_eq!(editor.active_entity_id, Some(last_cell_id));
+            assert!(
+                !editor.pending_scroll_active_block_into_view,
+                "caret recentering must stay suppressed after jump settles"
+            );
+        });
+
+        // A user scroll away from the bottom must immediately drop the pin and
+        // must not be pulled back to the bottom on subsequent redraws.
+        let scrolled_up_y = editor.update(cx, |editor, cx| {
+            editor.scroll_viewport_by(gpui::px(200.0), cx);
+            assert!(
+                editor.scroll_recheck_task.is_none(),
+                "manual scroll must clear the bottom pin immediately"
+            );
+            f32::from(editor.scroll_handle.offset().y)
+        });
+        draw(cx);
+        editor.read_with(cx, |editor, _cx| {
+            let offset_y = f32::from(editor.scroll_handle.offset().y);
+            assert!(
+                (offset_y - scrolled_up_y).abs() <= 0.5,
+                "viewport must not be pulled back to the bottom after user scroll"
+            );
+        });
+
+        // Re-pin, then verify focusing another block clears the pin.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
+                assert!(editor.scroll_recheck_task.is_some());
+                let first_id = editor.document.visible_blocks()[0].entity.entity_id();
+                editor.focus_block(first_id);
+                assert!(
+                    editor.scroll_recheck_task.is_none(),
+                    "focusing another block must clear the bottom pin"
+                );
+            });
+        });
+
+        // Re-pin, then verify an edit event clears the pin.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.on_jump_to_bottom(&crate::components::JumpToBottom, window, cx);
+                assert!(editor.scroll_recheck_task.is_some());
+                let first = editor.document.visible_blocks()[0].entity.clone();
+                editor.on_block_event(first, &BlockEvent::Changed, cx);
+                assert!(
+                    editor.scroll_recheck_task.is_none(),
+                    "editing must clear the bottom pin"
+                );
+            });
+        });
     }
 
     #[gpui::test]
