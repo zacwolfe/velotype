@@ -5150,6 +5150,30 @@ impl PreferencesWindow {
         cx.notify();
     }
 
+    /// Resolved key lists of every shortcut row rendered at or above `hovered`,
+    /// in the page's render order.
+    ///
+    /// Returns `None` when nothing is hovered or the stored row index no longer
+    /// names a rendered row, so the caller has nothing to reconcile.
+    fn resolved_shortcut_keys_up_to(
+        &self,
+        hovered: Option<(usize, usize)>,
+    ) -> Option<Vec<Vec<String>>> {
+        let (row, _) = hovered?;
+        let definitions = Self::ordered_shortcut_definitions();
+        let rows = row.checked_add(1)?;
+        if rows > definitions.len() {
+            return None;
+        }
+        Some(
+            definitions
+                .iter()
+                .take(rows)
+                .map(|definition| resolved_shortcut_keys(&self.keybindings, definition.command))
+                .collect(),
+        )
+    }
+
     /// Restores a command's defaults and reclaims only the conflicting keys from
     /// other commands' overrides, as one canonical draft update.
     fn reset_shortcut(
@@ -5159,12 +5183,23 @@ impl PreferencesWindow {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Reset can reclaim keys from other commands' overrides, so rows above
+        // the pointer may shrink and shift the hovered row out from under it.
+        // Snapshot the hover and the resolved keys of every row at or above it
+        // so the hover can be reconciled after the reset lands.
+        let hovered = self.hovered_shortcut_chip;
+        let before = Self::resolved_shortcut_keys_up_to(self, hovered);
         self.keybindings = reset_shortcut_key(&self.keybindings, command);
-        // Reset can reclaim keys from other commands' overrides and shift chip
-        // indices, so a stored (row, key_index) hover may no longer name the
-        // chip under the pointer in any row. Clear it unconditionally and let
-        // live hit testing re-arm hover.
-        self.hovered_shortcut_chip = None;
+        // A stored (row, key_index) hover still names the chip under the pointer
+        // only when the hovered row and every row rendered above it keep an
+        // identical resolved key list: the chip keeps its element id and cannot
+        // have shifted out from under the pointer. GPUI only fires hover-enter on
+        // an element change, so an unchanged chip would otherwise lose its remove
+        // control until the pointer leaves and re-enters.
+        match (before, Self::resolved_shortcut_keys_up_to(self, hovered)) {
+            (Some(before), Some(after)) if before == after => {}
+            _ => self.hovered_shortcut_chip = None,
+        }
         // Reset ends any armed recording state, regardless of which command was
         // being recorded, so the next keystroke is not captured.
         self.recording_shortcut = None;
