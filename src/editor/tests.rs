@@ -4447,6 +4447,177 @@ async fn document_end_table_trailing_paragraph_remains_jump_target(cx: &mut Test
 }
 
 #[gpui::test]
+async fn document_end_table_markdown_mode_jump_to_bottom_focuses_table_block(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    cx.update(|cx| crate::config::EditorSettings::init(cx, true, true, false, false, false));
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, document_end_table_markdown(), None)
+    });
+    document_end_table_prepare(&editor, cx);
+
+    let cell_texts_before = editor.read_with(cx, |editor, cx| {
+        let table = editor
+            .document
+            .visible_blocks()
+            .last()
+            .expect("table root")
+            .entity
+            .read(cx);
+        table.table_runtime.as_ref().map(|runtime| {
+            runtime
+                .rows
+                .iter()
+                .flat_map(|row| row.iter())
+                .map(|cell| (cell.entity_id(), cell.read(cx).display_text().to_string()))
+                .collect::<Vec<_>>()
+        })
+    });
+
+    document_end_table_jump(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let last = editor
+            .document
+            .visible_blocks()
+            .last()
+            .expect("table root")
+            .entity
+            .clone();
+        let table = last.read(cx);
+        assert_eq!(table.kind(), BlockKind::Table);
+        assert_eq!(editor.active_entity_id, Some(last.entity_id()));
+        assert!(table.is_table_markdown_editing());
+        let len = table.visible_len();
+        assert!(len > 0);
+        assert_eq!(table.selected_range, len..len);
+        assert_eq!(table.cursor_offset(), len);
+        if let (Some(before), Some(runtime)) = (cell_texts_before, table.table_runtime.as_ref()) {
+            let after: Vec<_> = runtime
+                .rows
+                .iter()
+                .flat_map(|row| row.iter())
+                .map(|cell| (cell.entity_id(), cell.read(cx).display_text().to_string()))
+                .collect();
+            assert_eq!(after, before, "runtime cell entities must not be mutated");
+        }
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_markdown_mode_typing_after_jump_edits_raw_table(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    cx.update(|cx| crate::config::EditorSettings::init(cx, true, true, false, false, false));
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, document_end_table_markdown(), None)
+    });
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+
+    let before = editor.read_with(cx, |editor, cx| editor.document.markdown_text(cx));
+    cx.simulate_input("X");
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    editor.read_with(cx, |editor, cx| {
+        let after = editor.document.markdown_text(cx);
+        assert_ne!(after, before);
+        let last = editor
+            .document
+            .visible_blocks()
+            .last()
+            .expect("table root")
+            .entity
+            .read(cx);
+        assert!(last.is_table_markdown_editing());
+        assert!(
+            last.record.title.visible_text().ends_with("X"),
+            "raw table text must end with typed input, got: {:?}",
+            last.record.title.visible_text()
+        );
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_markdown_mode_jump_scrolls_to_document_end(cx: &mut TestAppContext) {
+    init_editor_test_app(cx);
+    cx.update(|cx| crate::config::EditorSettings::init(cx, true, true, false, false, false));
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, document_end_table_markdown(), None)
+    });
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+
+    editor.read_with(cx, |editor, _cx| {
+        let max = editor.scroll_handle.max_offset().y;
+        let offset = editor.scroll_handle.offset().y;
+        assert!(max > gpui::px(0.0), "fixture must scroll");
+        assert!(
+            (f32::from(offset + max)).abs() < 1.0,
+            "offset {offset:?}, max {max:?}"
+        );
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_markdown_mode_source_view_jump_to_bottom_is_safe(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, document_end_table_markdown(), None)
+    });
+    editor.update(cx, |editor, _cx| {
+        editor.view_mode = crate::editor::ViewMode::Source;
+    });
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let last = editor
+            .document
+            .visible_blocks()
+            .last()
+            .expect("final block")
+            .entity
+            .clone();
+        assert_eq!(editor.active_entity_id, Some(last.entity_id()));
+        let block = last.read(cx);
+        assert_eq!(block.selected_range.start, block.selected_range.end);
+        assert!(block.selected_range.end <= block.visible_len());
+        assert!(!block.is_table_markdown_editing());
+    });
+}
+
+#[gpui::test]
+async fn document_end_table_markdown_mode_disabled_still_focuses_last_cell(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_, cx| {
+        Editor::from_markdown(cx, document_end_table_markdown(), None)
+    });
+    document_end_table_prepare(&editor, cx);
+    document_end_table_jump(cx);
+
+    editor.read_with(cx, |editor, cx| {
+        let row = document_end_table_last_row(editor, cx);
+        let cell = row.last().expect("last cell");
+        assert_eq!(editor.active_entity_id, Some(cell.entity_id()));
+        let cell = cell.read(cx);
+        assert!(cell.is_table_cell());
+        let len = cell.visible_len();
+        assert!(len > 0);
+        assert_eq!(cell.cursor_offset(), len);
+        assert_eq!(cell.selected_range, len..len);
+    });
+}
+
+#[gpui::test]
 async fn select_document_start_extends_selection_to_document_start(
     cx: &mut TestAppContext,
 ) {
