@@ -12882,6 +12882,165 @@ mod tests {
         }
     }
 
+    /// Hovers `row`'s chip at `key_index`, then delivers a real pointer click
+    /// at the revealed remove control's center.
+    ///
+    /// At the production 720x480 window the row's painted frame extends past
+    /// the right edge of the window, so this asserts only that the row's
+    /// vertical span lies inside the window and derives every pointer
+    /// coordinate from `visible_selector_bounds` (which asserts full
+    /// containment of the chip and remove control themselves).
+    fn hover_chip_and_click_remove(
+        cx: &mut TestAppContext,
+        window: WindowHandle<PreferencesWindow>,
+        row: usize,
+        key_index: usize,
+    ) {
+        let window_bounds = preferences_window_bounds(cx, window);
+        let chip_selector = shortcut_chip_selector(row, key_index);
+        let chip_bounds = visible_selector_bounds(cx, window, window_bounds, chip_selector, "chip");
+
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_move(chip_bounds.center(), None, Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+        assert_eq!(
+            shortcut_chip_hovered(cx, window),
+            Some((row, key_index)),
+            "hovering chip {chip_selector} at {:?} should make it the hovered chip",
+            chip_bounds.center()
+        );
+
+        let remove_selector = shortcut_remove_selector(row, key_index);
+        let remove_bounds =
+            visible_selector_bounds(cx, window, window_bounds, remove_selector, "remove control");
+        assert!(
+            remove_bounds.left() >= chip_bounds.left()
+                && remove_bounds.right() <= chip_bounds.right()
+                && remove_bounds.top() >= chip_bounds.top()
+                && remove_bounds.bottom() <= chip_bounds.bottom(),
+            "remove control {remove_bounds:?} should lie inside chip {chip_bounds:?}"
+        );
+
+        {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_click(remove_bounds.center(), Modifiers::none());
+        }
+        redraw_preferences(cx, window);
+    }
+
+    /// Pointer click on the hovered chip's remove control removes exactly key
+    /// index 0, preserving the remaining keys' order and other commands.
+    #[gpui::test]
+    async fn shortcut_chip_pointer_remove_click_removes_single_key(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let before = draft_shortcut_keys(cx, window, command);
+        assert!(
+            before.len() > 1,
+            "save-document should resolve multiple platform default keys"
+        );
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+
+        let row_bounds = reveal_shortcut_row(cx, window, row);
+        let window_bounds = preferences_window_bounds(cx, window);
+        assert!(
+            row_bounds.top() >= window_bounds.top()
+                && row_bounds.bottom() <= window_bounds.bottom(),
+            "shortcut row {row} vertical span {row_bounds:?} should lie inside window bounds {window_bounds:?}"
+        );
+
+        hover_chip_and_click_remove(cx, window, row, 0);
+
+        assert_eq!(
+            draft_shortcut_keys(cx, window, command),
+            before[1..].to_vec(),
+            "clicking the revealed remove control removes exactly key index 0 in order"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "removing a key must not touch other commands"
+        );
+
+        let remaining = before.len() - 1;
+        for key_index in 0..remaining {
+            assert!(
+                selector_rendered(cx, window, shortcut_chip_selector(row, key_index)),
+                "chip {key_index} should still render after the pointer removal"
+            );
+        }
+        assert!(
+            !selector_rendered(cx, window, shortcut_chip_selector(row, remaining)),
+            "the row should not render a chip past the remaining keys"
+        );
+        assert_eq!(
+            rendered_chip_count(cx, window, row),
+            remaining,
+            "the row should render one fewer chip after the pointer removal"
+        );
+    }
+
+    /// Pointer click on the hovered chip's remove control removes the final
+    /// keystroke and leaves the command unbound rather than restoring defaults.
+    #[gpui::test]
+    async fn shortcut_chip_pointer_remove_last_key_unbinds(cx: &mut TestAppContext) {
+        use crate::components::ShortcutCommand;
+
+        let window = open_shortcuts_page(cx);
+        let command = ShortcutCommand::SaveDocument;
+        let row = shortcut_row_index(command);
+        let mut remaining = draft_shortcut_keys(cx, window, command);
+        assert!(
+            !remaining.is_empty(),
+            "save-document resolves at least one platform default"
+        );
+        let other_before = draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences);
+
+        while !remaining.is_empty() {
+            let row_bounds = reveal_shortcut_row(cx, window, row);
+            let window_bounds = preferences_window_bounds(cx, window);
+            assert!(
+                row_bounds.top() >= window_bounds.top()
+                    && row_bounds.bottom() <= window_bounds.bottom(),
+                "shortcut row {row} vertical span {row_bounds:?} should lie inside window bounds {window_bounds:?}"
+            );
+
+            hover_chip_and_click_remove(cx, window, row, 0);
+            remaining.remove(0);
+            assert_eq!(
+                draft_shortcut_keys(cx, window, command),
+                remaining,
+                "each pointer removal leaves exactly the unremoved keys"
+            );
+        }
+
+        assert!(
+            draft_shortcut_keys(cx, window, command).is_empty(),
+            "removing the final key leaves the command unbound instead of restoring defaults"
+        );
+        assert_eq!(
+            draft_shortcut_keys(cx, window, ShortcutCommand::OpenPreferences),
+            other_before,
+            "unbinding one command must not touch other commands"
+        );
+        redraw_preferences(cx, window);
+        assert_eq!(
+            rendered_chip_count(cx, window, row),
+            0,
+            "an unbound row renders zero chips"
+        );
+        assert!(!selector_rendered(
+            cx,
+            window,
+            shortcut_chip_selector(row, 0)
+        ));
+    }
+
     /// Resolves one command's keys against the window's draft config.
     fn draft_shortcut_keys(
         cx: &TestAppContext,
