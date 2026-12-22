@@ -346,9 +346,20 @@ impl Editor {
                 }
 
                 let caret_offset = snapshot.range.end;
-                let best = mappings.iter().min_by_key(|mapping| {
-                    Self::source_offset_distance(&mapping.full_source_range, caret_offset)
-                });
+                let best = mappings
+                    .iter()
+                    .filter(|mapping| {
+                        let range = &mapping.full_source_range;
+                        range.end > range.start
+                            && range.start <= caret_offset
+                            && caret_offset <= range.end
+                    })
+                    .min_by_key(|mapping| mapping.full_source_range.len())
+                    .or_else(|| {
+                        mappings.iter().min_by_key(|mapping| {
+                            Self::source_offset_distance(&mapping.full_source_range, caret_offset)
+                        })
+                    });
                 let Some(mapping) = best else {
                     self.pending_focus = self.first_focusable_entity_id(cx);
                     self.active_entity_id = self.pending_focus;
