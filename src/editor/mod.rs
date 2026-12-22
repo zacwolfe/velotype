@@ -110,6 +110,11 @@ pub struct Editor {
     /// How many times the queued viewport restore has scrolled while waiting
     /// for rendered-mode heights above the target to be measured.
     pending_viewport_restore_passes: u8,
+    /// Source offset of a converged viewport restore whose caret row still
+    /// needs a visibility check. Drained by the next
+    /// `apply_pending_viewport_restore` pass so the check reads post-restore,
+    /// post-layout bounds on a later frame.
+    pending_caret_visibility_anchor_offset: Option<usize>,
     /// Focused target plus its caret/selection range as of the last frame, so
     /// the viewport can follow the caret however it moved. Caret motion inside a
     /// single block emits no editor-level event — and in source mode the whole
@@ -609,6 +614,7 @@ impl Editor {
             pending_scroll_recheck_after_layout: true,
             pending_viewport_restore: None,
             pending_viewport_restore_passes: 0,
+            pending_caret_visibility_anchor_offset: None,
             last_caret_position: None,
             suppress_caret_scroll_follow: false,
             pending_save: false,

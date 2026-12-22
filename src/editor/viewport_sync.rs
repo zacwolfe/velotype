@@ -278,6 +278,13 @@ impl Editor {
     /// measured. Called from `render` after the caret-scroll pass so this pass
     /// has the final say on the offset.
     pub(super) fn apply_pending_viewport_restore(&mut self, cx: &mut Context<Self>) {
+        // Drain a deferred caret-visibility pass armed by a converged restore.
+        // Running it here (one frame after the restore settled) means it reads
+        // post-restore, post-layout `last_bounds`.
+        if let Some(anchor_offset) = self.pending_caret_visibility_anchor_offset.take() {
+            self.apply_caret_visibility_check(anchor_offset, cx);
+        }
+
         let Some(anchor) = self.pending_viewport_restore else {
             return;
         };
@@ -310,6 +317,100 @@ impl Editor {
             self.schedule_scroll_recheck(cx);
         }
         self.set_vertical_scroll_offset(desired_y, cx);
+        if settled {
+            // The restore has converged and its offset is applied. Arm a
+            // deferred caret-visibility pass: it runs on a later frame (so it
+            // reads post-restore, post-layout bounds) and shares the existing
+            // scroll-recheck budget for its bounded retries.
+            self.pending_caret_visibility_anchor_offset = Some(anchor.source_offset);
+            self.schedule_scroll_recheck(cx);
+        }
+    }
+
+    /// Brings the restored caret row into view with a single minimal scroll
+    /// after a viewport anchor restore has converged. Only acts when the
+    /// settled anchor refers to the caret's own block (or a table cell inside
+    /// the anchored table block); an anchor at an unrelated distant block
+    /// leaves the viewport alone. Retries while the caret row has not painted
+    /// yet are bounded by the shared scroll-recheck budget.
+    fn apply_caret_visibility_check(&mut self, anchor_offset: usize, cx: &mut Context<Self>) {
+        let Some(caret_entity_id) = self.current_edit_target_entity_id_from_state(cx) else {
+            return;
+        };
+
+        // Scope guard: only scroll when the settled anchor points at the
+        // caret's own block, or at a block whose source span contains the
+        // caret's span (a cell inside the anchored table block). A view-mode
+        // switch anchored at the document head while the caret sits far below
+        // must not drag the viewport to the caret.
+        let (mappings, block_ranges) = self.build_source_target_mappings_with_block_ranges(cx);
+        let Some(endpoint) = self.endpoint_for_source_offset(anchor_offset, &mappings, cx) else {
+            return;
+        };
+        let scoped = if endpoint.entity_id == caret_entity_id {
+            true
+        } else if let (Some(endpoint_range), Some(caret_range)) = (
+            block_ranges.get(&endpoint.entity_id),
+            block_ranges.get(&caret_entity_id),
+        ) {
+            endpoint_range.start <= anchor_offset
+                && anchor_offset <= endpoint_range.end
+                && endpoint_range.start <= caret_range.start
+                && caret_range.end <= endpoint_range.end
+        } else {
+            false
+        };
+        if !scoped {
+            return;
+        }
+
+        let Some(caret_entity) = self.focusable_entity_by_id(caret_entity_id) else {
+            return;
+        };
+        let Some(bounds) = caret_entity.read(cx).last_bounds else {
+            // The row has not painted yet. Retry once the next frame measures
+            // it, bounded by the shared scroll-recheck budget; when the budget
+            // is spent, give up rather than loop.
+            if self.consume_scroll_recheck_attempt() {
+                self.pending_caret_visibility_anchor_offset = Some(anchor_offset);
+                self.schedule_scroll_recheck(cx);
+            }
+            return;
+        };
+
+        let viewport = self.scroll_handle.bounds();
+        let current_y = self.scroll_handle.offset().y;
+
+        // Row-size guard: a block taller than the viewport carries no row-level
+        // information in its bounds -- in source mode the whole document is one
+        // block -- so there is no caret row to reveal. Scrolling on such bounds
+        // would drag the viewport across the entire document and destroy the
+        // anchor the restore just converged on.
+        if bounds.size.height > viewport.size.height {
+            return;
+        }
+
+        // Single minimal delta: bring the row just inside the viewport with a
+        // small margin, never align it to the viewport top.
+        let margin = px(20.0);
+        let top_limit = viewport.top() + margin;
+        let bottom_limit = viewport.bottom() - margin;
+
+        let desired_y = if bounds.top() < top_limit {
+            current_y + (top_limit - bounds.top())
+        } else if bounds.bottom() > bottom_limit {
+            current_y - (bounds.bottom() - bottom_limit)
+        } else {
+            // Fully inside the viewport: nothing to do.
+            return;
+        };
+
+        let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
+        let clamped_y = desired_y.min(px(0.0)).max(-max_offset_y);
+        if (f32::from(clamped_y) - f32::from(current_y)).abs() <= 0.5 {
+            return;
+        }
+        self.set_vertical_scroll_offset(clamped_y, cx);
     }
 
     /// Scroll offset (negative, as `ScrollHandle` expects) that puts `anchor`'s
