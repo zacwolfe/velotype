@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use super::{VelotypeConfigDirs, read_recent_files};
 use crate::components::single_line_input::{InputChanged, SingleLineInput, SingleLineOverflow};
 use crate::components::{
-    SaveDocument, ShortcutCategory, ShortcutCommand, ShortcutDefinition, install_keybindings,
-    normalize_shortcut_config, normalize_shortcut_keys, resolved_shortcut_keys,
-    shortcut_conflict_for, shortcut_definitions,
+    SaveDocument, ShortcutCategory, ShortcutCommand, ShortcutDefinition, append_shortcut_key,
+    install_keybindings, normalize_shortcut_config, normalize_shortcut_keys, remove_shortcut_key,
+    resolved_shortcut_keys, shortcut_conflict_for, shortcut_definitions,
     switch::{Switch, SwitchRow},
 };
 use crate::editor::search_match::SearchOptions;
@@ -2016,6 +2016,35 @@ fn nav_border_color(theme: &Theme, selected: bool, list_focused: bool) -> Hsla {
     }
 }
 
+/// Tab-stop key for one shortcut chip's remove control.
+fn shortcut_remove_tab_key(index: usize, key_index: usize) -> String {
+    format!("prefs-tab-shortcut-{index}-remove-{key_index}")
+}
+
+/// Highest number of remove controls registered per shortcut row.
+///
+/// A user can keep appending keystrokes, so the registry is sized past the
+/// longest platform default list; remove controls beyond the final bound are
+/// skipped when the row renders.
+fn shortcut_remove_tab_limit() -> usize {
+    16
+}
+
+/// Tab-stop keys for one row's chip remove controls, in key order.
+fn shortcut_remove_tab_keys(index: usize) -> Vec<String> {
+    (0..shortcut_remove_tab_limit())
+        .map(|key_index| shortcut_remove_tab_key(index, key_index))
+        .collect()
+}
+
+/// True when a tab-stop key belongs to a chip's remove control.
+///
+/// Remove controls only exist while their chip is hovered, so they stay out of
+/// the Tab order and arrow navigation; their ids still resolve for dispatch.
+fn is_shortcut_remove_tab_key(key: &str) -> bool {
+    key.starts_with("prefs-tab-shortcut-") && key.contains("-remove-")
+}
+
 /// True when the keystroke is the platform save shortcut: cmd+s on macOS,
 /// ctrl+s elsewhere. Shift, alt, and function modifiers disqualify it.
 fn is_save_shortcut(key: &Keystroke) -> bool {
@@ -2122,6 +2151,9 @@ impl PreferencesWindow {
                 format!("prefs-tab-shortcut-{index}-reset"),
                 cx.focus_handle().tab_stop(true),
             );
+            for key in shortcut_remove_tab_keys(index) {
+                tab_handles.insert(key, cx.focus_handle().tab_stop(true));
+            }
         }
         for (key, input) in [
             ("prefs-tab-font-body", &body_font_input),
@@ -2456,7 +2488,7 @@ impl PreferencesWindow {
             let stops = self.tab_stops.borrow();
             let mut best: Option<((bool, f32), &str)> = None;
             for (key, stop) in stops.iter() {
-                if key == &current_key {
+                if key == &current_key || is_shortcut_remove_tab_key(key) {
                     continue;
                 }
                 let Some(rank) = direction.rank(current, stop.bounds) else {
@@ -2502,6 +2534,9 @@ impl PreferencesWindow {
             let mut best: Option<((bool, f32), &str)> = None;
             for (key, stop) in stops.iter() {
                 if stop.region != Some(active) {
+                    continue;
+                }
+                if is_shortcut_remove_tab_key(key) {
                     continue;
                 }
                 if stop.bounds.size.width <= px(0.0) || stop.bounds.size.height <= px(0.0) {
@@ -2802,6 +2837,19 @@ impl PreferencesWindow {
                             _ => {}
                         }
                     }
+                } else if let Some((index_str, key_index_str)) = index_str.rsplit_once("-remove-") {
+                    if let (Ok(index), Ok(key_index)) = (
+                        index_str.parse::<usize>(),
+                        key_index_str.parse::<usize>(),
+                    ) {
+                        if let Some(definition) = shortcut_definitions().get(index) {
+                            let command = definition.command;
+                            if self.remove_shortcut_key_at(command, key_index, window, cx) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
                 }
             }
             return false;
@@ -5079,6 +5127,44 @@ impl PreferencesWindow {
         cx.notify();
     }
 
+    /// Removes one keystroke from a command's draft override, leaving the command
+    /// unbound when that was its last key.
+    fn remove_shortcut_key_at(
+        &mut self,
+        command: ShortcutCommand,
+        key_index: usize,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let resolved = resolved_shortcut_keys(&self.keybindings, command);
+        if key_index >= resolved.len() {
+            return false;
+        }
+        self.keybindings = remove_shortcut_key(&self.keybindings, command, key_index);
+        if self.recording_shortcut == Some(command) {
+            self.recording_shortcut = None;
+        }
+        self.shortcut_error = None;
+        cx.notify();
+        true
+    }
+
+    /// Click handler for a chip's remove control. Focuses the remove control's
+    /// tab stop before the keystroke disappears.
+    fn remove_shortcut_chip(
+        &mut self,
+        command: ShortcutCommand,
+        index: usize,
+        key_index: usize,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_key = shortcut_remove_tab_key(index, key_index);
+        self.focus_clicked_tab(&tab_key, window, cx);
+        self.remove_shortcut_key_at(command, key_index, window, cx);
+    }
+
     /// Captures a nonrepeated key, rejecting invalid/conflicting bindings; Escape cancels.
     fn capture_shortcut_key(
         &mut self,
@@ -5125,20 +5211,10 @@ impl PreferencesWindow {
             return;
         }
 
-        if let Some(definition) = shortcut_definitions()
-            .iter()
-            .find(|definition| definition.command == command)
-        {
-            let defaults = definition
-                .default_keys
-                .iter()
-                .map(|key| key.to_string())
-                .collect::<Vec<_>>();
-            if keys == defaults {
-                self.keybindings.remove(definition.id);
-            } else {
-                self.keybindings.insert(definition.id.to_string(), keys);
-            }
+        // Recording appends to the command's existing resolved keys instead of
+        // replacing them, so previously assigned chips stay in place.
+        if let Some(updated) = append_shortcut_key(&self.keybindings, command, &key) {
+            self.keybindings = updated;
         }
         self.recording_shortcut = None;
         self.shortcut_error = None;
@@ -5164,6 +5240,73 @@ impl PreferencesWindow {
             .text_size(px((t.dialog_body_size - 1.0).max(10.0)))
             .text_color(c.code_text)
             .child(SharedString::from(label.to_string()))
+    }
+
+    /// Builds one assigned keystroke's chip shell. The remove control is laid out
+    /// inside the chip and only becomes visible while the pointer hovers the chip.
+    fn shortcut_key_chip(
+        &self,
+        id: &str,
+        label: &str,
+        theme: &Theme,
+    ) -> Stateful<Div> {
+        let c = &theme.colors;
+        let d = &theme.dimensions;
+        let t = &theme.typography;
+        div()
+            .id(id.to_string())
+            .group(SharedString::from(format!("shortcut-chip-{id}")))
+            .h(px(24.0))
+            .min_w(px(58.0))
+            .pl(px(8.0))
+            .pr(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .overflow_hidden()
+            .flex_shrink_0()
+            .rounded(px((d.menu_item_radius - 1.0).max(0.0)))
+            .border(px(d.dialog_border_width))
+            .border_color(c.dialog_border)
+            .bg(c.code_bg)
+            .text_size(px((t.dialog_body_size - 1.0).max(10.0)))
+            .text_color(c.code_text)
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .truncate()
+                    .child(SharedString::from(label.to_string())),
+            )
+    }
+
+    /// Builds a chip's remove control. It stays transparent until its chip is
+    /// hovered, then fades in without changing the chip's layout.
+    fn shortcut_remove_button(
+        id: impl Into<ElementId>,
+        label: String,
+        chip_group: SharedString,
+        theme: &Theme,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = &theme.colors;
+        div()
+            .id(id)
+            .flex()
+            .flex_shrink_0()
+            .size(px(14.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(3.0))
+            .text_size(px(10.0))
+            .text_color(c.dialog_muted)
+            .opacity(0.0)
+            .group_hover(chip_group, move |style| style.opacity(1.0))
+            .cursor_pointer()
+            .on_click(cx.listener(on_click))
+            .child(SharedString::from(label))
     }
 
     /// Builds a shortcut row's record or reset button.
@@ -5222,8 +5365,33 @@ impl PreferencesWindow {
                 theme,
             ));
         } else {
-            for key in keys {
-                chips = chips.child(Self::shortcut_chip(&key, theme));
+            for (key_index, key) in keys.iter().enumerate() {
+                let chip_id = format!("preferences-shortcut-chip-{index}-{key_index}");
+                let mut chip = self.shortcut_key_chip(&chip_id, key, theme);
+                if key_index < shortcut_remove_tab_limit() {
+                    let remove_tab_key = shortcut_remove_tab_key(index, key_index);
+                    chip = chip.child(self.tab_target(
+                        &remove_tab_key,
+                        window,
+                        theme,
+                        Self::shortcut_remove_button(
+                            ("preferences-shortcut-remove", index * 64 + key_index),
+                            strings.preferences_shortcut_remove.clone(),
+                            SharedString::from(format!("shortcut-chip-{chip_id}")),
+                            theme,
+                            {
+                                let command = command;
+                                move |this, event, window, cx| {
+                                    this.remove_shortcut_chip(
+                                        command, index, key_index, event, window, cx,
+                                    )
+                                }
+                            },
+                            cx,
+                        ),
+                    ));
+                }
+                chips = chips.child(chip);
             }
         }
 
