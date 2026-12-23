@@ -1202,6 +1202,55 @@ mod snapshot_translation_tests {
         assert_eq!(caret.range.start, last_cell_end);
     }
 
+    /// Empty-cell spellings must key identically so raw and canonical rows can
+    /// still be paired.
+    #[test]
+    fn keys_padded_rows_with_empty_cells_identically() {
+        assert_eq!(Editor::canonical_alignment_key("| |beta|"), "|beta");
+        assert_eq!(Editor::canonical_alignment_key("||beta|"), "|beta");
+        assert_eq!(Editor::canonical_alignment_key("|  | beta |"), "|beta");
+
+        let key_a = Editor::canonical_alignment_key("| |beta|");
+        let key_b = Editor::canonical_alignment_key("||beta|");
+        let key_c = Editor::canonical_alignment_key("|  | beta |");
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_b, key_c);
+        assert_eq!(key_a, "|beta");
+    }
+
+    /// An empty interior cell still translates to the same in-cell substring
+    /// in the canonical row, in both directions.
+    #[test]
+    fn translates_row_with_empty_interior_cell_to_same_cell_substring() {
+        let original = "\n\n| Name | Value |\n| --- | --- |\n| |beta|";
+        let canonical = "| Name | Value |\n| --- | --- |\n|  | beta |";
+        let raw_start = original.find("beta").unwrap() + 1;
+        let raw_end = raw_start + 2;
+
+        let forward = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[forward.range.clone()], "et");
+        assert!(!forward.reversed);
+
+        let reversed = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[reversed.range.clone()], "et");
+        assert!(reversed.reversed);
+
+        let cell_start = canonical.rfind("beta").unwrap();
+        let cell_end = cell_start + "beta".len();
+        assert!(forward.range.start >= cell_start);
+        assert!(forward.range.end <= cell_end);
+        assert!(reversed.range.start >= cell_start);
+        assert!(reversed.range.end <= cell_end);
+    }
+
     /// A caret on a trailing newline / empty trailing line dropped by
     /// canonicalization maps to the canonical document end, not the start of
     /// the last canonical line.
