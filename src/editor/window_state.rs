@@ -351,20 +351,20 @@ impl Editor {
         // scroll offset cannot survive the relayout. Capture it before the roots
         // swap.
         let viewport_anchor = self.top_of_viewport_anchor(cx);
+        // Drive the post-toggle reveal from the restored selection's canonical
+        // source offsets instead of stale pixel bounds: a culled or never-painted
+        // block carries no usable `last_bounds`, and the relayout replaces every
+        // block anyway, so bounds from the old mode say nothing about where the
+        // restored caret will land. A table-cell caret is always revealed -- its
+        // rows are windowed and can be culled at toggle time, so pixel geometry
+        // cannot vouch for them -- while any other target relies on the deferred
+        // pass's anchor-locality scope guard. The pass itself resolves the
+        // focus endpoint's row and only scrolls when that row is outside the
+        // viewport, so an already-visible caret stays a no-op.
         let caret_reveal_force = self
             .current_edit_target_entity_id_from_state(cx)
             .and_then(|id| self.focusable_entity_by_id(id))
-            .map(|entity| {
-                let block = entity.read(cx);
-                let is_cell = block.is_table_cell();
-                let viewport = self.scroll_handle.bounds();
-                let inside = block.last_bounds.is_some_and(|bounds| {
-                    bounds.top() >= viewport.top() - px(1.0)
-                        && bounds.bottom() <= viewport.bottom() + px(1.0)
-                });
-                is_cell || inside
-            })
-            .unwrap_or(false);
+            .is_some_and(|entity| entity.read(cx).is_table_cell());
         self.pending_caret_visibility_force = caret_reveal_force;
         self.clear_cross_block_selection(cx);
         self.rendered_select_all_cycle = None;

@@ -416,8 +416,21 @@ impl Editor {
                                     })
                                     .map(|mapping| mapping.full_source_range.clone())
                             });
+                        // A span covering the whole document carries no locality
+                        // information (source mode is a single block), so it must
+                        // not widen the scope even when the endpoint is the caret
+                        // entity itself.
+                        if endpoint_span
+                            .as_ref()
+                            .is_some_and(|span| span.start == 0 && span.end >= source_len)
+                        {
+                            return false;
+                        }
+                        // An anchor that resolves to the caret's own block is
+                        // local by definition, even when the block has never
+                        // painted and therefore contributes no span of its own.
                         endpoint.entity_id == caret_entity_id
-                            && endpoint_span.is_some_and(|span| {
+                            || endpoint_span.is_some_and(|span| {
                                 !(span.start == 0 && span.end >= source_len)
                             })
                     })
@@ -453,6 +466,12 @@ impl Editor {
                 let lines = block.last_layout.as_ref()?;
                 let text = block.display_text();
                 let ranges = hard_line_ranges(&text);
+                // Reveal the focus endpoint of the restored selection, matching
+                // the selection direction: a reversed selection keeps the caret
+                // at the range start, a forward one at the range end. A bare
+                // (collapsed) caret has both endpoints equal, so this also
+                // covers the collapsed case. The block's selection is the one
+                // restored from the canonical source snapshot by the toggle.
                 let selected = block.selected_range.clone();
                 let head = if block.selection_reversed {
                     selected.start
