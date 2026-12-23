@@ -788,12 +788,28 @@ pub fn is_table_row_candidate(line: &str) -> bool {
     table_row_column_count(line).is_some()
 }
 
-/// Returns the exclusive end of a leading-pipe run after a known candidate at `start`.
-/// The starting line is assumed valid and is not checked.
+/// Returns the exclusive end of a table region after a known candidate at `start`.
+/// The starting line is assumed valid and is not checked. The delimiter row may
+/// omit its outer pipes (`--- | ---`), and body rows may be pipeless GFM rows
+/// (`alpha | beta`) as long as their column count matches the header row's.
+/// Blank lines, other blocks, or rows with a different cell count end the region.
 pub fn collect_table_candidate_region(lines: &[String], start: usize) -> usize {
+    let header_columns = table_row_column_count(&lines[start]).unwrap_or(0);
     let mut index = start + 1;
-    while index < lines.len() && is_table_candidate_line(&lines[index]) {
+    // Delimiter row: reachable with or without outer pipes.
+    if index < lines.len()
+        && (is_table_candidate_line(&lines[index])
+            || is_delimiter_row(&lines[index], header_columns))
+    {
         index += 1;
+    }
+    while index < lines.len() {
+        let line = &lines[index];
+        if is_table_candidate_line(line) || table_row_column_count(line) == Some(header_columns) {
+            index += 1;
+        } else {
+            break;
+        }
     }
     index
 }
@@ -939,8 +955,9 @@ pub fn serialize_table_markdown_lines(table: &TableData) -> Vec<String> {
 mod tests {
     use super::{
         TableColumnAlignment, TableColumnLayout, TableData, collect_pipeless_table_region,
-        collect_root_table_candidate_region, is_root_table_candidate_line,
-        parse_root_table_region, serialize_table_markdown_lines,
+        collect_root_table_candidate_region, collect_table_candidate_region,
+        is_root_table_candidate_line, parse_root_table_region, parse_table_region,
+        serialize_table_markdown_lines,
     };
     use crate::components::InlineTextTree;
 
@@ -949,6 +966,59 @@ mod tests {
             (left - right).abs() < 0.0001,
             "expected {left} to be close to {right}"
         );
+    }
+
+    #[test]
+    fn region_keeps_pipeless_body_rows_with_matching_column_count() {
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "| --- | --- |".to_string(),
+            "alpha | beta |".to_string(),
+        ];
+        let end = collect_table_candidate_region(&lines, 0);
+        assert_eq!(end, 3, "pipeless body row should stay inside the region");
+        let table = parse_table_region(&lines[..end]).expect("table should parse");
+        assert_eq!(table.header.len(), 2);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].len(), 2);
+        assert_eq!(table.rows[0][0].serialize_markdown(), "alpha");
+        assert_eq!(table.rows[0][1].serialize_markdown(), "beta");
+
+        // Control: a single-cell line ends the region and is not consumed.
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "| --- | --- |".to_string(),
+            "alpha".to_string(),
+        ];
+        let end = collect_table_candidate_region(&lines, 0);
+        assert_eq!(end, 2);
+        let table = parse_table_region(&lines[..end]).expect("table should parse");
+        assert!(table.rows.is_empty());
+
+        // Control: a blank line ends the region.
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "| --- | --- |".to_string(),
+            String::new(),
+            "alpha | beta |".to_string(),
+        ];
+        assert_eq!(collect_table_candidate_region(&lines, 0), 2);
+
+        // Control: a differing-column-count pipeless line ends the region.
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "| --- | --- |".to_string(),
+            "a | b | c |".to_string(),
+        ];
+        assert_eq!(collect_table_candidate_region(&lines, 0), 2);
+
+        // A pipeless delimiter row under a pipe header does not end the region.
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "--- | ---".to_string(),
+            "alpha | beta |".to_string(),
+        ];
+        assert_eq!(collect_table_candidate_region(&lines, 0), 3);
     }
 
     #[test]
