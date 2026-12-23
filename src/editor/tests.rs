@@ -19941,6 +19941,284 @@ async fn view_mode_round_trip_reveals_source_caret_line_in_tall_document(
     });
 }
 
+/// Compute the painted visual row of a block's caret focus endpoint with the
+/// exact same row arithmetic `outgoing_view_frames_caret` uses:
+/// `last_bounds` + `last_layout` + hard-line ranges + wrapped-row index. The
+/// head follows the selection direction (a reversed selection keeps the caret
+/// at the range start, a forward one at the range end). Returns the row's top
+/// and bottom in viewport coordinates, or `None` when the block carries no
+/// painted geometry.
+fn painted_caret_focus_row(block: &crate::components::Block) -> Option<(gpui::Pixels, gpui::Pixels)> {
+    let bounds = block.last_bounds?;
+    let lines = block.last_layout.as_ref()?;
+    let text = block.display_text();
+    let ranges = super::viewport_sync::hard_line_ranges(&text);
+    let selected = block.selected_range.clone();
+    let head = if block.selection_reversed {
+        selected.start
+    } else {
+        selected.end
+    };
+    let line_index = super::viewport_sync::line_index_for_offset(&ranges, head);
+    let line = lines.get(line_index)?;
+    let line_height = block.last_line_height;
+    let line_top = super::viewport_sync::wrapped_line_top(lines, line_height, line_index);
+    let line_start = ranges.get(line_index).map(|range| range.start).unwrap_or(0);
+    let offset_in_line = head.saturating_sub(line_start).min(line.len());
+    let row_index = super::viewport_sync::wrapped_row_index_for_offset(line, offset_in_line);
+    let row_top = bounds.top() + line_top + line_height * row_index as f32;
+    let row_bottom = row_top + line_height;
+    Some((row_top, row_bottom))
+}
+
+/// Regression for the Gate-2 finding `caret_reveal_gated_by_old_target`: when
+/// the outgoing (Rendered) caret focus row only PARTIALLY intersects the
+/// viewport — clipped at the bottom edge — the deferred post-toggle reveal
+/// must still be armed, so the restored Source caret line is scrolled into
+/// the visible viewport instead of being left off screen.
+#[gpui::test]
+async fn view_mode_toggle_reveals_clipped_caret_row_pushed_offscreen_in_source(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let mut lines: Vec<String> = Vec::new();
+    // Links whose destinations are long enough to wrap onto extra rows in
+    // Source mode, so the Source layout is taller than the Rendered layout
+    // above the target paragraph.
+    for i in 0..3 {
+        lines.push(format!(
+            "[link {i}](https://example.com/a/very/long/destination/path/that/wraps/in/source/mode/{i})"
+        ));
+    }
+    // Filler paragraphs push the target paragraph down so its rendered focus
+    // row can straddle the viewport's bottom edge once the viewport is
+    // scrolled down from the document head.
+    for i in 0..40 {
+        lines.push(format!("filler paragraph number {i} with some extra words"));
+    }
+    lines.push("target paragraph with enough text to wrap onto a second row".to_string());
+    let markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // The viewport starts at the document head.
+    editor.update(cx, |editor, cx| {
+        editor
+            .scroll_handle
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    // Place a collapsed caret inside the target paragraph.
+    editor.update(cx, |editor, cx| {
+        let target = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Paragraph)
+            .expect("a paragraph root block must exist")
+            .clone();
+        let text = target.read(cx).display_text().to_string();
+        let head = text.len();
+        target.update(cx, |block, _cx| {
+            block.selected_range = head..head;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(target.entity_id());
+        target.entity_id()
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Adjust the scroll offset so the caret's rendered focus row is PARTIALLY
+    // clipped at the bottom edge of the viewport: the row top stays inside the
+    // viewport while the row bottom falls past the viewport bottom.
+    editor.update(cx, |editor, cx| {
+        let target = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Paragraph)
+            .expect("a paragraph root block must exist")
+            .clone();
+        let (row_top, row_bottom) = painted_caret_focus_row(&target.read(cx))
+            .expect("the rendered caret row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        // Scroll so the row bottom sits half a line past the viewport bottom
+        // while the row top remains inside the viewport: a genuine partial
+        // clip at the bottom edge, not a full hide.
+        let line_height = row_bottom - row_top;
+        let desired = editor.scroll_handle.offset().y + viewport.bottom() - row_top - line_height / 2.0;
+        editor.set_vertical_scroll_offset(desired, cx);
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Precondition, from painted geometry: the outgoing caret row only
+    // partially intersects the outgoing viewport — top inside, bottom past the
+    // viewport bottom.
+    editor.update(cx, |editor, cx| {
+        let target = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Paragraph)
+            .expect("a paragraph root block must exist")
+            .clone();
+        let (row_top, row_bottom) = painted_caret_focus_row(&target.read(cx))
+            .expect("the rendered caret row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            row_top >= viewport.top() && row_top <= viewport.bottom(),
+            "precondition: the outgoing caret row top {:?} must be inside the viewport {:?}",
+            row_top,
+            viewport
+        );
+        assert!(
+            row_bottom > viewport.bottom(),
+            "precondition: the outgoing caret row bottom {:?} must be past the viewport bottom {:?}",
+            row_bottom,
+            viewport.bottom()
+        );
+    });
+
+    // Toggle to Source and let the layout settle.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Source
+        ),
+        "the toggle must switch to source mode"
+    );
+
+    // From real painted source-block geometry: the restored caret line must
+    // lie inside the visible viewport bounds, not merely that a stored scroll
+    // offset changed.
+    editor.update(cx, |editor, cx| {
+        let source = editor.document.first_root().expect("source block").clone();
+        let (row_top, row_bottom) = painted_caret_focus_row(&source.read(cx))
+            .expect("the restored source caret row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            row_top >= viewport.top(),
+            "restored Source caret row top {:?} must be inside the viewport top {:?}",
+            row_top,
+            viewport.top()
+        );
+        assert!(
+            row_bottom <= viewport.bottom(),
+            "restored Source caret row bottom {:?} must be inside the viewport bottom {:?}",
+            row_bottom,
+            viewport.bottom()
+        );
+    });
+}
+
+/// Control case for the clipped-caret regression: when the outgoing caret row
+/// and the restored Source caret row are both fully visible, the toggle must
+/// not scroll — the scroll offset delta stays at or below 0.5px.
+#[gpui::test]
+async fn view_mode_toggle_fully_visible_caret_row_leaves_scroll_untouched(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let markdown = "first paragraph\n\nsecond paragraph\n".to_string();
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // The viewport starts at the document head; place a collapsed caret in the
+    // first paragraph so its row is fully visible both before and after the
+    // toggle.
+    editor.update(cx, |editor, cx| {
+        let target = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Paragraph)
+            .expect("a paragraph root block must exist")
+            .clone();
+        let text = target.read(cx).display_text().to_string();
+        let head = text.len();
+        target.update(cx, |block, _cx| {
+            block.selected_range = head..head;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(target.entity_id());
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let (offset_before, row_fully_visible) = editor.update(cx, |editor, cx| {
+        let target = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Paragraph)
+            .expect("a paragraph root block must exist")
+            .clone();
+        let (row_top, row_bottom) = painted_caret_focus_row(&target.read(cx))
+            .expect("the rendered caret row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        (
+            editor.scroll_handle.offset().y,
+            row_top >= viewport.top() && row_bottom <= viewport.bottom(),
+        )
+    });
+    assert!(
+        row_fully_visible,
+        "control precondition: the outgoing caret row must be fully visible"
+    );
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Source
+        ),
+        "the toggle must switch to source mode"
+    );
+
+    editor.update(cx, |editor, cx| {
+        let source = editor.document.first_root().expect("source block").clone();
+        let (row_top, row_bottom) = painted_caret_focus_row(&source.read(cx))
+            .expect("the restored source caret row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            row_top >= viewport.top() && row_bottom <= viewport.bottom(),
+            "control: the restored Source caret row must be fully visible: top {:?}, bottom {:?}, viewport {:?}",
+            row_top,
+            row_bottom,
+            viewport
+        );
+        let delta = (editor.scroll_handle.offset().y - offset_before).abs();
+        assert!(
+            delta <= gpui::px(0.5),
+            "control: a fully visible restored caret row must not scroll the viewport, delta {:?}",
+            delta
+        );
+    });
+}
+
 #[gpui::test]
 async fn view_mode_round_trip_leaves_already_visible_row_untouched(
     cx: &mut TestAppContext,

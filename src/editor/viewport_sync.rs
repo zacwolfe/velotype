@@ -44,7 +44,9 @@ impl ViewportAnchor {
 /// Mirrors `components::block::element::hard_line_ranges`. The editor cannot
 /// reach that module (it is private to the block component), and a `WrappedLine`
 /// is produced per hard line, so index `i` here corresponds to line `i`.
-fn hard_line_ranges(text: &str) -> Vec<Range<usize>> {
+/// Shared with the editor tests so regression tests can compute caret rows
+/// with the exact same arithmetic `outgoing_view_frames_caret` uses.
+pub(super) fn hard_line_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     for (idx, _) in text.match_indices('\n') {
@@ -56,7 +58,7 @@ fn hard_line_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Index of the hard line containing `offset`.
-fn line_index_for_offset(ranges: &[Range<usize>], offset: usize) -> usize {
+pub(super) fn line_index_for_offset(ranges: &[Range<usize>], offset: usize) -> usize {
     let clamped = offset.min(ranges.last().map(|range| range.end).unwrap_or(0));
     for (index, range) in ranges.iter().enumerate() {
         if clamped <= range.end {
@@ -70,7 +72,7 @@ fn line_index_for_offset(ranges: &[Range<usize>], offset: usize) -> usize {
 /// with upstream affinity (matching how the caret is painted): the first row
 /// whose end offset is at or past `offset`. Never panics on short/empty
 /// offset vectors.
-fn wrapped_row_index_for_offset(line: &WrappedLine, offset: usize) -> usize {
+pub(super) fn wrapped_row_index_for_offset(line: &WrappedLine, offset: usize) -> usize {
     let mut offsets: Vec<usize> = vec![0];
     for boundary in line.wrap_boundaries() {
         if let Some(glyph) = line
@@ -95,7 +97,7 @@ fn wrapped_row_index_for_offset(line: &WrappedLine, offset: usize) -> usize {
 }
 
 /// Height of the lines above `line_idx`.
-fn wrapped_line_top(lines: &[WrappedLine], line_height: Pixels, line_idx: usize) -> Pixels {
+pub(super) fn wrapped_line_top(lines: &[WrappedLine], line_height: Pixels, line_idx: usize) -> Pixels {
     lines.iter().take(line_idx).fold(px(0.0), |height, line| {
         height + line.size(line_height).height
     })
