@@ -957,6 +957,61 @@ mod snapshot_translation_tests {
         assert!(result.reversed);
     }
 
+    /// Tight-pipe rows with trailing padding inside the last cell translate
+    /// onto the exact in-cell substring, in both directions, and a caret in
+    /// padding snaps inside the canonical cell content.
+    #[test]
+    fn translates_tight_pipe_row_with_trailing_padding_to_same_cell_substring() {
+        let original = "\n\n|Name|Value|\n|---|---|\n|alpha|beta  |";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        // "et" inside "beta" on the last raw line (tight pipes + trailing pad).
+        let raw_start = original.find("beta").unwrap() + 1;
+        let raw_end = raw_start + 2;
+
+        // Forward direction.
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "et");
+        assert!(!result.reversed);
+
+        // Reversed direction is preserved.
+        let result_rev = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result_rev.range.clone()], "et");
+        assert!(result_rev.reversed);
+
+        // The translated range lies strictly inside the last cell's canonical
+        // span (the "beta" cell), not on the delimiters or adjacent cells.
+        let last_cell_start = canonical.rfind("beta").unwrap();
+        let last_cell_end = last_cell_start + "beta".len();
+        assert!(result.range.start >= last_cell_start);
+        assert!(result.range.end <= last_cell_end);
+
+        // A caret offset inside a cell's trailing padding snaps inside the
+        // canonical cell content rather than past the line end.
+        let pad_offset = original.find("beta  |").unwrap() + 4; // inside "beta  "
+        let caret = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(pad_offset..pad_offset, false),
+            original,
+            canonical,
+        );
+        assert_eq!(caret.range, caret.range.start..caret.range.start);
+        let canonical_pad_pos = caret.range.start;
+        assert!(canonical_pad_pos <= canonical.len());
+        // It must land on the "beta" cell content, not past the line end or on
+        // the adjacent cell's text.
+        let beta_canonical_start = canonical.rfind("beta").unwrap();
+        let beta_canonical_end = beta_canonical_start + "beta".len();
+        assert!(canonical_pad_pos >= beta_canonical_start);
+        assert!(canonical_pad_pos <= beta_canonical_end);
+    }
+
     /// Identity when the texts already agree.
     #[test]
     fn identity_when_texts_match() {
