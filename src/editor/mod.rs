@@ -115,6 +115,7 @@ pub struct Editor {
     /// `apply_pending_viewport_restore` pass so the check reads post-restore,
     /// post-layout bounds on a later frame.
     pending_caret_visibility_anchor_offset: Option<usize>,
+    pub(super) pending_caret_visibility_force: bool,
     /// Focused target plus its caret/selection range as of the last frame, so
     /// the viewport can follow the caret however it moved. Caret motion inside a
     /// single block emits no editor-level event — and in source mode the whole
@@ -615,6 +616,7 @@ impl Editor {
             pending_viewport_restore: None,
             pending_viewport_restore_passes: 0,
             pending_caret_visibility_anchor_offset: None,
+            pending_caret_visibility_force: false,
             last_caret_position: None,
             suppress_caret_scroll_follow: false,
             pending_save: false,

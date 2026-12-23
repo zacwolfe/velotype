@@ -351,6 +351,21 @@ impl Editor {
         // scroll offset cannot survive the relayout. Capture it before the roots
         // swap.
         let viewport_anchor = self.top_of_viewport_anchor(cx);
+        let caret_reveal_force = self
+            .current_edit_target_entity_id_from_state(cx)
+            .and_then(|id| self.focusable_entity_by_id(id))
+            .map(|entity| {
+                let block = entity.read(cx);
+                let is_cell = block.is_table_cell();
+                let viewport = self.scroll_handle.bounds();
+                let inside = block.last_bounds.is_some_and(|bounds| {
+                    bounds.top() >= viewport.top() - px(1.0)
+                        && bounds.bottom() <= viewport.bottom() + px(1.0)
+                });
+                is_cell || inside
+            })
+            .unwrap_or(false);
+        self.pending_caret_visibility_force = caret_reveal_force;
         self.clear_cross_block_selection(cx);
         self.rendered_select_all_cycle = None;
         match self.view_mode {
