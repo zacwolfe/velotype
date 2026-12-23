@@ -188,7 +188,7 @@ impl Editor {
     /// whitespace runs.
     fn canonical_alignment_key(line: &str) -> String {
         let trimmed = line.trim();
-        if trimmed.len() > 1 && trimmed.starts_with('|') && trimmed.ends_with('|') {
+        if trimmed.len() > 1 && trimmed.starts_with('|') && trimmed[1..].contains('|') {
             trimmed
                 .trim_matches('|')
                 .split('|')
@@ -420,7 +420,7 @@ impl Editor {
     ) -> Option<usize> {
         fn is_table_row(line: &str) -> bool {
             let trimmed = line.trim();
-            trimmed.len() > 1 && trimmed.starts_with('|') && trimmed.ends_with('|')
+            trimmed.len() > 1 && trimmed.starts_with('|') && trimmed[1..].contains('|')
         }
         if !is_table_row(original_line) || !is_table_row(canonical_line) {
             return None;
@@ -451,6 +451,20 @@ impl Editor {
                     });
                     start = idx + 1;
                 }
+            }
+            // A row may omit its optional final pipe: the remaining segment
+            // after the last `|` is still its final cell.
+            if start < line.len() {
+                let seg = &line[start..];
+                let trimmed = seg.trim();
+                let lead = seg.len() - seg.trim_start().len();
+                let content_start = start + lead;
+                cells.push(Cell {
+                    start,
+                    end: line.len(),
+                    content_start,
+                    content_end: content_start + trimmed.len(),
+                });
             }
             cells
         }
@@ -1011,6 +1025,68 @@ mod snapshot_translation_tests {
         let beta_canonical_end = beta_canonical_start + "beta".len();
         assert!(canonical_pad_pos >= beta_canonical_start);
         assert!(canonical_pad_pos <= beta_canonical_end);
+    }
+
+    /// A table row that omits the optional final pipe still aligns with its
+    /// canonical counterpart and maps an in-cell substring onto the same
+    /// substring, in both directions.
+    #[test]
+    fn translates_row_without_final_pipe_to_same_cell_substring() {
+        let original = "\n| Name | Value |\n| --- | --- |\n| alpha | beta";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        // "et" inside "beta" on the last raw line (no final pipe).
+        let raw_start = original.find("beta").unwrap() + 1;
+        let raw_end = raw_start + 2;
+
+        // Forward direction.
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "et");
+        assert!(!result.reversed);
+
+        // Reversed direction is preserved.
+        let result_rev = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result_rev.range.clone()], "et");
+        assert!(result_rev.reversed);
+
+        // The translated range lies strictly inside the last cell's canonical
+        // span (the "beta" cell), not the whole row and not "bet".
+        let last_cell_start = canonical.rfind("beta").unwrap();
+        let last_cell_end = last_cell_start + "beta".len();
+        assert!(result.range.start >= last_cell_start);
+        assert!(result.range.end <= last_cell_end);
+
+        // A caret at the end of the original row's trailing cell content maps
+        // to the canonical cell content end, not past the line end.
+        let caret_offset = original.find("beta").unwrap() + "beta".len();
+        let caret = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(caret_offset..caret_offset, false),
+            original,
+            canonical,
+        );
+        assert_eq!(caret.range, caret.range.start..caret.range.start);
+        assert_eq!(caret.range.start, last_cell_end);
+
+        // A caret in the original cell's trailing padding (here the missing
+        // pipe means the content itself ends at the line end; use a padded
+        // variant to exercise the padding snap).
+        let padded_original = "| Name | Value |\n| --- | --- |\n| alpha | beta  ";
+        let pad_offset = padded_original.find("beta  ").unwrap() + 4; // inside the trailing spaces
+        let pad_caret = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(pad_offset..pad_offset, false),
+            padded_original,
+            canonical,
+        );
+        assert_eq!(pad_caret.range, pad_caret.range.start..pad_caret.range.start);
+        assert!(pad_caret.range.start >= last_cell_start);
+        assert!(pad_caret.range.start <= last_cell_end);
     }
 
     /// A caret on a trailing newline / empty trailing line dropped by
