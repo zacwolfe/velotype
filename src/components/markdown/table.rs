@@ -7,7 +7,7 @@
 
 use gpui::{Entity, Font, FontStyle, FontWeight, Pixels, SharedString, TextRun, Window, px};
 
-use crate::components::{Block, InlineTextTree};
+use crate::components::{Block, BlockKind, InlineTextTree};
 use crate::theme::Theme;
 
 /// Horizontal alignment declared by the table's delimiter row.
@@ -869,6 +869,48 @@ pub fn is_table_row_candidate(line: &str) -> bool {
     table_row_column_count(line).is_some()
 }
 
+/// True when `line` (after at most three leading spaces) begins a Markdown
+/// block that interrupts a table body: an ATX heading, thematic break, block
+/// quote, list marker, code fence, or HTML block start. Conservative and
+/// total: never true for a line whose first non-indent byte is `|`.
+fn line_starts_markdown_block(line: &str) -> bool {
+    let Some(rest) = strip_table_indent(line) else {
+        return false;
+    };
+    let rest = rest.trim_end();
+    if rest.starts_with('|') {
+        return false;
+    }
+    // Reuse the block parser's predicates where they exist.
+    if BlockKind::parse_atx_heading_line(line).is_some()
+        || BlockKind::parse_separator_line(line)
+        || BlockKind::parse_code_fence_opening(rest).is_some()
+    {
+        return true;
+    }
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    if first == '>' {
+        return true; // blockquote
+    }
+    if first == '<' {
+        return rest[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!');
+    }
+    if matches!(first, '-' | '*' | '+') {
+        return rest.len() == first.len_utf8() || rest[first.len_utf8()..].starts_with(' ');
+    }
+    // Ordered list marker: digits followed by `.` or `)`, then a space or EOL.
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && rest.len() > digits
+        && matches!(rest.as_bytes()[digits], b'.' | b')')
+        && (rest.len() == digits + 1 || rest.as_bytes()[digits + 1] == b' ')
+}
+
 /// Returns the exclusive end of a table region after a known candidate at `start`.
 /// The starting line is assumed valid and is not checked. The delimiter row may
 /// omit its outer pipes (`--- | ---`), and body rows may be pipeless GFM rows
@@ -886,7 +928,10 @@ pub fn collect_table_candidate_region(lines: &[String], start: usize) -> usize {
     }
     while index < lines.len() {
         let line = &lines[index];
-        if is_table_candidate_line(line) || table_row_column_count(line) == Some(header_columns) {
+        if is_table_candidate_line(line)
+            || (!line_starts_markdown_block(line)
+                && table_row_column_count(line) == Some(header_columns))
+        {
             index += 1;
         } else {
             break;
@@ -1047,6 +1092,57 @@ mod tests {
             (left - right).abs() < 0.0001,
             "expected {left} to be close to {right}"
         );
+    }
+
+    #[test]
+    fn region_stops_before_interrupting_markdown_blocks() {
+        // A heading that would otherwise match the header column count must
+        // not be consumed as a body row.
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "| --- | --- |".to_string(),
+            "# Status | Notes".to_string(),
+        ];
+        let end = collect_table_candidate_region(&lines, 0);
+        assert_eq!(end, 2, "interrupting heading should end the region");
+        let table = parse_table_region(&lines[..end]).expect("table should parse");
+        assert_eq!(table.header.len(), 2);
+        assert!(table.rows.is_empty());
+
+        // Other block starts that would match the column count also stop it.
+        for interrupting in ["> quoted | text", "- item | more", "~~~", "***"] {
+            let lines = vec![
+                "| Name | Value |".to_string(),
+                "| --- | --- |".to_string(),
+                interrupting.to_string(),
+            ];
+            let end = collect_table_candidate_region(&lines, 0);
+            assert_eq!(end, 2, "{interrupting} should end the region");
+        }
+
+        // Control: a pipeless body row before a block start is still consumed.
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "| --- | --- |".to_string(),
+            "alpha | beta |".to_string(),
+            "# Status | Notes".to_string(),
+        ];
+        let end = collect_table_candidate_region(&lines, 0);
+        assert_eq!(end, 3, "pipeless body row should stay inside the region");
+        let table = parse_table_region(&lines[..end]).expect("table should parse");
+        assert_eq!(table.rows.len(), 1);
+
+        // Control: a pipeless delimiter row still lets the region extend.
+        let lines = vec![
+            "Name | Value".to_string(),
+            "--- | ---".to_string(),
+            "alpha | beta".to_string(),
+        ];
+        let end = collect_table_candidate_region(&lines, 0);
+        assert_eq!(end, 3);
+        let table = parse_table_region(&lines[..end]).expect("table should parse");
+        assert_eq!(table.header.len(), 2);
+        assert_eq!(table.rows.len(), 1);
     }
 
     #[test]
