@@ -1009,8 +1009,9 @@ fn is_delimiter_row(line: &str, columns: usize) -> bool {
 
 /// Detects a table that starts at `start` without requiring outer pipes,
 /// returning the region end (exclusive) when `lines[start]` is a multi-column
-/// header followed by a matching delimiter row. Body rows extend to the next
-/// blank line, without validating their structure. Headers without a matching
+/// header followed by a matching delimiter row. Body rows extend until a blank
+/// line or a line that begins another Markdown block
+/// (`line_starts_markdown_block`), without validating their structure. Headers without a matching
 /// delimiter and single-column candidates are rejected.
 pub fn collect_pipeless_table_region(lines: &[String], start: usize) -> Option<usize> {
     let header = split_table_cells(lines.get(start)?)?;
@@ -1022,7 +1023,10 @@ pub fn collect_pipeless_table_region(lines: &[String], start: usize) -> Option<u
     }
 
     let mut end = start + 2;
-    while end < lines.len() && !lines[end].trim().is_empty() {
+    while end < lines.len()
+        && !lines[end].trim().is_empty()
+        && !line_starts_markdown_block(&lines[end])
+    {
         end += 1;
     }
     Some(end)
@@ -1146,6 +1150,55 @@ mod tests {
         let table = parse_table_region(&lines[..end]).expect("table should parse");
         assert_eq!(table.header.len(), 2);
         assert_eq!(table.rows.len(), 1);
+
+        // Pipeless collector: a heading ends the region instead of being
+        // absorbed as a body row.
+        let lines = vec![
+            "Name | Value".to_string(),
+            "--- | ---".to_string(),
+            "alpha | beta".to_string(),
+            "# Status | Notes".to_string(),
+        ];
+        assert_eq!(collect_pipeless_table_region(&lines, 0), Some(3));
+        let table = parse_root_table_region(&lines[..3]).expect("table should parse");
+        assert_eq!(table.header.len(), 2);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].len(), 2);
+        assert_eq!(table.rows[0][0].serialize_markdown(), "alpha");
+        assert_eq!(table.rows[0][1].serialize_markdown(), "beta");
+
+        // Other interrupting lines also end the pipeless region.
+        for interrupting in ["> quoted | text", "- item | more", "~~~", "***"] {
+            let lines = vec![
+                "Name | Value".to_string(),
+                "--- | ---".to_string(),
+                "alpha | beta".to_string(),
+                interrupting.to_string(),
+            ];
+            assert_eq!(
+                collect_pipeless_table_region(&lines, 0),
+                Some(3),
+                "{interrupting} should end the pipeless region"
+            );
+        }
+
+        // Control: adjacent pipeless rows are still absorbed.
+        let lines = vec![
+            "Name | Value".to_string(),
+            "--- | ---".to_string(),
+            "alpha | beta".to_string(),
+            "gamma | delta".to_string(),
+        ];
+        assert_eq!(collect_pipeless_table_region(&lines, 0), Some(4));
+
+        // Control: a pipe-bearing body row still extends the pipeless region.
+        let lines = vec![
+            "Name | Value".to_string(),
+            "--- | ---".to_string(),
+            "alpha | beta".to_string(),
+            "| alpha | beta |".to_string(),
+        ];
+        assert_eq!(collect_pipeless_table_region(&lines, 0), Some(4));
     }
 
     #[test]
