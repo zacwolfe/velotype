@@ -66,6 +66,34 @@ fn line_index_for_offset(ranges: &[Range<usize>], offset: usize) -> usize {
     ranges.len().saturating_sub(1)
 }
 
+/// Index of the soft-wrapped visual row inside `line` that owns `offset`,
+/// with upstream affinity (matching how the caret is painted): the first row
+/// whose end offset is at or past `offset`. Never panics on short/empty
+/// offset vectors.
+fn wrapped_row_index_for_offset(line: &WrappedLine, offset: usize) -> usize {
+    let mut offsets: Vec<usize> = vec![0];
+    for boundary in line.wrap_boundaries() {
+        if let Some(glyph) = line
+            .unwrapped_layout
+            .runs
+            .get(boundary.run_ix)
+            .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+        {
+            offsets.push(glyph.index);
+        }
+    }
+    offsets.push(line.len());
+    offsets.dedup();
+
+    let clamped = offset.min(line.len());
+    for row_idx in 0..offsets.len().saturating_sub(1) {
+        if clamped <= offsets[row_idx + 1] {
+            return row_idx;
+        }
+    }
+    offsets.len().saturating_sub(2)
+}
+
 /// Height of the lines above `line_idx`.
 fn wrapped_line_top(lines: &[WrappedLine], line_height: Pixels, line_idx: usize) -> Pixels {
     lines.iter().take(line_idx).fold(px(0.0), |height, line| {
@@ -408,15 +436,15 @@ impl Editor {
                     selected.end
                 };
                 let line_index = line_index_for_offset(&ranges, head);
+                let line = lines.get(line_index)?;
                 let line_height = block.last_line_height;
                 let line_top = wrapped_line_top(lines, line_height, line_index);
-                let line_height_total = lines
-                    .get(line_index)
-                    .map(|line| line.size(line_height).height)
-                    .unwrap_or(line_height);
-                let row_top = bounds.top() + line_top;
-                let row_bottom = row_top + line_height_total;
-                Some((row_top, row_bottom, line_height_total))
+                let line_start = ranges.get(line_index).map(|range| range.start).unwrap_or(0);
+                let offset_in_line = head.saturating_sub(line_start).min(line.len());
+                let row_index = wrapped_row_index_for_offset(line, offset_in_line);
+                let row_top = bounds.top() + line_top + line_height * row_index as f32;
+                let row_bottom = row_top + line_height;
+                Some((row_top, row_bottom, line_height))
             })
         };
         let Some((row_top, row_bottom, line_height_total)) = row_geometry else {
