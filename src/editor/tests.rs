@@ -21611,6 +21611,196 @@ async fn source_mode_row_without_final_pipe_preserves_selection_on_toggle(
 }
 
 #[gpui::test]
+async fn source_mode_heading_after_table_stays_a_heading_across_toggle(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    // Gate-2 end-to-end regression: an ATX heading containing a pipe follows a
+    // table body row with no blank line between them. The heading must parse
+    // as its own block (never absorbed into the table region), and that
+    // separation must survive a Rendered -> Source -> Rendered round trip
+    // together with the table row's selection.
+    let markdown =
+        "\n\n| Name | Value |\n| --- | --- |\n| alpha | beta |\n# Status | Notes".to_string();
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Rendered mode: the parsed tree separates the table from the heading.
+    editor.read_with(cx, |editor, cx| {
+        let blocks = editor.document.root_blocks();
+        let table = blocks
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("the fixture must render a table root block")
+            .clone();
+        let rows = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows
+            .clone();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the table must have exactly one body row, got {rows:?}"
+        );
+        let cells: Vec<String> = rows[0]
+            .iter()
+            .map(|cell| cell.read(cx).display_text().to_string())
+            .collect();
+        assert_eq!(cells, vec!["alpha".to_string(), "beta".to_string()]);
+        let heading = blocks
+            .iter()
+            .find(|block| matches!(block.read(cx).kind(), BlockKind::Heading { level: 1 }))
+            .expect("the heading must render as its own root block")
+            .clone();
+        assert_eq!(
+            heading.read(cx).display_text(),
+            "Status | Notes",
+            "the heading must carry the pipe-bearing text without the marker"
+        );
+    });
+
+    // Toggle to Source mode and select the `et` bytes of `beta` in the raw
+    // source, with the direction cleared.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").clone();
+        let cell_start = raw.find("beta").expect("raw fixture must contain `beta`");
+        let et_start = cell_start + 1;
+        source.update(cx, |block, _cx| {
+            block.selected_range = et_start..et_start + 2;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the source selection must cover the `et` bytes (range {range:?})"
+        );
+    });
+
+    // Toggle back to Rendered: the rebuilt tree must still separate the table
+    // from the heading, and the canonical Markdown must keep the heading as a
+    // heading line rather than a table row.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let blocks = editor.document.root_blocks();
+        let table = blocks
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let rows = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows
+            .clone();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the restored table must still have exactly one body row, got {rows:?}"
+        );
+        assert_eq!(
+            rows[0][1].read(cx).display_text(),
+            "beta",
+            "the restored table's second cell must still read `beta`"
+        );
+        let heading = blocks
+            .iter()
+            .find(|block| matches!(block.read(cx).kind(), BlockKind::Heading { level: 1 }))
+            .expect("a separate heading root block must survive the round trip")
+            .clone();
+        assert_eq!(
+            heading.read(cx).display_text(),
+            "Status | Notes",
+            "the restored heading must still carry `Status | Notes`"
+        );
+        let canonical = editor.document.markdown_text(cx);
+        assert!(
+            canonical.lines().any(|line| line == "# Status | Notes"),
+            "the canonical Markdown must keep the heading line, got {canonical:?}"
+        );
+        assert!(
+            !canonical
+                .lines()
+                .any(|line| line.starts_with("| #")),
+            "the heading must not be folded into a table row, got {canonical:?}"
+        );
+    });
+
+    // Toggle to Source again: the raw source must still hold the heading line
+    // immediately after the table row, and the restored selection must still
+    // be exactly `et`.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the third toggle must switch back to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let row_start = raw
+            .find("| alpha")
+            .expect("raw source must still contain the table row");
+        let row_end = raw[row_start..]
+            .find('\n')
+            .map(|offset| row_start + offset)
+            .expect("the table row must end with a newline");
+        // Canonical block serialization separates the table from the heading
+        // with a blank line; the heading must be the next non-blank line and
+        // must not have been folded into another table row.
+        let after_row = raw[row_end..]
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .expect("some line must follow the table row");
+        assert_eq!(
+            after_row, "# Status | Notes",
+            "the heading line must directly follow the table row, got {raw:?}"
+        );
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the restored source selection must still be exactly `et` (range {range:?})"
+        );
+    });
+}
+
+#[gpui::test]
 async fn source_mode_row_without_opening_pipe_preserves_selection_on_toggle(
     cx: &mut TestAppContext,
 ) {
