@@ -20050,3 +20050,670 @@ async fn view_mode_round_trip_reveals_caret_row_inside_tall_wrapped_cell(
         );
     });
 }
+
+#[gpui::test]
+async fn view_mode_round_trip_preserves_table_cell_selection_raw_markdown_span(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let markdown = ["| Name | Value |", "| --- | --- |", "| alpha | beta |"].join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Rendered mode: partial selection "et" inside the cell text "beta".
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][1]
+            .clone();
+        assert_eq!(cell.read(cx).display_text(), "beta");
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 1..3;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    // Rendered -> Source: the identical raw-Markdown substring must be selected.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the partial cell selection must survive the toggle to Source as a \
+             selection, got {range:?}"
+        );
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the source selection must cover the identical raw-Markdown substring of \
+             the in-cell span (measured slice: {:?}, range {range:?}, raw {raw:?})",
+            &raw[range.start.min(raw.len())..range.end.min(raw.len())]
+        );
+        assert!(
+            !source.selection_reversed,
+            "the forward direction must survive Rendered -> Source"
+        );
+    });
+
+    // Source -> Rendered: the identical in-cell span with the same direction.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[0][1]
+            .clone();
+        let cell = cell.read(cx);
+        assert_eq!(cell.display_text(), "beta", "restored cell text");
+        let range = cell.selected_range.clone();
+        assert_eq!(
+            range, 1..3,
+            "the restored selection must cover the identical in-cell span, got {range:?}"
+        );
+        assert_eq!(
+            &cell.display_text()[range.start..range.end],
+            "et",
+            "the restored selection must still cover `et`"
+        );
+        assert!(
+            !cell.selection_reversed,
+            "the forward direction must survive the round trip"
+        );
+    });
+}
+
+#[gpui::test]
+async fn view_mode_round_trip_preserves_reversed_table_cell_selection_raw_markdown_span(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let markdown = ["| Name | Value |", "| --- | --- |", "| alpha | beta |"].join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Rendered mode: reversed partial selection over "et" inside "beta".
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][1]
+            .clone();
+        assert_eq!(cell.read(cx).display_text(), "beta");
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 1..3;
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    // Rendered -> Source: the identical raw-Markdown substring, still reversed.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the reversed cell selection must survive the toggle to Source as a \
+             selection, got {range:?}"
+        );
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the source selection must cover the identical raw-Markdown substring of \
+             the reversed in-cell span (measured slice: {:?}, range {range:?}, raw {raw:?})",
+            &raw[range.start.min(raw.len())..range.end.min(raw.len())]
+        );
+        assert!(
+            source.selection_reversed,
+            "the reversed direction must survive Rendered -> Source"
+        );
+    });
+
+    // Source -> Rendered: the identical in-cell span with the reversed direction.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[0][1]
+            .clone();
+        let cell = cell.read(cx);
+        assert_eq!(cell.display_text(), "beta", "restored cell text");
+        let range = cell.selected_range.clone();
+        assert_eq!(
+            range, 1..3,
+            "the restored selection must cover the identical in-cell span, got {range:?}"
+        );
+        assert_eq!(
+            &cell.display_text()[range.start..range.end],
+            "et",
+            "the restored selection must still cover `et`"
+        );
+        assert!(
+            cell.selection_reversed,
+            "the reversed direction must survive the round trip"
+        );
+    });
+}
+
+#[gpui::test]
+async fn view_mode_round_trip_restores_offscreen_table_cell_caret_row_within_viewport(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..8 {
+        lines.push(format!("intro paragraph {i}"));
+    }
+    lines.push("| Name | Value |".to_string());
+    lines.push("| --- | --- |".to_string());
+    for i in 0..60 {
+        lines.push(format!("| alpha {i} | beta {i} |"));
+    }
+    let markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let cell_id = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[59][1]
+            .clone();
+        assert_eq!(cell.read(cx).display_text(), "beta 59");
+        // Partial selection "ta" inside "beta 59".
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 2..4;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+        cell.entity_id()
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Scroll so the table's first body row sits at the viewport top: the caret
+    // row (last body row) then lies far below and off screen.
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let first_cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][0]
+            .clone();
+        let bounds = first_cell
+            .read(cx)
+            .last_bounds
+            .expect("first row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        let desired = editor.scroll_handle.offset().y + (viewport.top() - bounds.top());
+        editor.set_vertical_scroll_offset(desired, cx);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Precondition: the caret cell is painted and starts below the viewport.
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[59][1]
+            .clone();
+        assert_eq!(cell.entity_id(), cell_id, "the caret cell must be the same cell");
+        let viewport = editor.scroll_handle.bounds();
+        let cell = cell.read(cx);
+        let bounds = cell.last_bounds.expect("caret cell must be painted");
+        assert!(
+            f32::from(bounds.top()) > f32::from(viewport.bottom()),
+            "caret cell top {:?} must start below viewport bottom {:?} before the \
+             round trip",
+            bounds.top(),
+            viewport.bottom()
+        );
+    });
+
+    // Rendered -> Source: the identical raw-Markdown substring must be selected.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the partial cell selection must survive the toggle to Source as a \
+             selection, got {range:?}"
+        );
+        assert!(
+            range.end <= raw.len(),
+            "the source selection {range:?} must stay inside the raw document of \
+             length {}",
+            raw.len()
+        );
+        assert_eq!(
+            &raw[range.start..range.end],
+            "ta",
+            "the source selection must cover the identical raw-Markdown substring \
+             of the offscreen in-cell span (range {range:?})"
+        );
+    });
+
+    // In source mode, scroll so the table's header line sits at the viewport
+    // top (line 9: eight intro lines, the blank separator line, then the table
+    // header). The source anchor captured by the return toggle then lies inside
+    // the caret's own table span, not at the unrelated document head.
+    editor.update(cx, |editor, cx| {
+        let source = editor
+            .document
+            .first_root()
+            .expect("source document root")
+            .clone();
+        let line_top_offset = {
+            let block = source.read(cx);
+            let bounds = block.last_bounds.expect("source block must be painted");
+            let line_height = block.last_line_height;
+            let line_top = block
+                .last_layout
+                .as_ref()
+                .expect("source layout")
+                .iter()
+                .take(9)
+                .fold(gpui::px(0.0), |height, line| {
+                    height + line.size(line_height).height
+                });
+            bounds.top() + line_top
+        };
+        let viewport = editor.scroll_handle.bounds();
+        let desired = editor.scroll_handle.offset().y + (viewport.top() - line_top_offset);
+        editor.set_vertical_scroll_offset(desired, cx);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Source -> Rendered.
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let restored_cell = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone()
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[59][1]
+            .clone();
+        assert_eq!(
+            editor.pending_focus,
+            Some(restored_cell.entity_id()),
+            "the restored cell must receive pending focus"
+        );
+        assert_eq!(
+            restored_cell.read(cx).selected_range,
+            2..4,
+            "restored cell selection"
+        );
+    });
+    for _ in 0..10 {
+        redraw(cx);
+    }
+
+    // The restored caret row's painted bounds must lie inside the viewport.
+    editor.update(cx, |editor, cx| {
+        let restored_cell = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone()
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[59][1]
+            .clone();
+        let cell = restored_cell.read(cx);
+        assert_eq!(cell.display_text(), "beta 59", "restored cell text");
+        let range = cell.selected_range.clone();
+        assert_eq!(range, 2..4, "restored cell selection");
+        assert_eq!(
+            &cell.display_text()[range.start..range.end],
+            "ta",
+            "the restored selection must still cover `ta`"
+        );
+        let bounds = cell.last_bounds.expect("restored cell must be painted");
+        let (row_top, row_bottom) = restored_cell.read_with(cx, |block, _| {
+            let line_height = block.last_line_height;
+            let lines = block
+                .last_layout
+                .as_ref()
+                .expect("restored cell must have a layout");
+            let line = lines.first().expect("restored cell must have a line");
+            let offsets = shaped_row_offsets(line);
+            let row_index = (0..offsets.len().saturating_sub(1))
+                .find(|index| 2 <= offsets[index + 1])
+                .unwrap_or_else(|| offsets.len().saturating_sub(2));
+            let row_top = bounds.top() + line_height * row_index as f32;
+            (row_top, row_top + line_height)
+        });
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(row_top) >= f32::from(viewport.top()) - 1.0,
+            "restored caret row top {:?} must be inside viewport top {:?}",
+            row_top,
+            viewport.top()
+        );
+        assert!(
+            f32::from(row_bottom) <= f32::from(viewport.bottom()) + 1.0,
+            "restored caret row bottom {:?} must be inside viewport bottom {:?}",
+            row_bottom,
+            viewport.bottom()
+        );
+    });
+}
+
+#[gpui::test]
+async fn view_mode_round_trip_keeps_viewport_fixed_for_visible_table_cell_caret(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..60 {
+        lines.push(format!("intro paragraph {i}"));
+    }
+    lines.push("| Name | Value |".to_string());
+    lines.push("| --- | --- |".to_string());
+    lines.push("| alpha | beta |".to_string());
+    lines.push("| gamma | delta |".to_string());
+    let markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[1][1]
+            .clone();
+        assert_eq!(cell.read(cx).display_text(), "delta");
+        // Partial selection "el" inside "delta".
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 1..3;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Position the viewport so the caret cell's bottom sits about 10px above
+    // the viewport bottom: fully visible but within 20px of the edge.
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[1][1]
+            .clone();
+        let bounds = cell.read(cx).last_bounds.expect("cell painted");
+        let viewport = editor.scroll_handle.bounds();
+        let desired = editor.scroll_handle.offset().y
+            + (viewport.bottom() - gpui::px(10.0) - bounds.bottom());
+        editor.set_vertical_scroll_offset(desired, cx);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (offset_before, cell_top_before) = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[1][1]
+            .clone();
+        let bounds = cell.read(cx).last_bounds.expect("cell painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()),
+            "caret cell top {:?} must be inside viewport top {:?}",
+            bounds.top(),
+            viewport.top()
+        );
+        assert!(
+            f32::from(bounds.bottom()) <= f32::from(viewport.bottom()),
+            "caret cell bottom {:?} must be inside viewport bottom {:?}",
+            bounds.bottom(),
+            viewport.bottom()
+        );
+        (editor.scroll_handle.offset().y, bounds.top())
+    });
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(editor.read_with(cx, |editor, _| editor.view_mode), ViewMode::Source),
+        "the first toggle must switch to source mode"
+    );
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+    });
+    for _ in 0..10 {
+        redraw(cx);
+    }
+
+    // The already-visible caret row must not move the viewport.
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[1][1]
+            .clone();
+        let cell = cell.read(cx);
+        assert_eq!(cell.display_text(), "delta", "restored cell text");
+        let range = cell.selected_range.clone();
+        assert_eq!(range, 1..3, "restored cell selection");
+        assert_eq!(
+            &cell.display_text()[range.start..range.end],
+            "el",
+            "the restored selection must still cover `el`"
+        );
+        let offset_after = editor.scroll_handle.offset().y;
+        assert!(
+            (f32::from(offset_after) - f32::from(offset_before)).abs() <= 0.5,
+            "the scroll offset must not move when the caret row was already visible: \
+             before {:?}, after {:?}",
+            offset_before,
+            offset_after
+        );
+        let bounds = cell.last_bounds.expect("restored cell must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            (f32::from(bounds.top()) - f32::from(cell_top_before)).abs() <= 0.5,
+            "the painted caret cell top must not move when it was already visible: \
+             before {:?}, after {:?}",
+            cell_top_before,
+            bounds.top()
+        );
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()) - 1.0
+                && f32::from(bounds.bottom()) <= f32::from(viewport.bottom()) + 1.0,
+            "restored caret cell {:?} must stay inside viewport {:?}",
+            bounds,
+            viewport
+        );
+    });
+}
