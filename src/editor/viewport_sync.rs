@@ -126,13 +126,19 @@ fn wrapped_line_index_for_y(
 impl Editor {
     /// Whether the outgoing view is framing the caret, computed BEFORE a
     /// view-mode toggle swaps the roots (the outgoing tree is the only place
-    /// the caret's outgoing geometry exists). True when EITHER the caret's
-    /// focus row is inside the outgoing viewport, OR a strict ancestor
-    /// container of the caret (a table, callout, list item, or quote that
-    /// transitively owns it) intersects the viewport — the latter keeps a
-    /// caret parked far down a tall table whose top the viewport frames
-    /// eligible for the post-toggle reveal. A culled or never-painted caret
-    /// block contributes no row geometry, and the result feeds
+    /// the caret's outgoing geometry exists). True when ANY of:
+    /// 1. the caret's outgoing focus row *intersects* the outgoing viewport
+    ///    (any positive vertical overlap; a row clipped at an edge still
+    ///    frames, only a row entirely above or below the viewport does not),
+    /// 2. a strict ancestor container of the caret (a table, callout, list
+    ///    item, or quote that transitively owns it) intersects the viewport —
+    ///    the latter keeps a caret parked far down a tall table whose top the
+    ///    viewport frames eligible for the post-toggle reveal, or
+    /// 3. the outgoing edit target is a table cell (see
+    ///    `outgoing_edit_target_is_table_cell`).
+    /// A culled or never-painted caret block contributes no row geometry, and
+    /// a caret parked entirely outside the outgoing view in an unrelated block
+    /// leaves the preserved viewport anchor untouched. The result feeds
     /// `pending_caret_visibility_force` so the deferred pass only scrolls
     /// when the outgoing view actually framed the caret.
     pub(super) fn outgoing_view_frames_caret(&self, cx: &App) -> bool {
@@ -144,7 +150,7 @@ impl Editor {
         };
         let viewport = self.scroll_handle.bounds();
 
-        // Disjunct 1: the caret's focus row is inside the outgoing viewport.
+        // Disjunct 1: the caret's focus row intersects the outgoing viewport.
         // Compute the row exactly the way `apply_caret_visibility_check` does:
         // `last_bounds` + `last_layout` + hard-line ranges + wrapped-row index,
         // using the head offset implied by the block's selection. A culled or
@@ -170,7 +176,11 @@ impl Editor {
                     let row_index = wrapped_row_index_for_offset(line, offset_in_line);
                     let row_top = bounds.top() + line_top + line_height * row_index as f32;
                     let row_bottom = row_top + line_height;
-                    if row_top >= viewport.top() && row_bottom <= viewport.bottom() {
+                    // Any positive vertical overlap frames the row: a row
+                    // clipped at the viewport's top or bottom edge still
+                    // frames the caret, so the post-toggle reveal stays armed.
+                    // Only a row entirely above or below the viewport does not.
+                    if row_bottom > viewport.top() && row_top < viewport.bottom() {
                         return true;
                     }
                 }
