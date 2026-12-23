@@ -459,6 +459,14 @@ impl BlockKind {
     }
 
     /// Mirrors the document parser's HTML-block-start recognition.
+    ///
+    /// Recognizes HTML comments/declarations (`<!-- ... -->`, `<!DOCTYPE ...>`),
+    /// opening tags (`<div>`, `<div class="x">`, `<br/>`) and closing tags
+    /// (`</div>`, `</div> | text`). Tag names must start with an ASCII letter and
+    /// be followed by `>`, whitespace, or `/`; angle-bracket autolinks
+    /// (`<https://…>`, `<user@example.com>`) and numeric comparisons
+    /// (`<10 kg`) are not block starts. Lines indented by more than three spaces
+    /// are also rejected.
     pub fn is_html_block_start(line: &str) -> bool {
         let trimmed_end = line.trim_end();
         let leading_spaces = trimmed_end.bytes().take_while(|b| *b == b' ').count();
@@ -474,21 +482,19 @@ impl BlockKind {
         let Some(tagged) = rest.strip_prefix('<') else {
             return false;
         };
-        if tagged.starts_with('/') {
-            return false;
-        }
         if tagged.starts_with('!') {
             return true;
         }
 
-        let name_len = tagged
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-            .count();
-        if name_len == 0 {
+        let tagged = tagged.strip_prefix('/').unwrap_or(tagged);
+        if !matches!(tagged.chars().next(), Some(ch) if ch.is_ascii_alphabetic()) {
             return false;
         }
 
+        let name_len = 1 + tagged[1..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
         let suffix = &tagged[name_len..];
         matches!(suffix.chars().next(), Some('>' | ' ' | '\t' | '/'))
     }
