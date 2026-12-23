@@ -626,22 +626,64 @@ fn strip_table_indent(line: &str) -> Option<&str> {
     (indent <= 3).then_some(&line[indent..])
 }
 
-/// Splits a nonblank row with optional outer pipes, trimming cells and unescaping pipes/backslashes.
-/// Non-pipe text is accepted as one cell; delimiter context is checked by callers.
-fn split_table_cells(line: &str) -> Option<Vec<String>> {
-    let rest = strip_table_indent(line)?.trim_end();
+/// One table-row cell with byte spans into the ORIGINAL line passed to the
+/// parser (leading indent included). `start..end` is the raw segment between
+/// `|` delimiters (delimiters excluded); `content_start..content_end` is the
+/// whitespace-trimmed content span inside that segment (equal when the cell
+/// is empty); `text` is the unescaped, trimmed cell text.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct TableRowCell {
+    pub start: usize,
+    pub end: usize,
+    pub content_start: usize,
+    pub content_end: usize,
+    pub text: String,
+}
+
+/// Splits a nonblank row into [`TableRowCell`]s whose spans index into the
+/// original `line`. Rules mirror the historical cell scanner: at most three
+/// leading ASCII spaces, trailing whitespace trimmed, one optional leading
+/// and one optional trailing `|` stripped, then split on unescaped `|` where
+/// `\\` escapes `|` and `\\` (any other escaped char keeps its backslash).
+/// Whitespace-only/empty segments still produce cells so the cell count is
+/// preserved; callers apply their own `>= 2` filtering.
+fn table_row_cells_with_spans(line: &str) -> Option<Vec<TableRowCell>> {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let rest = rest.trim_end();
     if rest.is_empty() {
         return None;
     }
     // Outer pipes are optional (GFM): strip them when present so pipeless rows
     // like `Name | Score` split the same way as `| Name | Score |`.
-    let inner = rest.strip_prefix('|').unwrap_or(rest);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let inner_start = if rest.starts_with('|') {
+        indent + 1
+    } else {
+        indent
+    };
+    let inner_end = indent + rest.trim_end_matches('|').len();
+    // A line of only pipes (e.g. "|") has an empty interior slice; emit one
+    // empty cell so the cell count always matches `split_table_cells`.
     let mut cells = Vec::new();
+    let mut seg_start = inner_start;
+    let mut seg_end = inner_start;
     let mut current = String::new();
     let mut escaping = false;
+    let mut byte_pos = inner_start;
 
-    for ch in inner.chars() {
+    // Guard the degenerate empty interior (e.g. "|") where the optional
+    // leading pipe can push `inner_start` past `inner_end`.
+    let interior = if inner_start <= inner_end {
+        &line[inner_start..inner_end]
+    } else {
+        ""
+    };
+
+    for ch in interior.chars() {
         if escaping {
             match ch {
                 '|' | '\\' => current.push(ch),
@@ -651,24 +693,63 @@ fn split_table_cells(line: &str) -> Option<Vec<String>> {
                 }
             }
             escaping = false;
+            byte_pos += ch.len_utf8();
             continue;
         }
 
         match ch {
-            '\\' => escaping = true,
-            '|' => {
-                cells.push(current.trim().to_string());
-                current.clear();
+            '\\' => {
+                escaping = true;
+                byte_pos += ch.len_utf8();
             }
-            _ => current.push(ch),
+            '|' => {
+                cells.push(make_table_row_cell(line, seg_start, seg_end, &current));
+                current.clear();
+                seg_start = byte_pos + ch.len_utf8();
+                seg_end = seg_start;
+                byte_pos = seg_start;
+            }
+            _ => {
+                current.push(ch);
+                byte_pos += ch.len_utf8();
+                seg_end = byte_pos;
+            }
         }
     }
 
     if escaping {
         current.push('\\');
     }
-    cells.push(current.trim().to_string());
+    cells.push(make_table_row_cell(line, seg_start, seg_end, &current));
     Some(cells)
+}
+
+/// Builds a [`TableRowCell`] from the raw segment span and the unescaped text.
+fn make_table_row_cell(line: &str, start: usize, end: usize, text: &str) -> TableRowCell {
+    let raw = &line[start..end];
+    // Whitespace-only segments collapse to a zero-width span at the segment
+    // start; otherwise trim the surrounding whitespace off the raw slice.
+    let (content_start, content_end) = if raw.trim().is_empty() {
+        (start, start)
+    } else {
+        (
+            start + (raw.len() - raw.trim_start().len()),
+            end.saturating_sub(raw.len() - raw.trim_end().len()),
+        )
+    };
+    TableRowCell {
+        start,
+        end,
+        content_start,
+        content_end,
+        text: text.trim().to_string(),
+    }
+}
+
+/// Splits a nonblank row with optional outer pipes, trimming cells and unescaping pipes/backslashes.
+/// Non-pipe text is accepted as one cell; delimiter context is checked by callers.
+fn split_table_cells(line: &str) -> Option<Vec<String>> {
+    table_row_cells_with_spans(line).map(|cells| cells.into_iter().map(|cell| cell.text).collect())
 }
 
 /// Parses one delimiter cell, returning its alignment and dash count. The
@@ -957,7 +1038,7 @@ mod tests {
         TableColumnAlignment, TableColumnLayout, TableData, collect_pipeless_table_region,
         collect_root_table_candidate_region, collect_table_candidate_region,
         is_root_table_candidate_line, parse_root_table_region, parse_table_region,
-        serialize_table_markdown_lines,
+        serialize_table_markdown_lines, split_table_cells, table_row_cells_with_spans,
     };
     use crate::components::InlineTextTree;
 
@@ -1642,5 +1723,48 @@ mod tests {
         assert_close(widths[1], 0.7);
     }
 
+    #[test]
+    fn table_row_cells_with_spans_preserve_empty_cells_and_match_split_table_cells() {
+        // Empty cells are preserved and split_table_cells stays byte-identical.
+        assert_eq!(
+            split_table_cells("| |beta|"),
+            Some(vec![String::new(), "beta".to_string()])
+        );
+        let cells = table_row_cells_with_spans("| |beta|").expect("row should parse");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].content_start, cells[0].content_end);
+        assert!(cells[0].text.is_empty());
+        assert_eq!(&"| |beta|"[cells[1].content_start..cells[1].content_end], "beta");
+
+        // Same empty-cell behaviour without a space in the empty cell.
+        assert_eq!(
+            split_table_cells("||beta|"),
+            Some(vec![String::new(), "beta".to_string()])
+        );
+        let cells = table_row_cells_with_spans("||beta|").expect("row should parse");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].content_start, cells[0].content_end);
+        assert!(cells[0].text.is_empty());
+        assert_eq!(&"||beta|"[cells[1].content_start..cells[1].content_end], "beta");
+
+        // Spans index into the ORIGINAL line, including the leading indent.
+        let line = "  | alpha | beta |";
+        let cells = table_row_cells_with_spans(line).expect("row should parse");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(&line[cells[0].content_start..cells[0].content_end], "alpha");
+        assert_eq!(&line[cells[1].content_start..cells[1].content_end], "beta");
+
+        // Pre-existing behaviours still hold.
+        assert_eq!(
+            split_table_cells("Name | Score"),
+            Some(vec!["Name".to_string(), "Score".to_string()])
+        );
+        assert_eq!(split_table_cells("   "), None);
+        assert_eq!(split_table_cells("    | a | b |"), None);
+        assert_eq!(
+            split_table_cells(r"| a \| b | c |"),
+            Some(vec!["a | b".to_string(), "c".to_string()])
+        );
+    }
 }
 
