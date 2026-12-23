@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use gpui::*;
 
-use super::{Editor, SourceTargetMapping, ViewMode};
+use super::{Editor, HashMap, SourceTargetMapping, ViewMode};
 use crate::components::Block;
 
 /// A viewport position expressed in the coordinates both view modes share: the
@@ -338,27 +338,31 @@ impl Editor {
             return;
         };
 
-        // Scope guard: only scroll when the settled anchor points at the
-        // caret's own block, or at a block whose source span contains the
-        // caret's span (a cell inside the anchored table block). A view-mode
-        // switch anchored at the document head while the caret sits far below
-        // must not drag the viewport to the caret.
+        // Scope guard: only scroll when the settled anchor falls inside a
+        // source span belonging to the caret's own cell/block or to one of its
+        // enclosing containers (the table, callout, list item, or quote that
+        // transitively owns the caret). Deciding on a single endpoint entity id
+        // is not enough: `endpoint_for_source_offset` resolves the anchor to the
+        // *narrowest* mapping, and each table cell carries its own mapping, so an
+        // anchor on an earlier row of the same table resolves to a sibling cell
+        // whose span is disjoint from the caret cell's span. A view-mode switch
+        // anchored at the document head while the caret sits far below still
+        // must not drag the viewport to the caret: offset 0 belongs to the first
+        // block, which is neither the caret's span nor an ancestor of the caret.
         let (mappings, block_ranges) = self.build_source_target_mappings_with_block_ranges(cx);
-        let Some(endpoint) = self.endpoint_for_source_offset(anchor_offset, &mappings, cx) else {
-            return;
-        };
-        let scoped = if endpoint.entity_id == caret_entity_id {
-            true
-        } else if let (Some(endpoint_range), Some(caret_range)) = (
-            block_ranges.get(&endpoint.entity_id),
-            block_ranges.get(&caret_entity_id),
-        ) {
-            endpoint_range.start <= anchor_offset
-                && anchor_offset <= endpoint_range.end
-                && endpoint_range.start <= caret_range.start
-                && caret_range.end <= endpoint_range.end
+        let scope_spans =
+            self.caret_container_source_spans(caret_entity_id, &mappings, &block_ranges, cx);
+        let scoped = if scope_spans.is_empty() {
+            // No span information for the caret or any of its containers: fall
+            // back to the exact entity match.
+            self.endpoint_for_source_offset(anchor_offset, &mappings, cx)
+                .is_some_and(|endpoint| endpoint.entity_id == caret_entity_id)
         } else {
-            false
+            scope_spans.iter().any(|span| {
+                span.start < span.end
+                    && span.start <= anchor_offset
+                    && anchor_offset <= span.end
+            })
         };
         if !scoped {
             return;
@@ -411,6 +415,63 @@ impl Editor {
             return;
         }
         self.set_vertical_scroll_offset(clamped_y, cx);
+    }
+
+    /// Collects every source span that should count as "in scope" for the
+    /// caret: the caret's own span plus the spans of every container that
+    /// transitively owns it. Spans come from both the per-entity `block_ranges`
+    /// entry and any `SourceTargetMapping` for the entity, so nested cells (whose
+    /// own id may have no `block_ranges` entry) still contribute their cell span
+    /// as soon as an enclosing container resolves.
+    fn caret_container_source_spans(
+        &self,
+        caret_entity_id: EntityId,
+        mappings: &[SourceTargetMapping],
+        block_ranges: &HashMap<EntityId, Range<usize>>,
+        cx: &App,
+    ) -> Vec<Range<usize>> {
+        let mut scope_ids: Vec<EntityId> = vec![caret_entity_id];
+
+        // Ancestry walk: a container transitively owns the caret when its
+        // descendant chain reaches the caret entity. Record each such container
+        // on the way back up so the chain's parents are captured too.
+        fn walk(
+            block: &Entity<Block>,
+            caret_entity_id: EntityId,
+            cx: &App,
+            ancestor_ids: &mut Vec<EntityId>,
+        ) -> bool {
+            let block_id = block.entity_id();
+            let mut owns_caret = block_id == caret_entity_id;
+            let children = block.read(cx).children.clone();
+            for child in &children {
+                if walk(child, caret_entity_id, cx, ancestor_ids) {
+                    owns_caret = true;
+                }
+            }
+            if owns_caret {
+                ancestor_ids.push(block_id);
+            }
+            owns_caret
+        }
+
+        for root in self.document.root_blocks() {
+            walk(root, caret_entity_id, cx, &mut scope_ids);
+        }
+
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        for entity_id in &scope_ids {
+            if let Some(range) = block_ranges.get(entity_id) {
+                spans.push(range.clone());
+            }
+            for mapping in mappings
+                .iter()
+                .filter(|mapping| mapping.entity.entity_id() == *entity_id)
+            {
+                spans.push(mapping.full_source_range.clone());
+            }
+        }
+        spans
     }
 
     /// Scroll offset (negative, as `ScrollHandle` expects) that puts `anchor`'s
