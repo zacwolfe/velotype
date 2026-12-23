@@ -20717,3 +20717,300 @@ async fn view_mode_round_trip_keeps_viewport_fixed_for_visible_table_cell_caret(
         );
     });
 }
+
+
+
+
+
+
+#[gpui::test]
+async fn source_mode_leading_blank_lines_preserve_table_cell_selection_on_toggle(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    // Leading blank lines and noncanonical trailing padding: the source-mode
+    // selection lives in raw-source coordinates, but the rebuilt rendered tree
+    // serializes canonical Markdown where those bytes shift. The restore must
+    // translate the snapshot onto the canonical text before resolving it.
+    let markdown = "\n\n| Name | Value |\n| --- | --- |\n| alpha | beta  |".to_string();
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Source-first: toggle into Source mode, then make the raw source
+    // noncanonical (tight pipes plus trailing padding on the last row) so the
+    // snapshot coordinates genuinely differ from the canonical rebuild.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+        let source = editor.document.first_root().expect("source root").clone();
+        source.update(cx, |block, cx| {
+            let text = block.display_text().to_string();
+            let row_start = text.find("| alpha").expect("fixture must contain the row");
+            block.replace_text_in_visible_range(
+                row_start..text.len(),
+                "|alpha|beta  |",
+                None,
+                false,
+                cx,
+            );
+        });
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Select the partial substring `et` inside the last cell's raw text
+    // (`beta  `), reversed so the direction must survive the round trip too.
+    editor.update(cx, |editor, cx| {
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").clone();
+        let cell_start = raw.find("beta").expect("raw fixture must contain `beta`");
+        let et_start = cell_start + 1;
+        source.update(cx, |block, _cx| {
+            block.selected_range = et_start..et_start + 2;
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    // Source -> Rendered: the resolved rendered selection must map back to the
+    // identical substring of the canonical Markdown, with the reversed flag
+    // preserved.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let canonical = editor.document.markdown_text(cx);
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[0][1]
+            .clone();
+        let cell = cell.read(cx);
+        assert_eq!(cell.display_text(), "beta", "restored cell text");
+        let range = cell.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the partial selection must survive Source -> Rendered, got {range:?}"
+        );
+        assert_eq!(
+            &cell.display_text()[range.start..range.end],
+            "et",
+            "the resolved rendered selection must cover the identical substring of \
+             the canonical Markdown (range {range:?}, canonical {canonical:?})"
+        );
+        assert!(
+            cell.selection_reversed,
+            "the reversed direction must survive Source -> Rendered"
+        );
+    });
+
+    // Rendered -> Source: toggling back must select the same substring again.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the third toggle must switch back to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the partial selection must survive Rendered -> Source, got {range:?}"
+        );
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the restored source selection must again cover `et` (range {range:?})"
+        );
+        assert!(
+            source.selection_reversed,
+            "the reversed direction must survive the round trip"
+        );
+    });
+}
+
+#[gpui::test]
+async fn view_mode_toggle_reveals_caret_pushed_below_viewport_in_source_mode(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    // The link destination wraps across several source rows, so toggling to
+    // Source pushes the caret paragraph below the viewport even though the
+    // viewport anchor sits at the document head. The restored caret row must
+    // be revealed inside the visible viewport bounds.
+    let long_destination = "https://example.com/".to_string()
+        + &"segment/".repeat(24)
+        + &"a".repeat(40);
+    let markdown = format!(
+        "[velotype]({long_destination})\n\nThe caret paragraph sits below the wrapped link."
+    );
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Viewport at the document head; caret in the paragraph below the link.
+    editor.update(cx, |editor, cx| {
+        editor
+            .scroll_handle
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        let paragraph = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).display_text().starts_with("The caret paragraph"))
+            .expect("the caret paragraph root block must exist")
+            .clone();
+        let paragraph_id = paragraph.entity_id();
+        editor.focus_block(paragraph_id);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Precondition: in rendered mode the caret paragraph is fully visible at
+    // the document head.
+    let paragraph_bounds = editor.update(cx, |editor, cx| {
+        let paragraph = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).display_text().starts_with("The caret paragraph"))
+            .expect("the caret paragraph root block must exist")
+            .clone();
+        let bounds = paragraph
+            .read(cx)
+            .last_bounds
+            .expect("caret paragraph must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()) - 1.0
+                && f32::from(bounds.bottom()) <= f32::from(viewport.bottom()) + 1.0,
+            "caret paragraph {bounds:?} must be visible at the document head before \
+             the toggle (viewport {viewport:?})"
+        );
+        bounds
+    });
+
+    // Rendered -> Source: the wrapped link rows push the caret row down; the
+    // restore must reveal the caret row inside the viewport.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+        let source = editor.document.first_root().expect("source root").clone();
+        let bounds = source
+            .read(cx)
+            .active_range_or_cursor_bounds()
+            .expect("restored caret bounds in source mode");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()) - 1.0
+                && f32::from(bounds.bottom()) <= f32::from(viewport.bottom()) + 1.0,
+            "restored caret row {bounds:?} must lie inside the visible viewport \
+             {viewport:?} after the toggle (pre-toggle paragraph was {paragraph_bounds:?})"
+        );
+    });
+
+    // Control: with the caret row already fully visible in the target mode,
+    // toggling must leave the scroll offset unchanged. Park the caret on the
+    // link's first source row (visible at the document head in both modes).
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+    });
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    let offset_before = editor.update(cx, |editor, cx| {
+        let link = editor
+            .document
+            .root_blocks()
+            .first()
+            .expect("link root block")
+            .clone();
+        link.update(cx, |block, cx| block.move_to(0, cx));
+        editor.active_entity_id = Some(link.entity_id());
+        let bounds = link.read(cx).last_bounds.expect("link must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()) - 1.0
+                && f32::from(bounds.bottom()) <= f32::from(viewport.bottom()) + 1.0,
+            "link row {bounds:?} must be fully visible for the control case \
+             (viewport {viewport:?})"
+        );
+        editor.scroll_handle.offset().y
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the third toggle must switch back to source mode"
+        );
+        let offset_after = editor.scroll_handle.offset().y;
+        assert!(
+            (f32::from(offset_after) - f32::from(offset_before)).abs() <= 0.5,
+            "the scroll offset must not move when the caret row was already fully \
+             visible: before {offset_before:?}, after {offset_after:?}"
+        );
+        let source = editor.document.first_root().expect("source root").clone();
+        let bounds = source
+            .read(cx)
+            .active_range_or_cursor_bounds()
+            .expect("restored caret bounds in source mode");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()) - 1.0
+                && f32::from(bounds.bottom()) <= f32::from(viewport.bottom()) + 1.0,
+            "restored caret row {bounds:?} must stay inside the viewport {viewport:?}"
+        );
+    });
+}
