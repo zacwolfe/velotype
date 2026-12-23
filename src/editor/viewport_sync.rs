@@ -449,7 +449,26 @@ impl Editor {
                     owns_caret = true;
                 }
             }
-            if owns_caret {
+            let table_runtime = block.read(cx).table_runtime.clone();
+            if let Some(runtime) = table_runtime {
+                for cell in &runtime.header {
+                    if cell.entity_id() != block_id
+                        && walk(cell, caret_entity_id, cx, ancestor_ids)
+                    {
+                        owns_caret = true;
+                    }
+                }
+                for row in &runtime.rows {
+                    for cell in row {
+                        if cell.entity_id() != block_id
+                            && walk(cell, caret_entity_id, cx, ancestor_ids)
+                        {
+                            owns_caret = true;
+                        }
+                    }
+                }
+            }
+            if owns_caret && !ancestor_ids.contains(&block_id) {
                 ancestor_ids.push(block_id);
             }
             owns_caret
