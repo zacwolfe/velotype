@@ -346,11 +346,21 @@ impl Editor {
                     Self::line_end_exclusive(canonical, &canonical_lines, pair.1)
                         - canonical_line_start;
                 let local = offset.saturating_sub(original_line_start);
-                let scaled = if original_line_len == 0 {
-                    0
-                } else {
-                    local * canonical_line_len / original_line_len
-                };
+                let original_line =
+                    &original[original_line_start..original_line_start + original_line_len];
+                let canonical_line = &canonical
+                    [canonical_line_start..canonical_line_start + canonical_line_len];
+                // For matched table rows, map through cell content spans so
+                // padding changes cannot shift the selection off its bytes;
+                // otherwise fall back to proportional scaling.
+                let mapped = Self::map_within_aligned_line(original_line, canonical_line, local);
+                let scaled = mapped.unwrap_or_else(|| {
+                    if original_line_len == 0 {
+                        0
+                    } else {
+                        local * canonical_line_len / original_line_len
+                    }
+                });
                 let mut candidate = canonical_line_start + scaled.min(canonical_line_len);
                 while candidate > canonical_line_start && !canonical.is_char_boundary(candidate) {
                     candidate -= 1;
@@ -387,6 +397,128 @@ impl Editor {
             range,
             reversed: snapshot.reversed,
         }
+    }
+
+    /// Maps a within-line offset from `original_line` onto `canonical_line`
+    /// when both are the same table row (same detection as
+    /// [`Self::canonical_alignment_key`]). Returns `None` when either line is
+    /// not a table row or the paired cells' trimmed contents disagree (e.g.
+    /// escaped-pipe ambiguity), so the caller can fall back to proportional
+    /// scaling.
+    ///
+    /// Offsets inside a cell's trimmed content map to the same within-content
+    /// offset of the canonical cell; offsets in padding or on a `|` delimiter
+    /// snap to the nearest canonical cell content edge so a caret never lands
+    /// on padding-only whitespace when the cell has content. Out-of-range cell
+    /// indices clamp to the canonical line end. The result is clamped to a
+    /// UTF-8 char boundary.
+    fn map_within_aligned_line(
+        original_line: &str,
+        canonical_line: &str,
+        local_offset: usize,
+    ) -> Option<usize> {
+        fn is_table_row(line: &str) -> bool {
+            let trimmed = line.trim();
+            trimmed.len() > 1 && trimmed.starts_with('|') && trimmed.ends_with('|')
+        }
+        if !is_table_row(original_line) || !is_table_row(canonical_line) {
+            return None;
+        }
+
+        // One cell per `|`-separated segment: its full byte span within the
+        // line plus the span of its whitespace-trimmed content.
+        struct Cell {
+            start: usize,
+            end: usize,
+            content_start: usize,
+            content_end: usize,
+        }
+        fn cells(line: &str) -> Vec<Cell> {
+            let mut cells = Vec::new();
+            let mut start = 0usize;
+            for (idx, byte) in line.bytes().enumerate() {
+                if byte == b'|' {
+                    let seg = &line[start..idx];
+                    let trimmed = seg.trim();
+                    let lead = seg.len() - seg.trim_start().len();
+                    let content_start = start + lead;
+                    cells.push(Cell {
+                        start,
+                        end: idx,
+                        content_start,
+                        content_end: content_start + trimmed.len(),
+                    });
+                    start = idx + 1;
+                }
+            }
+            cells
+        }
+
+        let original_cells = cells(original_line);
+        let canonical_cells = cells(canonical_line);
+        if original_cells.len() != canonical_cells.len() {
+            return None;
+        }
+        // Guard: paired cells must agree on trimmed content (the alignment key
+        // already implies this, but escaped pipes could still diverge).
+        for (o, c) in original_cells.iter().zip(canonical_cells.iter()) {
+            if &original_line[o.content_start..o.content_end]
+                != &canonical_line[c.content_start..c.content_end]
+            {
+                return None;
+            }
+        }
+
+        // Locate the cell containing the offset (delimiter bytes belong to the
+        // cell that ends at them).
+        let cell_index = original_cells
+            .iter()
+            .position(|cell| local_offset <= cell.end)
+            .unwrap_or(original_cells.len());
+        if cell_index >= canonical_cells.len() {
+            // Out of range: clamp to the canonical line end.
+            let mut candidate = canonical_line.len();
+            while candidate > 0 && !canonical_line.is_char_boundary(candidate) {
+                candidate -= 1;
+            }
+            return Some(candidate);
+        }
+
+        let cell = &original_cells[cell_index];
+        let canonical_cell = &canonical_cells[cell_index];
+        let mapped = if local_offset >= cell.content_start && local_offset <= cell.content_end {
+            // Inside the trimmed content: keep the within-content offset.
+            let candidate =
+                canonical_cell.content_start + (local_offset - cell.content_start);
+            candidate.min(canonical_cell.content_end)
+        } else if local_offset < cell.content_start {
+            // Leading padding or the opening delimiter: snap to the start of
+            // this cell's content (or the next cell's content if empty).
+            if canonical_cell.content_end > canonical_cell.content_start {
+                canonical_cell.content_start
+            } else if cell_index + 1 < canonical_cells.len() {
+                canonical_cells[cell_index + 1].content_start
+            } else {
+                canonical_cell.content_start
+            }
+        } else {
+            // Trailing padding or the closing delimiter: snap to the end of
+            // this cell's content (or the preceding cell's content if empty).
+            if canonical_cell.content_end > canonical_cell.content_start {
+                canonical_cell.content_end
+            } else if cell_index > 0 {
+                canonical_cells[cell_index - 1].content_end
+            } else {
+                canonical_cell.content_end
+            }
+        };
+
+        // Clamp to a UTF-8 char boundary at or before the candidate.
+        let mut candidate = mapped;
+        while candidate > 0 && !canonical_line.is_char_boundary(candidate) {
+            candidate -= 1;
+        }
+        Some(candidate)
     }
 
     /// Returns the exclusive end (next line start or text length) of line
