@@ -1251,6 +1251,98 @@ mod snapshot_translation_tests {
         assert!(reversed.range.end <= cell_end);
     }
 
+    /// Rows with an empty trailing cell (`|alpha||`, where the parser strips
+    /// at most one optional closing pipe) must key identically to their
+    /// padded canonical spellings, while a single-cell line keeps its own key.
+    #[test]
+    fn keys_rows_with_empty_trailing_cell_identically() {
+        assert_eq!(Editor::canonical_alignment_key("|alpha||"), "alpha|");
+        assert_eq!(
+            Editor::canonical_alignment_key("|alpha||"),
+            Editor::canonical_alignment_key("| alpha |  |")
+        );
+        assert_eq!(
+            Editor::canonical_alignment_key("|alpha||"),
+            Editor::canonical_alignment_key("| alpha ||")
+        );
+
+        // A single-cell line is NOT a table row for alignment purposes: the
+        // cell-joined path requires at least two cells (mirroring
+        // `table_row_column_count`), so `|alpha|` falls through to the generic
+        // whitespace path and keeps its own key, distinct from the
+        // trailing-empty-cell table key `"alpha|"`.
+        assert_eq!(Editor::canonical_alignment_key("|alpha|"), "|alpha|");
+        assert_ne!(
+            Editor::canonical_alignment_key("|alpha|"),
+            Editor::canonical_alignment_key("|alpha||")
+        );
+    }
+
+    /// An empty trailing cell still translates to the same in-cell substring
+    /// in the canonical row, in both directions, and an offset on the raw row's
+    /// trailing double pipe never lands inside the cell content or past the
+    /// canonical line end.
+    #[test]
+    fn translates_row_with_empty_trailing_cell_to_same_cell_substring() {
+        let original = "\n\n| Name | Value |\n| --- | --- |\n| alpha ||";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha |  |";
+        // "ph" inside "alpha" on the last raw line.
+        let raw_start = original.find("alpha").unwrap() + 2;
+        let raw_end = raw_start + 2;
+
+        // Forward direction.
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "ph");
+        assert!(!result.reversed);
+
+        // Reversed direction is preserved.
+        let result_rev = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result_rev.range.clone()], "ph");
+        assert!(result_rev.reversed);
+
+        // Both translated ranges lie strictly inside the canonical "alpha"
+        // cell content.
+        let cell_start = canonical.rfind("alpha").unwrap();
+        let cell_end = cell_start + "alpha".len();
+        assert!(result.range.start >= cell_start);
+        assert!(result.range.end <= cell_end);
+        assert!(result_rev.range.start >= cell_start);
+        assert!(result_rev.range.end <= cell_end);
+
+        // An offset on the raw row's trailing double pipe maps to a position
+        // at or before the canonical line end, never into the "alpha" content
+        // and never past the canonical line end.
+        let canonical_line_end = canonical[cell_start..]
+            .find('\n')
+            .map(|offset| cell_start + offset)
+            .unwrap_or(canonical.len());
+        // Offsets on the raw row's trailing double pipe (the separator pipe,
+        // the final pipe, and the line end).
+        let alpha_end = original.find("alpha").unwrap() + "alpha".len();
+        for raw_offset in [alpha_end + 1, original.len() - 1, original.len()] {
+            let caret = Editor::translate_snapshot_to_canonical_coordinates(
+                &snapshot(raw_offset..raw_offset, false),
+                original,
+                canonical,
+            );
+            assert!(caret.range.start <= canonical_line_end);
+            assert!(caret.range.end <= canonical_line_end);
+            // Never strictly inside the canonical "alpha" cell content.
+            assert!(
+                caret.range.start <= cell_start || caret.range.start >= cell_end,
+                "offset {raw_offset} landed inside the alpha cell content"
+            );
+        }
+    }
+
     /// A caret on a trailing newline / empty trailing line dropped by
     /// canonicalization maps to the canonical document end, not the start of
     /// the last canonical line.
