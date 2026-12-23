@@ -282,7 +282,8 @@ impl Editor {
         // Running it here (one frame after the restore settled) means it reads
         // post-restore, post-layout `last_bounds`.
         if let Some(anchor_offset) = self.pending_caret_visibility_anchor_offset.take() {
-            self.apply_caret_visibility_check(anchor_offset, cx);
+            let force = std::mem::take(&mut self.pending_caret_visibility_force);
+            self.apply_caret_visibility_check(anchor_offset, force, cx);
         }
 
         let Some(anchor) = self.pending_viewport_restore else {
@@ -333,82 +334,120 @@ impl Editor {
     /// the anchored table block); an anchor at an unrelated distant block
     /// leaves the viewport alone. Retries while the caret row has not painted
     /// yet are bounded by the shared scroll-recheck budget.
-    fn apply_caret_visibility_check(&mut self, anchor_offset: usize, cx: &mut Context<Self>) {
+    fn apply_caret_visibility_check(
+        &mut self,
+        anchor_offset: usize,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(caret_entity_id) = self.current_edit_target_entity_id_from_state(cx) else {
+            return;
+        };
+        let Some(caret_entity) = self.focusable_entity_by_id(caret_entity_id) else {
             return;
         };
 
         // Scope guard: only scroll when the settled anchor falls inside a
         // source span belonging to the caret's own cell/block or to one of its
         // enclosing containers (the table, callout, list item, or quote that
-        // transitively owns the caret). Deciding on a single endpoint entity id
-        // is not enough: `endpoint_for_source_offset` resolves the anchor to the
-        // *narrowest* mapping, and each table cell carries its own mapping, so an
-        // anchor on an earlier row of the same table resolves to a sibling cell
-        // whose span is disjoint from the caret cell's span. A view-mode switch
-        // anchored at the document head while the caret sits far below still
-        // must not drag the viewport to the caret: offset 0 belongs to the first
-        // block, which is neither the caret's span nor an ancestor of the caret.
+        // transitively owns the caret), or when the switch explicitly asked to
+        // reveal the caret. Document-wide spans carry no locality information so
+        // they must not widen the scope (source mode is a single block covering
+        // the whole document).
+        let source_len = self.current_document_source(cx).len();
         let (mappings, block_ranges) = self.build_source_target_mappings_with_block_ranges(cx);
-        let scope_spans =
-            self.caret_container_source_spans(caret_entity_id, &mappings, &block_ranges, cx);
-        let scoped = if scope_spans.is_empty() {
-            // No span information for the caret or any of its containers: fall
-            // back to the exact entity match.
-            self.endpoint_for_source_offset(anchor_offset, &mappings, cx)
-                .is_some_and(|endpoint| endpoint.entity_id == caret_entity_id)
-        } else {
-            scope_spans.iter().any(|span| {
-                span.start < span.end
-                    && span.start <= anchor_offset
-                    && anchor_offset <= span.end
-            })
-        };
+        let local_spans: Vec<Range<usize>> = self
+            .caret_container_source_spans(caret_entity_id, &mappings, &block_ranges, cx)
+            .into_iter()
+            // A span covering the whole document (the source-mode block) carries no
+            // locality information, so it must not widen the scope.
+            .filter(|span| !(span.start == 0 && span.end >= source_len))
+            .collect();
+        let scoped = force
+            || caret_entity.read(cx).is_table_cell()
+            || if local_spans.is_empty() {
+                self.endpoint_for_source_offset(anchor_offset, &mappings, cx)
+                    .is_some_and(|endpoint| {
+                        let endpoint_span = block_ranges
+                            .get(&endpoint.entity_id)
+                            .cloned()
+                            .or_else(|| {
+                                mappings
+                                    .iter()
+                                    .find(|mapping| {
+                                        mapping.entity.entity_id() == endpoint.entity_id
+                                    })
+                                    .map(|mapping| mapping.full_source_range.clone())
+                            });
+                        endpoint.entity_id == caret_entity_id
+                            && endpoint_span.is_some_and(|span| {
+                                !(span.start == 0 && span.end >= source_len)
+                            })
+                    })
+            } else {
+                local_spans.iter().any(|span| {
+                    span.start < span.end
+                        && span.start <= anchor_offset
+                        && anchor_offset <= span.end
+                })
+            };
         if !scoped {
             return;
         }
 
-        let Some(caret_entity) = self.focusable_entity_by_id(caret_entity_id) else {
-            return;
+        let row_geometry = {
+            let block = caret_entity.read(cx);
+            block.last_bounds.and_then(|bounds| {
+                let lines = block.last_layout.as_ref()?;
+                let text = block.display_text();
+                let ranges = hard_line_ranges(&text);
+                let selected = block.selected_range.clone();
+                let head = if block.selection_reversed {
+                    selected.start
+                } else {
+                    selected.end
+                };
+                let line_index = line_index_for_offset(&ranges, head);
+                let line_height = block.last_line_height;
+                let line_top = wrapped_line_top(lines, line_height, line_index);
+                let line_height_total = lines
+                    .get(line_index)
+                    .map(|line| line.size(line_height).height)
+                    .unwrap_or(line_height);
+                let row_top = bounds.top() + line_top;
+                let row_bottom = row_top + line_height_total;
+                Some((row_top, row_bottom, line_height_total))
+            })
         };
-        let Some(bounds) = caret_entity.read(cx).last_bounds else {
-            // The row has not painted yet. Retry once the next frame measures
-            // it, bounded by the shared scroll-recheck budget; when the budget
-            // is spent, give up rather than loop.
+        let Some((row_top, row_bottom, line_height_total)) = row_geometry else {
+            // The caret row has not painted yet. Retry once the next frame
+            // measures it, bounded by the shared scroll-recheck budget; when the
+            // budget is spent, give up rather than loop.
             if self.consume_scroll_recheck_attempt() {
                 self.pending_caret_visibility_anchor_offset = Some(anchor_offset);
+                self.pending_caret_visibility_force = force;
                 self.schedule_scroll_recheck(cx);
             }
             return;
         };
 
         let viewport = self.scroll_handle.bounds();
-        let current_y = self.scroll_handle.offset().y;
-
-        // Row-size guard: a block taller than the viewport carries no row-level
-        // information in its bounds -- in source mode the whole document is one
-        // block -- so there is no caret row to reveal. Scrolling on such bounds
-        // would drag the viewport across the entire document and destroy the
-        // anchor the restore just converged on.
-        if bounds.size.height > viewport.size.height {
+        // Degenerate guard: a single visual line taller than the viewport
+        // carries no useful row information to reveal.
+        if line_height_total > viewport.size.height {
             return;
         }
 
-        // Single minimal delta: bring the row just inside the viewport with a
-        // small margin, never align it to the viewport top.
-        let margin = px(20.0);
-        let top_limit = viewport.top() + margin;
-        let bottom_limit = viewport.bottom() - margin;
-
-        let desired_y = if bounds.top() < top_limit {
-            current_y + (top_limit - bounds.top())
-        } else if bounds.bottom() > bottom_limit {
-            current_y - (bounds.bottom() - bottom_limit)
-        } else {
-            // Fully inside the viewport: nothing to do.
+        let current_y = self.scroll_handle.offset().y;
+        if row_top >= viewport.top() && row_bottom <= viewport.bottom() {
+            // Already visible: leave the restored anchor untouched.
             return;
+        }
+        let desired_y = if row_top < viewport.top() {
+            current_y + (viewport.top() - row_top)
+        } else {
+            current_y - (row_bottom - viewport.bottom())
         };
-
         let max_offset_y = self.scroll_handle.max_offset().y.max(px(0.0));
         let clamped_y = desired_y.min(px(0.0)).max(-max_offset_y);
         if (f32::from(clamped_y) - f32::from(current_y)).abs() <= 0.5 {
