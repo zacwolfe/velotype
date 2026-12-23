@@ -21118,6 +21118,269 @@ async fn source_mode_leading_blank_lines_preserve_table_cell_selection_on_toggle
 }
 
 #[gpui::test]
+async fn view_mode_toggle_trailing_newline_keeps_caret_at_canonical_end_on_toggle(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    // Gate-2 end-to-end regression: pressing Enter at EOF in Source mode
+    // appends a trailing newline to the raw source, but the canonical Markdown
+    // rebuild drops it. The snapshot restore must translate the caret onto the
+    // canonical document end (the end of the last paragraph), never onto
+    // offset 0 / the start of the last line.
+    let (editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, "alpha\n\nbeta".to_string(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Source-first: toggle into Source mode so the source root exists.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+        let source = editor.document.first_root().expect("source root").clone();
+        editor.active_entity_id = Some(source.entity_id());
+    });
+
+    // (a) Enter at EOF: park the caret at the end of the raw source text and
+    // insert the newline through the block's own Enter path.
+    let raw_before =
+        editor.read_with(cx, |editor, cx| editor.document.raw_source_text(cx));
+    editor.update_in(cx, |editor, window, cx| {
+        let source = editor.document.first_root().expect("source root").clone();
+        editor.focus_block(source.entity_id());
+        source.update(cx, |block, block_cx| {
+            let len = block.display_text().len();
+            block.selected_range = len..len;
+            block.selection_reversed = false;
+            block.on_newline(&Newline, window, block_cx);
+        });
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        let raw = editor.document.raw_source_text(cx);
+        assert!(
+            raw.ends_with('\n'),
+            "Enter at EOF must append a trailing newline to the raw source, got {raw:?}"
+        );
+        assert_eq!(
+            raw, raw_before.clone() + "\n",
+            "the raw source must be exactly the previous text plus one newline"
+        );
+    });
+
+    // Source -> Rendered: the restored caret must sit at the canonical
+    // document end, i.e. the end of the last paragraph's text.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let canonical = editor.document.markdown_text(cx);
+        assert!(
+            !canonical.ends_with('\n'),
+            "the canonical Markdown must not carry a trailing blank line, got {canonical:?}"
+        );
+        let focused_id = editor
+            .active_entity_id
+            .expect("the toggle must restore an active entity");
+        let block = editor
+            .focusable_entity_by_id(focused_id)
+            .expect("the restored active entity must resolve to a block");
+        let block = block.read(cx);
+        let range = block.selected_range.clone();
+        assert!(
+            range.is_empty(),
+            "the restored caret must be collapsed, got {range:?}"
+        );
+        assert_eq!(
+            range.start, block.display_text().len(),
+            "the restored caret must sit at the end of the focused block's text \
+             (range {range:?}, text {:?}, canonical {canonical:?})",
+            block.display_text()
+        );
+        assert_ne!(
+            range.start, 0,
+            "the restored caret must never land at offset 0 / the start of the last line"
+        );
+    });
+
+    // Rendered -> Source: toggling back must keep the caret at the document
+    // end of the raw source (the end of the text, past the trailing newline).
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the third toggle must switch back to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            range.is_empty(),
+            "the restored caret must stay collapsed, got {range:?}"
+        );
+        assert!(
+            range.start == raw.len() || range.start + 1 == raw.len(),
+            "the restored caret must sit at the document end of the raw source \
+             (range {range:?}, raw {raw:?}): either at the very end or on the \
+             line before the trailing newline"
+        );
+    });
+
+    // (b) Non-empty tail selection: starting again from Source mode, select
+    // from inside the last line's content through the end of the raw source.
+    let tail_start = editor.read_with(cx, |editor, cx| {
+        let raw = editor.document.raw_source_text(cx);
+        let beta = raw.rfind("beta").expect("fixture must contain the last paragraph");
+        beta + 2 // the `ta` bytes of `beta`
+    });
+    editor.update(cx, |editor, cx| {
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").clone();
+        editor.focus_block(source.entity_id());
+        source.update(cx, |block, _cx| {
+            block.selected_range = tail_start..raw.len();
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Source -> Rendered with `selection_reversed = false`: the restored
+    // selection must cover exactly the tail substring with its end at the
+    // last block's text end.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let canonical = editor.document.markdown_text(cx);
+        let focused_id = editor
+            .active_entity_id
+            .expect("the toggle must restore an active entity");
+        let block = editor
+            .focusable_entity_by_id(focused_id)
+            .expect("the restored active entity must resolve to a block");
+        let block = block.read(cx);
+        let range = block.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the tail selection must survive Source -> Rendered, got {range:?}"
+        );
+        assert_eq!(
+            &block.display_text()[range.clone()],
+            "ta",
+            "the restored rendered selection must cover exactly the tail substring \
+             (range {range:?}, canonical {canonical:?})"
+        );
+        assert_eq!(
+            range.end, block.display_text().len(),
+            "the selection end must sit at the last block's text end \
+             (range {range:?}, text {:?})",
+            block.display_text()
+        );
+        assert!(
+            !block.selection_reversed,
+            "the forward direction must be preserved for selection_reversed = false"
+        );
+        assert!(
+            range.start < range.end,
+            "the endpoints must not swap for the forward direction, got {range:?}"
+        );
+    });
+
+    // Toggle back to Source, re-select the same tail range in the reversed
+    // direction, and toggle to Rendered again: the direction must survive and
+    // the endpoints must not swap.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the third toggle must switch back to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let beta = raw.rfind("beta").expect("fixture must contain the last paragraph");
+        let source = editor.document.first_root().expect("source root").clone();
+        editor.focus_block(source.entity_id());
+        source.update(cx, |block, _cx| {
+            block.selected_range = (beta + 2)..raw.len();
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the fourth toggle must switch back to rendered mode"
+        );
+        let canonical = editor.document.markdown_text(cx);
+        let focused_id = editor
+            .active_entity_id
+            .expect("the toggle must restore an active entity");
+        let block = editor
+            .focusable_entity_by_id(focused_id)
+            .expect("the restored active entity must resolve to a block");
+        let block = block.read(cx);
+        let range = block.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the reversed tail selection must survive Source -> Rendered, got {range:?}"
+        );
+        assert_eq!(
+            &block.display_text()[range.clone()],
+            "ta",
+            "the reversed selection must still cover exactly the tail substring \
+             (range {range:?}, canonical {canonical:?})"
+        );
+        assert_eq!(
+            range.end, block.display_text().len(),
+            "the selection end must still sit at the last block's text end \
+             (range {range:?})"
+        );
+        assert!(
+            block.selection_reversed,
+            "the reversed direction must be preserved for selection_reversed = true"
+        );
+        assert!(
+            range.start < range.end,
+            "the endpoints must not swap for the reversed direction, got {range:?}"
+        );
+    });
+}
+
+#[gpui::test]
 async fn view_mode_toggle_reveals_caret_pushed_below_viewport_in_source_mode(
     cx: &mut TestAppContext,
 ) {
