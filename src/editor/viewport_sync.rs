@@ -276,6 +276,23 @@ impl Editor {
         framed
     }
 
+    /// Whether the outgoing edit target is a native table cell, computed
+    /// BEFORE a view-mode toggle swaps the roots (the outgoing tree is the
+    /// only place the target's identity exists). A table cell is a small
+    /// atomic framed region: its selection must stay visible across the
+    /// toggle even when the cell (and its table) were scrolled completely
+    /// out of the outgoing viewport, so this disjunct feeds
+    /// `pending_caret_visibility_force` alongside the outgoing framing check.
+    pub(super) fn outgoing_edit_target_is_table_cell(&self, cx: &App) -> bool {
+        let Some(caret_entity_id) = self.current_edit_target_entity_id_from_state(cx) else {
+            return false;
+        };
+        let Some(caret_entity) = self.focusable_entity_by_id(caret_entity_id) else {
+            return false;
+        };
+        caret_entity.read(cx).is_table_cell()
+    }
+
     /// Whether `entity_id`'s row (or block, when not windowed) painted in the
     /// previous frame, and so whether its cached `last_bounds` reflect the
     /// current scroll offset.

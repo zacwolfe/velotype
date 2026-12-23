@@ -356,13 +356,18 @@ impl Editor {
         // block carries no usable `last_bounds`, and the relayout replaces every
         // block anyway, so bounds from the old mode say nothing about where the
         // restored caret will land. Gate the reveal on the OUTGOING view's
-        // framing of the caret: the outgoing tree is the only place the caret's
-        // outgoing geometry exists, so compute it before the roots swap. The
-        // deferred pass then only scrolls when the outgoing view actually framed
-        // the caret (its focus row, or an enclosing container, inside the
-        // viewport); a caret parked in an unrelated off-screen block leaves the
-        // preserved viewport anchor untouched.
-        self.pending_caret_visibility_force = self.outgoing_view_frames_caret(cx);
+        // framing of the caret OR on the outgoing edit target being an atomic
+        // table cell: the outgoing tree is the only place the caret's outgoing
+        // geometry and identity exist, so compute both before the roots swap.
+        // The deferred pass scrolls when the outgoing view actually framed the
+        // caret (its focus row, or an enclosing container, inside the viewport),
+        // or when the outgoing edit target was an atomic table cell — a small
+        // framed region whose selection must stay visible across the toggle,
+        // even if it was scrolled completely out of view. A paragraph caret
+        // parked in an unrelated off-screen block still leaves the preserved
+        // viewport anchor untouched.
+        self.pending_caret_visibility_force =
+            self.outgoing_view_frames_caret(cx) || self.outgoing_edit_target_is_table_cell(cx);
         self.clear_cross_block_selection(cx);
         self.rendered_select_all_cycle = None;
         match self.view_mode {
