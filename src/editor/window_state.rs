@@ -355,14 +355,14 @@ impl Editor {
         // source offsets instead of stale pixel bounds: a culled or never-painted
         // block carries no usable `last_bounds`, and the relayout replaces every
         // block anyway, so bounds from the old mode say nothing about where the
-        // restored caret will land. The reveal is queued unconditionally for
-        // every target kind and direction: the deferred pass resolves the
-        // restored focus endpoint's row in the active mode (rendered blocks and
-        // table cells alike) and only scrolls when that row is clipped by the
-        // viewport, so an already-visible caret stays a no-op while a caret the
-        // new mode pushed off screen (e.g. wrapped source rows) is revealed
-        // regardless of where the preserved viewport anchor sits.
-        self.pending_caret_visibility_force = true;
+        // restored caret will land. Gate the reveal on the OUTGOING view's
+        // framing of the caret: the outgoing tree is the only place the caret's
+        // outgoing geometry exists, so compute it before the roots swap. The
+        // deferred pass then only scrolls when the outgoing view actually framed
+        // the caret (its focus row, or an enclosing container, inside the
+        // viewport); a caret parked in an unrelated off-screen block leaves the
+        // preserved viewport anchor untouched.
+        self.pending_caret_visibility_force = self.outgoing_view_frames_caret(cx);
         self.clear_cross_block_selection(cx);
         self.rendered_select_all_cycle = None;
         match self.view_mode {

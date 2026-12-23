@@ -124,6 +124,158 @@ fn wrapped_line_index_for_y(
 }
 
 impl Editor {
+    /// Whether the outgoing view is framing the caret, computed BEFORE a
+    /// view-mode toggle swaps the roots (the outgoing tree is the only place
+    /// the caret's outgoing geometry exists). True when EITHER the caret's
+    /// focus row is inside the outgoing viewport, OR a strict ancestor
+    /// container of the caret (a table, callout, list item, or quote that
+    /// transitively owns it) intersects the viewport — the latter keeps a
+    /// caret parked far down a tall table whose top the viewport frames
+    /// eligible for the post-toggle reveal. A culled or never-painted caret
+    /// block contributes no row geometry, and the result feeds
+    /// `pending_caret_visibility_force` so the deferred pass only scrolls
+    /// when the outgoing view actually framed the caret.
+    pub(super) fn outgoing_view_frames_caret(&self, cx: &App) -> bool {
+        let Some(caret_entity_id) = self.current_edit_target_entity_id_from_state(cx) else {
+            return false;
+        };
+        let Some(caret_entity) = self.focusable_entity_by_id(caret_entity_id) else {
+            return false;
+        };
+        let viewport = self.scroll_handle.bounds();
+
+        // Disjunct 1: the caret's focus row is inside the outgoing viewport.
+        // Compute the row exactly the way `apply_caret_visibility_check` does:
+        // `last_bounds` + `last_layout` + hard-line ranges + wrapped-row index,
+        // using the head offset implied by the block's selection. A culled or
+        // never-painted block carries no `last_bounds`/`last_layout`, so this
+        // disjunct is false.
+        {
+            let block = caret_entity.read(cx);
+            if let (Some(bounds), Some(lines)) = (block.last_bounds, block.last_layout.as_ref()) {
+                let text = block.display_text();
+                let ranges = hard_line_ranges(&text);
+                let selected = block.selected_range.clone();
+                let head = if block.selection_reversed {
+                    selected.start
+                } else {
+                    selected.end
+                };
+                let line_index = line_index_for_offset(&ranges, head);
+                if let Some(line) = lines.get(line_index) {
+                    let line_height = block.last_line_height;
+                    let line_top = wrapped_line_top(lines, line_height, line_index);
+                    let line_start = ranges.get(line_index).map(|range| range.start).unwrap_or(0);
+                    let offset_in_line = head.saturating_sub(line_start).min(line.len());
+                    let row_index = wrapped_row_index_for_offset(line, offset_in_line);
+                    let row_top = bounds.top() + line_top + line_height * row_index as f32;
+                    let row_bottom = row_top + line_height;
+                    if row_top >= viewport.top() && row_bottom <= viewport.bottom() {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Disjunct 2: a strict ancestor container of the caret intersects the
+        // viewport. Walk the same chain `caret_container_source_spans` uses
+        // (children plus table-runtime header/rows), excluding the caret entity
+        // itself, and test each owning container's painted bounds.
+        fn any_painted_descendant_in_view(
+            block: &Block,
+            caret_entity_id: EntityId,
+            cx: &App,
+            viewport: &Bounds<Pixels>,
+        ) -> bool {
+            if let Some(bounds) = block.last_bounds {
+                if bounds.intersects(viewport) {
+                    return true;
+                }
+            }
+            for child in &block.children.clone() {
+                if child.entity_id() != caret_entity_id
+                    && any_painted_descendant_in_view(&child.read(cx), caret_entity_id, cx, viewport)
+                {
+                    return true;
+                }
+            }
+            if let Some(runtime) = block.table_runtime.clone() {
+                for cell in runtime.header.iter().chain(runtime.rows.iter().flatten()) {
+                    if cell.entity_id() != caret_entity_id
+                        && any_painted_descendant_in_view(
+                            &cell.read(cx),
+                            caret_entity_id,
+                            cx,
+                            viewport,
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        fn walk(
+            block: &Entity<Block>,
+            caret_entity_id: EntityId,
+            cx: &App,
+            framed: &mut bool,
+            viewport: Bounds<Pixels>,
+        ) -> bool {
+            let block_id = block.entity_id();
+            let mut owns_caret = block_id == caret_entity_id;
+            for child in &block.read(cx).children.clone() {
+                if walk(child, caret_entity_id, cx, framed, viewport) {
+                    owns_caret = true;
+                }
+            }
+            if let Some(runtime) = block.read(cx).table_runtime.clone() {
+                for cell in &runtime.header {
+                    if cell.entity_id() != block_id
+                        && walk(cell, caret_entity_id, cx, framed, viewport)
+                    {
+                        owns_caret = true;
+                    }
+                }
+                for row in &runtime.rows {
+                    for cell in row {
+                        if cell.entity_id() != block_id
+                            && walk(cell, caret_entity_id, cx, framed, viewport)
+                        {
+                            owns_caret = true;
+                        }
+                    }
+                }
+            }
+            if owns_caret && block_id != caret_entity_id {
+                let block = block.read(cx);
+                match block.last_bounds {
+                    Some(bounds) => {
+                        if bounds.intersects(&viewport) {
+                            *framed = true;
+                        }
+                    }
+                    // A container that never paints its own bounds (a table
+                    // root, whose cells do the painting) is framed when any of
+                    // its other painted descendants is: the caret's own region
+                    // is then what the viewport shows.
+                    None => {
+                        if any_painted_descendant_in_view(&block, caret_entity_id, cx, &viewport)
+                        {
+                            *framed = true;
+                        }
+                    }
+                }
+            }
+            owns_caret
+        }
+        let mut framed = false;
+        for root in self.document.root_blocks() {
+            walk(root, caret_entity_id, cx, &mut framed, viewport);
+        }
+        framed
+    }
+
     /// Whether `entity_id`'s row (or block, when not windowed) painted in the
     /// previous frame, and so whether its cached `last_bounds` reflect the
     /// current scroll offset.
@@ -429,7 +581,21 @@ impl Editor {
                         // An anchor that resolves to the caret's own block is
                         // local by definition, even when the block has never
                         // painted and therefore contributes no span of its own.
-                        endpoint.entity_id == caret_entity_id
+                        // Exception: a caret entity whose own source span covers
+                        // the whole document (the source-mode block) carries no
+                        // locality, so resolving to it must not claim locality.
+                        let caret_entity_is_document_wide = block_ranges
+                            .get(&caret_entity_id)
+                            .or_else(|| {
+                                mappings
+                                    .iter()
+                                    .find(|mapping| {
+                                        mapping.entity.entity_id() == caret_entity_id
+                                    })
+                                    .map(|mapping| &mapping.full_source_range)
+                            })
+                            .is_some_and(|span| span.start == 0 && span.end >= source_len);
+                        (endpoint.entity_id == caret_entity_id && !caret_entity_is_document_wide)
                             || endpoint_span.is_some_and(|span| {
                                 !(span.start == 0 && span.end >= source_len)
                             })
