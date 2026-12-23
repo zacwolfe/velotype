@@ -19250,3 +19250,185 @@ async fn view_mode_round_trip_scrolls_offscreen_table_cell_caret_into_view(
         );
     });
 }
+
+#[gpui::test]
+async fn view_mode_round_trip_reveals_table_cell_caret_from_unrelated_anchor(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let mut lines: Vec<String> = Vec::new();
+    // Enough intro filler to push the table well below the tall test viewport,
+    // so the caret row is genuinely off screen while the anchor is at the head.
+    for i in 0..48 {
+        lines.push(format!("intro paragraph {i}"));
+    }
+    lines.push("| Name | Value |".to_string());
+    lines.push("| --- | --- |".to_string());
+    for i in 0..12 {
+        lines.push(format!("| alpha {i} | beta {i} |"));
+    }
+    let markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let (cell_id, expected_text) = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[11][1]
+            .clone();
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 2..2;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+        (
+            cell.entity_id(),
+            cell.read(cx).display_text().to_string(),
+        )
+    });
+    assert_eq!(expected_text, "beta 11", "remembered cell text");
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Move the viewport to the unrelated intro paragraph at the document head.
+    editor.update(cx, |editor, _cx| {
+        editor
+            .scroll_handle
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Precondition: the anchor is the document head, unrelated to the table,
+    // while the caret cell sits outside the viewport.
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[11][1]
+            .clone();
+        assert_eq!(
+            cell.entity_id(),
+            cell_id,
+            "the caret cell must be the same cell"
+        );
+        let viewport = editor.scroll_handle.bounds();
+        let offscreen = match cell.read(cx).last_bounds {
+            None => true,
+            Some(bounds) => f32::from(bounds.top()) > f32::from(viewport.bottom()),
+        };
+        assert!(offscreen, "caret cell must start outside the viewport");
+        assert_eq!(
+            editor.top_of_viewport_source_offset(cx),
+            0,
+            "the viewport anchor must be the unrelated document head"
+        );
+    });
+
+    // Round trip without ever scrolling back toward the table.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Source
+        ),
+        "the first toggle must switch to source mode"
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let restored_cell = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone()
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[11][1]
+            .clone();
+        assert_eq!(
+            editor.pending_focus,
+            Some(restored_cell.entity_id()),
+            "the restored cell must receive pending focus"
+        );
+    });
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Rendered
+        ),
+        "the second toggle must switch back to rendered mode"
+    );
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let restored_cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[11][1]
+            .clone();
+        let viewport = editor.scroll_handle.bounds();
+        let cell = restored_cell.read(cx);
+        assert_eq!(cell.display_text(), "beta 11", "restored cell text");
+        assert_eq!(cell.selected_range, 2..2, "restored cell selection");
+        let bounds = cell.last_bounds.expect("restored cell must be painted");
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()) - 1.0,
+            "restored cell top {:?} must be inside viewport top {:?}",
+            bounds.top(),
+            viewport.top()
+        );
+        assert!(
+            f32::from(bounds.bottom()) <= f32::from(viewport.bottom()) + 1.0,
+            "restored cell bottom {:?} must be inside viewport bottom {:?}",
+            bounds.bottom(),
+            viewport.bottom()
+        );
+    });
+}
