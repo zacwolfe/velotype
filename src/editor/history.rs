@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// One cell of a parsed table row: its full byte span within the line plus
+/// the span of its whitespace-trimmed content.
+#[derive(Clone, Copy)]
+struct TableCellSpan {
+    /// Full byte span start of the cell segment (kept for span completeness;
+    /// mapping logic only needs `end` and the content span).
+    #[allow(dead_code)]
+    start: usize,
+    end: usize,
+    content_start: usize,
+    content_end: usize,
+}
+
 impl Editor {
     /// Returns a collapsed selection at the start of the source document.
     pub(super) fn empty_selection_snapshot() -> UndoSelectionSnapshot {
@@ -187,17 +200,70 @@ impl Editor {
     /// every other line compares after trimming and collapsing interior
     /// whitespace runs.
     fn canonical_alignment_key(line: &str) -> String {
-        let trimmed = line.trim();
-        if trimmed.len() > 1 && trimmed.starts_with('|') && trimmed[1..].contains('|') {
-            trimmed
-                .trim_matches('|')
-                .split('|')
-                .map(str::trim)
+        if let Some(cells) = Self::table_row_cells(line) {
+            cells
+                .iter()
+                .map(|cell| &line[cell.content_start..cell.content_end])
                 .collect::<Vec<_>>()
                 .join("|")
         } else {
-            trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+            line.trim().split_whitespace().collect::<Vec<_>>().join(" ")
         }
+    }
+
+    /// Parses `line` as a GFM table row with span-accurate cells, mirroring
+    /// `crate::components::markdown::table`'s row rules: at most three leading
+    /// ASCII spaces of indent, optional outer pipes on BOTH sides, `\|` does
+    /// not split, and the segment after the last `|` is a cell only when it
+    /// has non-whitespace content. Returns `None` when the line is not a
+    /// multi-column table row (the same shape as
+    /// `table_row_column_count`'s `>= 2` filter).
+    fn table_row_cells(line: &str) -> Option<Vec<TableCellSpan>> {
+        let indent = line.bytes().take_while(|b| *b == b' ').count();
+        if indent > 3 {
+            return None;
+        }
+        let rest = line[indent..].trim_end();
+        if rest.is_empty() {
+            return None;
+        }
+        let mut cells: Vec<TableCellSpan> = Vec::new();
+        let mut cursor = indent;
+        let mut escaping = false;
+        loop {
+            let mut seg_end = cursor;
+            while seg_end < line.len() {
+                let byte = line.as_bytes()[seg_end];
+                if byte == b'\\' {
+                    escaping = true;
+                    seg_end += 1;
+                } else if byte == b'|' && !escaping {
+                    escaping = false;
+                    break;
+                } else {
+                    escaping = false;
+                    seg_end += 1;
+                }
+            }
+            let seg = &line[cursor..seg_end];
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                let lead = seg.len() - seg.trim_start().len();
+                let content_start = cursor + lead;
+                let content_end = content_start + trimmed.len();
+                cells.push(TableCellSpan {
+                    start: cursor,
+                    end: seg_end,
+                    content_start,
+                    content_end,
+                });
+            }
+            if seg_end >= line.len() {
+                break;
+            }
+            cursor = seg_end + 1; // skip the `|` delimiter
+        }
+        (cells.len() >= 2).then_some(cells)
     }
 
     /// Returns the byte offset at which each line of `text` starts (the first
@@ -418,60 +484,12 @@ impl Editor {
         canonical_line: &str,
         local_offset: usize,
     ) -> Option<usize> {
-        fn is_table_row(line: &str) -> bool {
-            let trimmed = line.trim();
-            trimmed.len() > 1 && trimmed.starts_with('|') && trimmed[1..].contains('|')
-        }
-        if !is_table_row(original_line) || !is_table_row(canonical_line) {
+        let Some(original_cells) = Self::table_row_cells(original_line) else {
             return None;
-        }
-
-        // One cell per `|`-separated segment: its full byte span within the
-        // line plus the span of its whitespace-trimmed content.
-        struct Cell {
-            start: usize,
-            end: usize,
-            content_start: usize,
-            content_end: usize,
-        }
-        fn cells(line: &str) -> Vec<Cell> {
-            let mut cells = Vec::new();
-            let mut start = 0usize;
-            for (idx, byte) in line.bytes().enumerate() {
-                if byte == b'|' {
-                    let seg = &line[start..idx];
-                    let trimmed = seg.trim();
-                    let lead = seg.len() - seg.trim_start().len();
-                    let content_start = start + lead;
-                    cells.push(Cell {
-                        start,
-                        end: idx,
-                        content_start,
-                        content_end: content_start + trimmed.len(),
-                    });
-                    start = idx + 1;
-                }
-            }
-            // A row may omit its optional final pipe: the remaining segment
-            // after the last `|` is still its final cell. Whitespace-only
-            // leftovers (trailing spaces after a closing pipe) are not cells.
-            if start < line.len() && !line[start..].trim().is_empty() {
-                let seg = &line[start..];
-                let trimmed = seg.trim();
-                let lead = seg.len() - seg.trim_start().len();
-                let content_start = start + lead;
-                cells.push(Cell {
-                    start,
-                    end: line.len(),
-                    content_start,
-                    content_end: content_start + trimmed.len(),
-                });
-            }
-            cells
-        }
-
-        let original_cells = cells(original_line);
-        let canonical_cells = cells(canonical_line);
+        };
+        let Some(canonical_cells) = Self::table_row_cells(canonical_line) else {
+            return None;
+        };
         if original_cells.len() != canonical_cells.len() {
             return None;
         }
@@ -1142,6 +1160,103 @@ mod snapshot_translation_tests {
         let beta_canonical_start = canonical.rfind("beta").unwrap();
         let beta_canonical_end = beta_canonical_start + "beta".len();
         assert!(canonical_pad_pos >= beta_canonical_end);
+    }
+
+    /// A row that omits the optional opening pipe still aligns with its
+    /// canonical counterpart and maps an in-cell substring onto the same
+    /// substring, in both directions.
+    #[test]
+    fn translates_row_without_opening_pipe_to_same_cell_substring() {
+        let original = "\n| Name | Value |\n| --- | --- |\nalpha | beta |";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        // "et" inside "beta" on the last raw line (opening pipe deleted).
+        let raw_start = original.find("beta").unwrap() + 1;
+        let raw_end = raw_start + 2;
+
+        // Forward direction.
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "et");
+        assert!(!result.reversed);
+
+        // Reversed direction is preserved.
+        let result_rev = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result_rev.range.clone()], "et");
+        assert!(result_rev.reversed);
+
+        // The translated range lies strictly inside the last cell's canonical
+        // span (the "beta" cell), not the whole row.
+        let last_cell_start = canonical.rfind("beta").unwrap();
+        let last_cell_end = last_cell_start + "beta".len();
+        assert!(result.range.start >= last_cell_start);
+        assert!(result.range.end <= last_cell_end);
+
+        // A caret in the original row's trailing padding (after "beta") snaps
+        // inside the canonical cell content, never past the line end.
+        let pad_offset = original.find("beta |").unwrap() + 4; // inside the space before "|"
+        let caret = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(pad_offset..pad_offset, false),
+            original,
+            canonical,
+        );
+        assert_eq!(caret.range, caret.range.start..caret.range.start);
+        assert!(caret.range.start >= last_cell_start);
+        assert!(caret.range.start <= last_cell_end);
+    }
+
+    /// A row that omits both optional outer pipes still aligns with its
+    /// canonical counterpart and maps an in-cell substring onto the same
+    /// substring, in both directions.
+    #[test]
+    fn translates_row_without_outer_pipes_to_same_cell_substring() {
+        let original = "\n| Name | Value |\n| --- | --- |\nalpha | beta";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        // "et" inside "beta" on the last raw line (no outer pipes).
+        let raw_start = original.find("beta").unwrap() + 1;
+        let raw_end = raw_start + 2;
+
+        // Forward direction.
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "et");
+        assert!(!result.reversed);
+
+        // Reversed direction is preserved.
+        let result_rev = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result_rev.range.clone()], "et");
+        assert!(result_rev.reversed);
+
+        // The translated range lies strictly inside the last cell's canonical
+        // span (the "beta" cell), not the whole row.
+        let last_cell_start = canonical.rfind("beta").unwrap();
+        let last_cell_end = last_cell_start + "beta".len();
+        assert!(result.range.start >= last_cell_start);
+        assert!(result.range.end <= last_cell_end);
+
+        // A caret at the end of the original row's final cell content maps to
+        // the canonical cell content end, not past the line end.
+        let caret_offset = original.find("beta").unwrap() + "beta".len();
+        let caret = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(caret_offset..caret_offset, false),
+            original,
+            canonical,
+        );
+        assert_eq!(caret.range, caret.range.start..caret.range.start);
+        assert_eq!(caret.range.start, last_cell_end);
     }
 
     /// A caret on a trailing newline / empty trailing line dropped by
