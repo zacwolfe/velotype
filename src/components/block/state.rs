@@ -458,6 +458,41 @@ impl BlockKind {
         marker_count >= 3
     }
 
+    /// Mirrors the document parser's HTML-block-start recognition.
+    pub fn is_html_block_start(line: &str) -> bool {
+        let trimmed_end = line.trim_end();
+        let leading_spaces = trimmed_end.bytes().take_while(|b| *b == b' ').count();
+        if leading_spaces > 3 {
+            return false;
+        }
+
+        let rest = &trimmed_end[leading_spaces..];
+        if rest.starts_with("<!--") {
+            return true;
+        }
+
+        let Some(tagged) = rest.strip_prefix('<') else {
+            return false;
+        };
+        if tagged.starts_with('/') {
+            return false;
+        }
+        if tagged.starts_with('!') {
+            return true;
+        }
+
+        let name_len = tagged
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+            .count();
+        if name_len == 0 {
+            return false;
+        }
+
+        let suffix = &tagged[name_len..];
+        matches!(suffix.chars().next(), Some('>' | ' ' | '\t' | '/'))
+    }
+
     /// Parses a task-list marker at the start of list-item content.
     ///
     /// Accepted forms are `[ ]`, `[x]`, and `[X]`, optionally followed by a

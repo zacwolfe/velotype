@@ -894,11 +894,8 @@ fn line_starts_markdown_block(line: &str) -> bool {
     if first == '>' {
         return true; // blockquote
     }
-    if first == '<' {
-        return rest[1..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!');
+    if BlockKind::is_html_block_start(rest) {
+        return true;
     }
     if matches!(first, '-' | '*' | '+') {
         return rest.len() == first.len_utf8() || rest[first.len_utf8()..].starts_with(' ');
@@ -1086,8 +1083,9 @@ mod tests {
     use super::{
         TableColumnAlignment, TableColumnLayout, TableData, collect_pipeless_table_region,
         collect_root_table_candidate_region, collect_table_candidate_region,
-        is_root_table_candidate_line, parse_root_table_region, parse_table_region,
-        serialize_table_markdown_lines, split_table_cells, table_row_cells_with_spans,
+        is_root_table_candidate_line, line_starts_markdown_block, parse_root_table_region,
+        parse_table_region, serialize_table_markdown_lines, split_table_cells,
+        table_row_cells_with_spans,
     };
     use crate::components::InlineTextTree;
 
@@ -1249,6 +1247,38 @@ mod tests {
             "alpha | beta |".to_string(),
         ];
         assert_eq!(collect_table_candidate_region(&lines, 0), 3);
+    }
+
+    #[test]
+    fn region_keeps_pipeless_body_row_starting_with_autolink() {
+        for body in ["<https://example.com> | beta", "<user@example.com> | beta"] {
+            let lines = vec![
+                "| Name | Value |".to_string(),
+                "| --- | --- |".to_string(),
+                body.to_string(),
+            ];
+            let end = collect_table_candidate_region(&lines, 0);
+            assert_eq!(end, 3, "{body} should stay inside the region");
+            let table = parse_table_region(&lines[..end]).expect("table should parse");
+            assert_eq!(table.header.len(), 2);
+            assert_eq!(table.rows.len(), 1);
+            assert_eq!(table.rows[0].len(), 2);
+            assert_eq!(table.rows[0][0].serialize_markdown(), body.split(" | ").next().unwrap());
+            assert_eq!(table.rows[0][1].serialize_markdown(), "beta");
+        }
+
+        for html_block in ["<div> | text", "<!-- comment | x -->"] {
+            let lines = vec![
+                "| Name | Value |".to_string(),
+                "| --- | --- |".to_string(),
+                html_block.to_string(),
+            ];
+            assert_eq!(collect_table_candidate_region(&lines, 0), 2, "{html_block} should end the region");
+        }
+
+        for pipe_line in ["| alpha", " | alpha", "  | alpha", "   | alpha", "| alpha | beta |"] {
+            assert!(!line_starts_markdown_block(pipe_line), "{pipe_line} should never start a markdown block");
+        }
     }
 
     #[test]
