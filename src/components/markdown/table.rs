@@ -673,7 +673,6 @@ pub(crate) fn table_row_cells_with_spans(line: &str) -> Option<Vec<TableRowCell>
     // empty cell so the cell count always matches `split_table_cells`.
     let mut cells = Vec::new();
     let mut seg_start = inner_start;
-    let mut seg_end = inner_start;
     let mut current = String::new();
     let mut escaping = false;
     let mut byte_pos = inner_start;
@@ -706,16 +705,14 @@ pub(crate) fn table_row_cells_with_spans(line: &str) -> Option<Vec<TableRowCell>
                 byte_pos += ch.len_utf8();
             }
             '|' => {
-                cells.push(make_table_row_cell(line, seg_start, seg_end, &current));
+                cells.push(make_table_row_cell(line, seg_start, byte_pos, &current));
                 current.clear();
-                seg_start = byte_pos + ch.len_utf8();
-                seg_end = seg_start;
-                byte_pos = seg_start;
+                byte_pos += ch.len_utf8();
+                seg_start = byte_pos;
             }
             _ => {
                 current.push(ch);
                 byte_pos += ch.len_utf8();
-                seg_end = byte_pos;
             }
         }
     }
@@ -723,7 +720,7 @@ pub(crate) fn table_row_cells_with_spans(line: &str) -> Option<Vec<TableRowCell>
     if escaping {
         current.push('\\');
     }
-    cells.push(make_table_row_cell(line, seg_start, seg_end, &current));
+    cells.push(make_table_row_cell(line, seg_start, byte_pos, &current));
     Some(cells)
 }
 
@@ -1905,6 +1902,37 @@ mod tests {
         let widths = parsed.widths.expect("non-uniform dashes should parse to Some");
         assert_close(widths[0], 0.3);
         assert_close(widths[1], 0.7);
+    }
+
+    #[test]
+    fn escaped_pipe_cell_span_ends_at_delimiter_or_interior_end() {
+        let line = r"|alpha|beta\||";
+        assert_eq!(
+            split_table_cells(line),
+            Some(vec!["alpha".to_string(), "beta|".to_string()])
+        );
+        let cells = table_row_cells_with_spans(line).expect("row should parse");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(&line[cells[0].content_start..cells[0].content_end], "alpha");
+        assert_eq!(&line[cells[1].content_start..cells[1].content_end], r"beta\|");
+
+        let line = r"| a \| b | c |";
+        let cells = table_row_cells_with_spans(line).expect("row should parse");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(&line[cells[0].content_start..cells[0].content_end], r"a \| b");
+        assert_eq!(&line[cells[1].content_start..cells[1].content_end], "c");
+        assert_eq!(cells[0].text, "a | b");
+
+        let line = r"| a\\| b |";
+        let cells = table_row_cells_with_spans(line).expect("row should parse");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(&line[cells[0].content_start..cells[0].content_end], r"a\\");
+        assert_eq!(cells[0].text, "a\\");
+        assert_eq!(cells[0].end, line.find("| b").expect("delimiter"));
+
+        let cells = table_row_cells_with_spans("|").expect("row should parse");
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].start, cells[0].end);
     }
 
     #[test]
