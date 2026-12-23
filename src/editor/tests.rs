@@ -22046,6 +22046,196 @@ async fn source_mode_autolink_body_row_preserves_selection_on_toggle(
 }
 
 #[gpui::test]
+async fn view_mode_threshold_body_row_preserves_selection_on_toggle(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    for reversed in [false, true] {
+        // A two-column table whose final body row omits the opening (and
+        // closing) pipe and begins with a numeric threshold `<10 kg`.
+        let markdown = "\n\n| Name | Value |\n| --- | --- |\n<10 kg | beta".to_string();
+        let (editor, cx) = cx
+            .add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+        for _ in 0..3 {
+            redraw(cx);
+        }
+
+        // Rendered mode: the pipeless threshold row stays inside the table.
+        editor.read_with(cx, |editor, cx| {
+            let table = editor
+                .document
+                .root_blocks()
+                .iter()
+                .find(|block| block.read(cx).kind() == BlockKind::Table)
+                .expect("a table root block must exist")
+                .clone();
+            let table = table.read(cx);
+            let rows = &table
+                .table_runtime
+                .as_ref()
+                .expect("table runtime must exist")
+                .rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "the pipeless threshold row must remain a single body row"
+            );
+            let row = &rows[0];
+            let first = row[0].read(cx).display_text().to_string();
+            assert!(
+                first.contains("10 kg"),
+                "first cell must contain the numeric threshold: {first:?}"
+            );
+            assert_eq!(row[1].read(cx).display_text(), "beta");
+        });
+
+        // Source-first: toggle into Source mode so the source root exists.
+        editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+        for _ in 0..4 {
+            redraw(cx);
+        }
+        editor.update(cx, |editor, cx| {
+            assert!(
+                matches!(editor.view_mode, ViewMode::Source),
+                "the first toggle must switch to source mode"
+            );
+            let raw = editor.document.raw_source_text(cx);
+            let last_line = raw
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .expect("source must have a final non-blank row");
+            assert!(
+                last_line.contains("10 kg"),
+                "actual final row: {last_line:?}"
+            );
+            assert!(
+                last_line.contains("beta"),
+                "actual final row: {last_line:?}"
+            );
+            assert!(
+                last_line.contains("10 kg") && last_line.contains("beta"),
+                "the threshold body row must survive into source: {last_line:?}"
+            );
+        });
+
+        // Select the partial substring `et` inside `beta`, derived from the
+        // raw source text.
+        editor.update(cx, |editor, cx| {
+            let raw = editor.document.raw_source_text(cx);
+            let source = editor.document.first_root().expect("source root").clone();
+            let cell_start = raw
+                .find("beta")
+                .expect("raw fixture must contain `beta`")
+                + 1;
+            source.update(cx, |block, _cx| {
+                block.selected_range = cell_start..cell_start + 2;
+                block.selection_reversed = reversed;
+            });
+            editor.active_entity_id = Some(source.entity_id());
+        });
+        for _ in 0..2 {
+            redraw(cx);
+        }
+        editor.read_with(cx, |editor, cx| {
+            let raw = editor.document.raw_source_text(cx);
+            let source = editor.document.first_root().expect("source root").read(cx);
+            let range = source.selected_range.clone();
+            assert_eq!(&raw[range.start..range.end], "et");
+            assert_eq!(source.selection_reversed, reversed);
+        });
+
+        // Source -> Rendered: the pipeless threshold row and the partial
+        // selection must both survive.
+        editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+        for _ in 0..8 {
+            redraw(cx);
+        }
+        editor.read_with(cx, |editor, cx| {
+            assert!(
+                matches!(editor.view_mode, ViewMode::Rendered),
+                "the second toggle must switch back to rendered mode"
+            );
+            let canonical = editor.document.markdown_text(cx);
+            assert!(
+                canonical.lines().any(|line| {
+                    let cells: Vec<_> = line
+                        .trim()
+                        .trim_matches('|')
+                        .split('|')
+                        .map(str::trim)
+                        .collect();
+                    cells
+                        .iter()
+                        .any(|cell| *cell == "beta")
+                        && cells.iter().any(|cell| cell.contains("10 kg"))
+                }),
+                "canonical Markdown must contain the threshold row: {canonical:?}"
+            );
+            let table = editor
+                .document
+                .root_blocks()
+                .iter()
+                .find(|block| block.read(cx).kind() == BlockKind::Table)
+                .expect("a restored table root block must exist")
+                .clone();
+            let table = table.read(cx);
+            let rows = &table
+                .table_runtime
+                .as_ref()
+                .expect("restored table runtime")
+                .rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "the pipeless threshold row must remain a single body row"
+            );
+            let row = &rows[0];
+            let first = row[0].read(cx).display_text().to_string();
+            assert!(
+                first.contains("10 kg"),
+                "first cell must contain the numeric threshold: {first:?}"
+            );
+            let cell = row[1].read(cx);
+            assert_eq!(cell.display_text(), "beta");
+            let range = cell.selected_range.clone();
+            assert!(
+                !range.is_empty(),
+                "rendered selection must not collapse: {range:?}"
+            );
+            assert_eq!(
+                &cell.display_text()[range.start..range.end],
+                "et",
+                "rendered range {range:?}, canonical {canonical:?}"
+            );
+            assert_eq!(cell.selection_reversed, reversed);
+        });
+
+        // Rendered -> Source: toggling back must select the same substring
+        // again with the direction preserved.
+        editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+        for _ in 0..8 {
+            redraw(cx);
+        }
+        editor.read_with(cx, |editor, cx| {
+            assert!(
+                matches!(editor.view_mode, ViewMode::Source),
+                "the third toggle must switch back to source mode"
+            );
+            let raw = editor.document.raw_source_text(cx);
+            let source = editor.document.first_root().expect("source root").read(cx);
+            let range = source.selected_range.clone();
+            assert!(
+                !range.is_empty(),
+                "source selection must not collapse: {range:?}"
+            );
+            assert_eq!(&raw[range.start..range.end], "et", "source range {range:?}");
+            assert_eq!(source.selection_reversed, reversed);
+        });
+    }
+}
+
+#[gpui::test]
 async fn source_mode_heading_after_table_stays_a_heading_across_toggle(
     cx: &mut TestAppContext,
 ) {
