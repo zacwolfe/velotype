@@ -177,6 +177,228 @@ impl Editor {
         Self::empty_selection_snapshot()
     }
 
+    /// Normalizes one line for alignment between raw source text and rebuilt
+    /// canonical Markdown.
+    ///
+    /// Canonicalization is allowed to rewrite table row padding (`|a|b|` vs
+    /// `| a | b |`) and to drop or preserve blank lines, but the visible
+    /// content of a line survives. This key strips exactly those formatting
+    /// differences: table rows compare cell-by-cell with padding removed, and
+    /// every other line compares after trimming and collapsing interior
+    /// whitespace runs.
+    fn canonical_alignment_key(line: &str) -> String {
+        let trimmed = line.trim();
+        if trimmed.len() > 1 && trimmed.starts_with('|') && trimmed.ends_with('|') {
+            trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join("|")
+        } else {
+            trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+    }
+
+    /// Returns the byte offset at which each line of `text` starts (the first
+    /// line always starts at 0).
+    fn line_start_offsets(text: &str) -> Vec<usize> {
+        let mut starts = vec![0];
+        for (offset, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(offset + 1);
+            }
+        }
+        starts
+    }
+
+    /// Translates a selection snapshot from `original` text coordinates onto
+    /// the coordinates of the rebuilt canonical `canonical` text.
+    ///
+    /// Source-mode selection snapshots are offsets into the source block's raw
+    /// `display_text`, which keeps leading blank lines and noncanonical table
+    /// formatting. The rendered tree rebuilt by `build_root_blocks_from_markdown`
+    /// serializes canonical Markdown instead: leading blank-line runs may be
+    /// dropped and table rows are re-padded. Resolving a raw-source snapshot
+    /// against the canonical serialization therefore lands on the wrong bytes.
+    ///
+    /// This helper aligns the two texts line by line (see
+    /// [`Self::canonical_alignment_key`]) and maps each endpoint through the
+    /// aligned lines, so the result tracks the intended substring instead of
+    /// assuming a constant shift. Endpoints are clamped to UTF-8 character
+    /// boundaries. If a non-empty original range maps to an empty/degenerate
+    /// canonical range (its bytes were canonicalized away), the range is widened
+    /// to the enclosing canonical line so the selection survives instead of
+    /// collapsing.
+    ///
+    /// The capture side (`capture_source_selection_snapshot`) needs no symmetric
+    /// change: in Source mode it already reads the raw block offsets, and the
+    /// Rendered->Source direction applies the snapshot to a single source block
+    /// whose `display_text` is exactly the text the snapshot was measured
+    /// against, so no translation is involved there.
+    pub(super) fn translate_snapshot_to_canonical_coordinates(
+        snapshot: &UndoSelectionSnapshot,
+        original: &str,
+        canonical: &str,
+    ) -> UndoSelectionSnapshot {
+        if original == canonical {
+            return snapshot.clone();
+        }
+        let original_lines = Self::line_start_offsets(original);
+        let canonical_lines = Self::line_start_offsets(canonical);
+
+        // Greedy line alignment: walk both line lists, pairing lines whose
+        // alignment keys match. Unmatched blank lines are skipped on whichever
+        // side they appear (dropped leading/trailing blanks, inserted blanks);
+        // any other unmatched line is skipped with a bounded lookahead so a
+        // canonicalized row still finds its counterpart.
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < original_lines.len() && j < canonical_lines.len() {
+            let original_line =
+                &original[original_lines[i]..Self::line_end_exclusive(original, &original_lines, i)];
+            let canonical_line = &canonical[canonical_lines[j]
+                ..Self::line_end_exclusive(canonical, &canonical_lines, j)];
+            if Self::canonical_alignment_key(original_line)
+                == Self::canonical_alignment_key(canonical_line)
+            {
+                pairs.push((i, j));
+                i += 1;
+                j += 1;
+                continue;
+            }
+            let original_blank = original_line.trim().is_empty();
+            let canonical_blank = canonical_line.trim().is_empty();
+            if original_blank {
+                // Dropped blank line in the canonical text: skip it, mapping to
+                // the current canonical position.
+                i += 1;
+                continue;
+            }
+            if canonical_blank {
+                // Blank line inserted by canonicalization: skip it.
+                j += 1;
+                continue;
+            }
+            // Non-blank mismatch: look ahead a few canonical lines for this
+            // original line's counterpart before giving up on it.
+            let key = Self::canonical_alignment_key(original_line);
+            let mut matched = false;
+            for lookahead in 1..=8usize {
+                if j + lookahead >= canonical_lines.len() {
+                    break;
+                }
+                let candidate = &canonical[canonical_lines[j + lookahead]
+                    ..Self::line_end_exclusive(canonical, &canonical_lines, j + lookahead)];
+                if Self::canonical_alignment_key(candidate) == key {
+                    j += lookahead;
+                    pairs.push((i, j));
+                    i += 1;
+                    j += 1;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                // No counterpart found: treat the original line as canonicalized
+                // away and map it to the current canonical position.
+                i += 1;
+            }
+        }
+
+        // Maps an offset in `text` onto a char boundary within its line.
+        let map = |offset: usize, starts: &[usize], text: &str| -> usize {
+            let line = match starts.binary_search(&offset) {
+                Ok(line) => line,
+                Err(line) => line.saturating_sub(1),
+            };
+            let line = line.min(starts.len().saturating_sub(1));
+            let line_start = starts[line];
+            let mut clamped = offset.min(text.len());
+            while clamped > line_start && !text.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            clamped
+        };
+
+        let start = map(snapshot.range.start, &original_lines, original);
+        let end = map(snapshot.range.end, &original_lines, original);
+
+        // Maps an original offset onto the canonical text: find the aligned
+        // pair for the line containing the offset, then scale the within-line
+        // position when the canonical line has a different length (e.g. table
+        // padding). Unaligned lines fall back to the canonical position of the
+        // next aligned line, or the canonical end past the last pair.
+        let map_endpoint = |offset: usize| -> usize {
+            let line = match original_lines.binary_search(&offset) {
+                Ok(line) => line,
+                Err(line) => line.saturating_sub(1),
+            };
+            let line = line.min(original_lines.len().saturating_sub(1));
+            if let Some(pair) = pairs.iter().find(|pair| pair.0 == line) {
+                let original_line_start = original_lines[pair.0];
+                let canonical_line_start = canonical_lines[pair.1];
+                let original_line_len =
+                    Self::line_end_exclusive(original, &original_lines, pair.0)
+                        - original_line_start;
+                let canonical_line_len =
+                    Self::line_end_exclusive(canonical, &canonical_lines, pair.1)
+                        - canonical_line_start;
+                let local = offset.saturating_sub(original_line_start);
+                let scaled = if original_line_len == 0 {
+                    0
+                } else {
+                    local * canonical_line_len / original_line_len
+                };
+                let mut candidate = canonical_line_start + scaled.min(canonical_line_len);
+                while candidate > canonical_line_start && !canonical.is_char_boundary(candidate) {
+                    candidate -= 1;
+                }
+                candidate
+            } else {
+                // Unaligned line: anchor at the next aligned canonical line.
+                pairs
+                    .iter()
+                    .find(|pair| pair.0 > line)
+                    .map(|pair| canonical_lines[pair.1])
+                    .unwrap_or_else(|| *canonical_lines.last().unwrap_or(&0))
+            }
+        };
+
+        let canonical_start = map_endpoint(start);
+        let canonical_end = map_endpoint(end);
+
+        let mut range = canonical_start.min(canonical_end)..canonical_start.max(canonical_end);
+        if snapshot.range.len() > 0 && range.is_empty() {
+            // The mapped bytes were canonicalized away: widen to the enclosing
+            // canonical line so the selection is preserved, not collapsed.
+            let line = match canonical_lines.binary_search(&range.start) {
+                Ok(line) => line,
+                Err(line) => line.saturating_sub(1),
+            };
+            let line = line.min(canonical_lines.len().saturating_sub(1));
+            let line_start = canonical_lines[line];
+            let line_end = Self::line_end_exclusive(canonical, &canonical_lines, line);
+            range = line_start..line_end;
+        }
+
+        UndoSelectionSnapshot {
+            range,
+            reversed: snapshot.reversed,
+        }
+    }
+
+    /// Returns the exclusive end (next line start or text length) of line
+    /// `index` given its start offsets.
+    fn line_end_exclusive(text: &str, starts: &[usize], index: usize) -> usize {
+        if index + 1 < starts.len() {
+            starts[index + 1].saturating_sub(1)
+        } else {
+            text.len()
+        }
+    }
+
     /// Captures document source and selection at the current instant.
     pub(super) fn capture_history_entry(&self, kind: UndoCaptureKind, cx: &App) -> HistoryEntry {
         HistoryEntry {
@@ -559,4 +781,86 @@ impl Editor {
         cx.notify();
     }
 
+}
+
+#[cfg(test)]
+mod snapshot_translation_tests {
+    use super::Editor;
+    use crate::editor::UndoSelectionSnapshot;
+
+    fn snapshot(range: std::ops::Range<usize>, reversed: bool) -> UndoSelectionSnapshot {
+        UndoSelectionSnapshot { range, reversed }
+    }
+
+    /// Leading blank lines are dropped by the canonical rebuild; the snapshot
+    /// must still land on the intended in-cell substring.
+    #[test]
+    fn translates_across_dropped_leading_blank_lines() {
+        let original = "\n\n\n| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        // "et" inside "beta" on the last raw line.
+        let raw_start = original.find("beta").unwrap() + 1;
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_start + 2, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "et");
+        assert!(!result.reversed);
+    }
+
+    /// Noncanonical table padding must translate onto the cell substring, not
+    /// the table bounds.
+    #[test]
+    fn translates_noncanonical_table_padding() {
+        let original = "|Name|Value|\n|---|---|\n|alpha|beta|";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        let raw_start = original.find("beta").unwrap() + 1;
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_start + 2, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "et");
+        assert!(result.reversed);
+    }
+
+    /// Identity when the texts already agree.
+    #[test]
+    fn identity_when_texts_match() {
+        let text = "para\n\n| a | b |\n| - | - |\n| x | y |";
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(12..13, false),
+            text,
+            text,
+        );
+        assert_eq!(result.range, 12..13);
+    }
+
+    /// A range canonicalized away widens to the enclosing canonical line
+    /// instead of collapsing.
+    #[test]
+    fn widens_degenerate_mapped_range_to_enclosing_line() {
+        // The raw line vanishes entirely from the canonical text.
+        let original = "| a | b |\n| --- | --- |\n| x | y |\nDROPPED LINE\n| c | d |";
+        let canonical = "| a | b |\n| --- | --- |\n| x | y |\n| c | d |";
+        let raw_start = original.find("DROPPED").unwrap();
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_start + 12, false),
+            original,
+            canonical,
+        );
+        assert!(!result.range.is_empty());
+        assert!(canonical.contains_str_at(result.range.clone()));
+    }
+
+    trait ContainsStrAt {
+        fn contains_str_at(&self, range: std::ops::Range<usize>) -> bool;
+    }
+
+    impl ContainsStrAt for str {
+        fn contains_str_at(&self, range: std::ops::Range<usize>) -> bool {
+            range.start <= self.len() && range.end <= self.len() && range.start <= range.end
+        }
+    }
 }

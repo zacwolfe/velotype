@@ -343,7 +343,7 @@ impl Editor {
     /// Rebuilds the opposite view while preserving the selection in source coordinates.
     pub(crate) fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
         self.end_block_pointer_selection_sessions(cx);
-        let selection_snapshot = self.capture_source_selection_snapshot(cx);
+        let mut selection_snapshot = self.capture_source_selection_snapshot(cx);
         self.last_selection_snapshot = selection_snapshot.clone();
         self.last_selection_snapshot_key = None;
         // The viewport anchor is a SOURCE line (plus its clip): the two modes
@@ -390,6 +390,16 @@ impl Editor {
                 self.view_mode = ViewMode::Rendered;
                 self.rebuild_table_runtimes(cx);
                 self.rebuild_image_runtimes(cx);
+                // The snapshot offsets are raw-source coordinates (the source
+                // block's `display_text`, which keeps leading blank lines and
+                // noncanonical table formatting), but the rebuilt tree now
+                // serializes canonical Markdown where those lines may be dropped
+                // or re-padded. Translate the snapshot onto the canonical text
+                // before resolving it, or the restore lands on wrong bytes.
+                let canonical = self.document.markdown_text(cx);
+                selection_snapshot = Self::translate_snapshot_to_canonical_coordinates(
+                    &selection_snapshot, &source, &canonical,
+                );
             }
         }
 
