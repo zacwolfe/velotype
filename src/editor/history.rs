@@ -367,12 +367,13 @@ impl Editor {
                 }
                 candidate
             } else {
-                // Unaligned line: anchor at the next aligned canonical line.
+                // Unaligned line: anchor at the next aligned canonical line,
+                // or the canonical document end past the last pair.
                 pairs
                     .iter()
                     .find(|pair| pair.0 > line)
                     .map(|pair| canonical_lines[pair.1])
-                    .unwrap_or_else(|| *canonical_lines.last().unwrap_or(&0))
+                    .unwrap_or(canonical.len())
             }
         };
 
@@ -1010,6 +1011,79 @@ mod snapshot_translation_tests {
         let beta_canonical_end = beta_canonical_start + "beta".len();
         assert!(canonical_pad_pos >= beta_canonical_start);
         assert!(canonical_pad_pos <= beta_canonical_end);
+    }
+
+    /// A caret on a trailing newline / empty trailing line dropped by
+    /// canonicalization maps to the canonical document end, not the start of
+    /// the last canonical line.
+    #[test]
+    fn maps_trailing_newline_caret_to_canonical_end() {
+        let original = "alpha\n\nbeta\n";
+        let canonical = "alpha\n\nbeta";
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(original.len()..original.len(), false),
+            original,
+            canonical,
+        );
+        assert_eq!(result.range, canonical.len()..canonical.len());
+        assert_ne!(result.range.start, 0);
+
+        // Same for a table whose raw text ends with a trailing newline after
+        // the last row.
+        let table_original = "| a | b |\n| --- | --- |\n| x | y |\n";
+        let table_canonical = "| a | b |\n| --- | --- |\n| x | y |";
+        let table_result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(table_original.len()..table_original.len(), false),
+            table_original,
+            table_canonical,
+        );
+        assert_eq!(
+            table_result.range,
+            table_canonical.len()..table_canonical.len()
+        );
+        assert_ne!(table_result.range.start, 0);
+    }
+
+    /// A non-empty range spanning from inside the last line's content through
+    /// dropped trailing lines maps to the matching tail substring ending at
+    /// the canonical end, with `reversed` preserved and endpoints never
+    /// swapped.
+    #[test]
+    fn maps_tail_selection_through_dropped_trailing_lines_to_the_tail() {
+        let original = "alpha\n\nbeta\n\n\n";
+        let canonical = "alpha\n\nbeta";
+        let raw_start = original.find("beta").unwrap() + 2; // inside "ta"
+        let raw_end = original.len();
+
+        let forward = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[forward.range.clone()], "ta");
+        assert_eq!(forward.range.end, canonical.len());
+        assert!(!forward.reversed);
+
+        let reversed = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(reversed.range, forward.range);
+        assert!(reversed.reversed);
+
+        // Multi-byte safety: the fallback offset is a valid UTF-8 boundary at
+        // the canonical end even when the canonical text ends in a multi-byte
+        // char.
+        let original_mb = "alpha\n\nbéta\n\n\n";
+        let canonical_mb = "alpha\n\nbéta";
+        let mb_result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(original_mb.len()..original_mb.len(), false),
+            original_mb,
+            canonical_mb,
+        );
+        assert_eq!(mb_result.range, canonical_mb.len()..canonical_mb.len());
+        assert!(canonical_mb.is_char_boundary(canonical_mb.len()));
     }
 
     /// Identity when the texts already agree.
