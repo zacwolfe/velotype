@@ -453,8 +453,9 @@ impl Editor {
                 }
             }
             // A row may omit its optional final pipe: the remaining segment
-            // after the last `|` is still its final cell.
-            if start < line.len() {
+            // after the last `|` is still its final cell. Whitespace-only
+            // leftovers (trailing spaces after a closing pipe) are not cells.
+            if start < line.len() && !line[start..].trim().is_empty() {
                 let seg = &line[start..];
                 let trimmed = seg.trim();
                 let lead = seg.len() - seg.trim_start().len();
@@ -1087,6 +1088,60 @@ mod snapshot_translation_tests {
         assert_eq!(pad_caret.range, pad_caret.range.start..pad_caret.range.start);
         assert!(pad_caret.range.start >= last_cell_start);
         assert!(pad_caret.range.start <= last_cell_end);
+    }
+
+    /// Trailing spaces after a closing pipe do not create an extra cell, so
+    /// an in-cell substring still translates onto the same substring in both
+    /// directions.
+    #[test]
+    fn translates_row_with_trailing_spaces_after_closing_pipe_to_same_cell_substring() {
+        let original = "\n\n| Name | Value |\n| --- | --- |\n| alpha | beta |  ";
+        let canonical = "| Name | Value |\n| --- | --- |\n| alpha | beta |";
+        // "et" inside "beta" on the last raw line.
+        let raw_start = original.find("beta").unwrap() + 1;
+        let raw_end = raw_start + 2;
+
+        // Forward direction.
+        let result = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, false),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result.range.clone()], "et");
+        assert!(!result.reversed);
+
+        // Reversed direction is preserved.
+        let result_rev = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(raw_start..raw_end, true),
+            original,
+            canonical,
+        );
+        assert_eq!(&canonical[result_rev.range.clone()], "et");
+        assert!(result_rev.reversed);
+
+        // The translated range lies strictly inside the last cell's canonical
+        // span (the "beta" cell), not on the delimiters or adjacent cells.
+        let last_cell_start = canonical.rfind("beta").unwrap();
+        let last_cell_end = last_cell_start + "beta".len();
+        assert!(result.range.start >= last_cell_start);
+        assert!(result.range.end <= last_cell_end);
+
+        // A caret offset inside the raw line's trailing spaces after the
+        // closing pipe maps to a position at or before the canonical line
+        // end (never past it and never into adjacent cell text).
+        let trailing_offset = original.find("beta |  ").unwrap() + 6; // inside the trailing spaces
+        let caret = Editor::translate_snapshot_to_canonical_coordinates(
+            &snapshot(trailing_offset..trailing_offset, false),
+            original,
+            canonical,
+        );
+        assert_eq!(caret.range, caret.range.start..caret.range.start);
+        let canonical_pad_pos = caret.range.start;
+        assert!(canonical_pad_pos <= canonical.len());
+        // It must not land inside adjacent cell text (the "beta" content).
+        let beta_canonical_start = canonical.rfind("beta").unwrap();
+        let beta_canonical_end = beta_canonical_start + "beta".len();
+        assert!(canonical_pad_pos >= beta_canonical_end);
     }
 
     /// A caret on a trailing newline / empty trailing line dropped by
