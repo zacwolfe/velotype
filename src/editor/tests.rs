@@ -21333,6 +21333,262 @@ async fn source_mode_row_without_final_pipe_preserves_selection_on_toggle(
 }
 
 #[gpui::test]
+async fn source_mode_row_without_opening_pipe_preserves_selection_on_toggle(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    // Gate-2 end-to-end regression: the final table body row's raw source
+    // omits the optional opening pipe (`alpha | beta |`). The canonical
+    // Markdown rebuild re-pads the row with an opening pipe, so the
+    // Source->Rendered selection restore must translate the raw-source
+    // snapshot onto the canonical text and resolve to the identical substring
+    // instead of the whole cell, an empty range, or a shifted span. The row
+    // must also remain a table body row (not demoted to a paragraph).
+    let markdown = "\n\n| Name | Value |\n| --- | --- |\n| alpha | beta |".to_string();
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Source-first: toggle into Source mode so the source root exists.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the first toggle must switch to source mode"
+        );
+    });
+
+    // Rewrite the whole final body row through the block's edit path so the
+    // raw text ends with a row at column 0 whose opening pipe is omitted.
+    editor.update(cx, |editor, cx| {
+        let source = editor.document.first_root().expect("source root").clone();
+        source.update(cx, |block, cx| {
+            let text = block.display_text().to_string();
+            let row_start = text.rfind("| alpha").expect("fixture must contain the row");
+            block.replace_text_in_visible_range(
+                row_start..text.len(),
+                "alpha | beta |",
+                None,
+                false,
+                cx,
+            );
+        });
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Precondition from the buffer's actual text: the last line no longer
+    // starts with `|` and still contains `beta`.
+    editor.update(cx, |editor, cx| {
+        let raw = editor.document.raw_source_text(cx);
+        let last_line = raw.lines().last().expect("raw source must have a last line");
+        assert!(
+            !last_line.starts_with('|'),
+            "the final row must omit the opening pipe, got {last_line:?}"
+        );
+        assert!(
+            last_line.contains("beta"),
+            "the final row must still contain `beta`, got {last_line:?}"
+        );
+    });
+
+    // Select the partial substring `et` inside `beta` of the last row, derived
+    // from the source block's actual display text.
+    editor.update(cx, |editor, cx| {
+        let source = editor.document.first_root().expect("source root").clone();
+        let et_start = source.read(cx).display_text().find("beta").expect(
+            "fixture must contain `beta` in the final row",
+        ) + 1;
+        source.update(cx, |block, _cx| {
+            block.selected_range = et_start..et_start + 2;
+            block.selection_reversed = false;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    editor.update(cx, |editor, cx| {
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the fixture selection must cover `et` in the raw source (range {range:?})"
+        );
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    // Source -> Rendered: the restored rendered selection must resolve to the
+    // identical substring of the canonical Markdown, direction preserved.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let canonical = editor.document.markdown_text(cx);
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[0][1]
+            .clone();
+        let cell = cell.read(cx);
+        assert_eq!(cell.display_text(), "beta", "restored cell text");
+        let range = cell.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the partial selection must survive Source -> Rendered, got {range:?}"
+        );
+        assert_eq!(
+            &cell.display_text()[range.start..range.end],
+            "et",
+            "the resolved rendered selection must cover the identical substring of \
+             the canonical Markdown (range {range:?}, canonical {canonical:?})"
+        );
+        assert!(
+            !cell.selection_reversed,
+            "a forward selection must stay forward across Source -> Rendered"
+        );
+        assert!(
+            canonical.contains("| alpha | beta |") || canonical.contains("alpha | beta |"),
+            "the canonical Markdown must contain a `| alpha | beta |`-shaped row, \
+             got {canonical:?}"
+        );
+    });
+
+    // Rendered -> Source: toggling back must select the same substring again.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the third toggle must switch back to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the partial selection must survive Rendered -> Source, got {range:?}"
+        );
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the restored source selection must again cover `et` (range {range:?})"
+        );
+        assert!(
+            !source.selection_reversed,
+            "a forward selection must stay forward across the round trip"
+        );
+    });
+
+    // Repeat with a reversed selection: the direction must survive both
+    // toggle directions without the endpoints being swapped.
+    editor.update(cx, |editor, cx| {
+        let source = editor.document.first_root().expect("source root").clone();
+        source.update(cx, |block, _cx| {
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(source.entity_id());
+    });
+    for _ in 0..2 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the fourth toggle must switch back to rendered mode"
+        );
+        let canonical = editor.document.markdown_text(cx);
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[0][1]
+            .clone();
+        let cell = cell.read(cx);
+        assert_eq!(cell.display_text(), "beta", "restored cell text");
+        let range = cell.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the reversed partial selection must survive Source -> Rendered, got {range:?}"
+        );
+        assert_eq!(
+            &cell.display_text()[range.start..range.end],
+            "et",
+            "the reversed rendered selection must cover the identical substring of \
+             the canonical Markdown (range {range:?}, canonical {canonical:?})"
+        );
+        assert!(
+            cell.selection_reversed,
+            "the reversed direction must survive Source -> Rendered"
+        );
+    });
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    editor.read_with(cx, |editor, cx| {
+        assert!(
+            matches!(editor.view_mode, ViewMode::Source),
+            "the fifth toggle must switch back to source mode"
+        );
+        let raw = editor.document.raw_source_text(cx);
+        let source = editor.document.first_root().expect("source root").read(cx);
+        let range = source.selected_range.clone();
+        assert!(
+            !range.is_empty(),
+            "the reversed partial selection must survive Rendered -> Source, got {range:?}"
+        );
+        assert_eq!(
+            &raw[range.start..range.end],
+            "et",
+            "the restored source selection must again cover `et` (range {range:?})"
+        );
+        assert!(
+            source.selection_reversed,
+            "the reversed direction must survive the round trip"
+        );
+    });
+}
+
+#[gpui::test]
 async fn source_mode_trailing_spaces_after_closing_pipe_preserves_selection_on_toggle(
     cx: &mut TestAppContext,
 ) {
