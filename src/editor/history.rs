@@ -107,6 +107,27 @@ impl Editor {
             .read(cx)
             .current_range_to_markdown_range(selected_range);
 
+        // Table cells are atomic blocks whose content offsets are cell-relative.
+        // A partial in-cell selection must translate through the cell's own
+        // source span (the same mapping path multi-cell / cross-block
+        // selections use), never by clamping to the containing table's span.
+        if target.read(cx).is_table_cell() {
+            if let Some(mapping) =
+                mappings.iter().find(|m| m.entity.entity_id() == target_id)
+            {
+                let max_offset = mapping.content_to_source.len().saturating_sub(1);
+                let start = mapping.full_source_range.start
+                    + mapping.content_to_source[content_range.start.min(max_offset)] as usize;
+                let end = mapping.full_source_range.start
+                    + mapping.content_to_source[content_range.end.min(max_offset)] as usize;
+
+                return UndoSelectionSnapshot {
+                    range: start..end,
+                    reversed: target.read(cx).selection_reversed,
+                };
+            }
+        }
+
         if let Some(span) = block_ranges.get(&target_id) {
             // Clamp the mapped content range to the block's source span.
             let start = span.start.saturating_add(content_range.start);
@@ -125,6 +146,14 @@ impl Editor {
         // Since we have no block_ranges entry, use the content_range.start as a
         // proxy anchor (though it is block-relative, not document-relative).
         // This path is unlikely to find a match, but the structure is here.
+        // Table cells are atomic blocks with cell-relative content offsets: a
+        // cell without its own mapping must not be anchored through a
+        // block-relative proxy (which would fabricate a span outside the
+        // cell's own source range), so give up instead of clamping to the
+        // containing table's bounds.
+        if target.read(cx).is_table_cell() {
+            return Self::empty_selection_snapshot();
+        }
         let target_anchor = content_range.start;
         let best = mappings
             .iter()
