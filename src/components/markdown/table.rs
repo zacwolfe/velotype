@@ -1282,6 +1282,94 @@ mod tests {
     }
 
     #[test]
+    fn region_keeps_threshold_row_and_stops_at_closing_tag() {
+        use crate::components::BlockKind;
+
+        // Truth table for the HTML-block-start predicate: numeric comparisons
+        // and autolinks are not block starts; real tags and closing tags are.
+        for non_start in ["<10 kg | beta", "<https://example.com>", "<user@example.com>", "</10>"] {
+            assert!(
+                !BlockKind::is_html_block_start(non_start),
+                "{non_start} should not start an HTML block"
+            );
+        }
+        for start in ["<div>", "<br/>", "</div>", "</div> | text", "<!-- comment -->"] {
+            assert!(
+                BlockKind::is_html_block_start(start),
+                "{start} should start an HTML block"
+            );
+        }
+        assert!(
+            !BlockKind::is_html_block_start("    <div>"),
+            "a four-space-indented tag should not start an HTML block"
+        );
+
+        // A threshold row like "<10 kg | beta" is not an HTML block start, so
+        // it stays inside the candidate region and parses as a body row.
+        let lines = vec![
+            "| Name | Value |".to_string(),
+            "| --- | --- |".to_string(),
+            "<10 kg | beta".to_string(),
+        ];
+        let end = collect_table_candidate_region(&lines, 0);
+        assert_eq!(end, 3, "threshold row should stay inside the region");
+        let table = parse_table_region(&lines[..end]).expect("table should parse");
+        assert_eq!(table.header.len(), 2);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].len(), 2);
+        assert_eq!(table.rows[0][0].serialize_markdown(), "<10 kg");
+        assert_eq!(table.rows[0][1].serialize_markdown(), "beta");
+
+        // Control: the pipeless collector still extends over the threshold row
+        // and adjacent pipeless rows.
+        let lines = vec![
+            "Name | Value".to_string(),
+            "--- | ---".to_string(),
+            "alpha | beta".to_string(),
+            "<10 kg | beta".to_string(),
+        ];
+        assert_eq!(
+            collect_pipeless_table_region(&lines, 0),
+            Some(4),
+            "threshold row should extend the pipeless region"
+        );
+
+        // Closing tags end both regions again.
+        for closing in ["</div>", "</div> | text"] {
+            let lines = vec![
+                "| Name | Value |".to_string(),
+                "| --- | --- |".to_string(),
+                closing.to_string(),
+            ];
+            assert_eq!(
+                collect_table_candidate_region(&lines, 0),
+                2,
+                "{closing} should end the candidate region"
+            );
+
+            let lines = vec![
+                "Name | Value".to_string(),
+                "--- | ---".to_string(),
+                "alpha | beta".to_string(),
+                closing.to_string(),
+            ];
+            assert_eq!(
+                collect_pipeless_table_region(&lines, 0),
+                Some(3),
+                "{closing} should end the pipeless region"
+            );
+        }
+
+        // Controls: pipe-led lines never start a Markdown block.
+        for pipe_line in ["| alpha", " | alpha", "  | alpha", "   | alpha", "| alpha | beta |"] {
+            assert!(
+                !line_starts_markdown_block(pipe_line),
+                "{pipe_line} should never start a markdown block"
+            );
+        }
+    }
+
+    #[test]
     fn parses_valid_root_table_region() {
         let lines = vec![
             "| Left | Center | Right |".to_string(),
