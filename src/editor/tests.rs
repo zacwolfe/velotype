@@ -19432,3 +19432,408 @@ async fn view_mode_round_trip_reveals_table_cell_caret_from_unrelated_anchor(
         );
     });
 }
+
+#[gpui::test]
+async fn view_mode_round_trip_reveals_source_caret_line_in_tall_document(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..6 {
+        lines.push(format!("intro paragraph {i}"));
+    }
+    lines.push("| Name | Value |".to_string());
+    lines.push("| --- | --- |".to_string());
+    for i in 0..60 {
+        lines.push(format!("| alpha {i} | beta {i} |"));
+    }
+    let markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[59][1]
+            .clone();
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 3..3;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Scroll the table's first body row to the viewport top so the caret cell
+    // sits far below and off screen.
+    let anchor_offset = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let first_cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][0]
+            .clone();
+        let bounds = first_cell
+            .read(cx)
+            .last_bounds
+            .expect("first row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        let desired = editor.scroll_handle.offset().y + (viewport.top() - bounds.top());
+        editor.set_vertical_scroll_offset(desired, cx);
+        desired
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let caret_offscreen = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[59][1]
+            .clone();
+        let viewport = editor.scroll_handle.bounds();
+        match cell.read(cx).last_bounds {
+            None => true,
+            Some(bounds) => f32::from(bounds.top()) > f32::from(viewport.bottom()),
+        }
+    });
+    if !caret_offscreen {
+        editor.update(cx, |editor, cx| {
+            editor.set_vertical_scroll_offset(anchor_offset, cx);
+        });
+        for _ in 0..2 {
+            redraw(cx);
+        }
+    }
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[59][1]
+            .clone();
+        let viewport = editor.scroll_handle.bounds();
+        let offscreen = match cell.read(cx).last_bounds {
+            None => true,
+            Some(bounds) => f32::from(bounds.top()) > f32::from(viewport.bottom()),
+        };
+        assert!(
+            offscreen,
+            "caret cell must start outside the viewport before the round trip"
+        );
+    });
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Source
+        ),
+        "the first toggle must switch to source mode"
+    );
+
+    editor.update(cx, |editor, cx| {
+        let source = editor
+            .document
+            .first_root()
+            .expect("source block")
+            .clone();
+        let block = source.read(cx);
+        let last_bounds = block.last_bounds.expect("source block must be painted");
+        let last_layout = block
+            .last_layout
+            .as_ref()
+            .expect("source mode populates last_layout");
+        let last_line_height = block.last_line_height;
+        let display_text = block.display_text().to_string();
+        let selected_range = block.selected_range.clone();
+        let selection_reversed = block.selection_reversed;
+        let head = if selection_reversed {
+            selected_range.start
+        } else {
+            selected_range.end
+        };
+        let line_index = display_text[..head.min(display_text.len())]
+            .match_indices('\n')
+            .count();
+        let line_top = last_layout
+            .iter()
+            .take(line_index)
+            .map(|line| line.size(last_line_height).height)
+            .fold(gpui::px(0.0), |acc, height| acc + height);
+        let line_height_total = last_layout[line_index].size(last_line_height).height;
+        let row_top = last_bounds.top() + line_top;
+        let row_bottom = row_top + line_height_total;
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(row_top) >= f32::from(viewport.top()) - 1.0,
+            "restored Source caret line must be inside the viewport: row top {:?}, viewport top {:?}",
+            row_top,
+            viewport.top()
+        );
+        assert!(
+            f32::from(row_bottom) <= f32::from(viewport.bottom()) + 1.0,
+            "restored Source caret line must be inside the viewport: row bottom {:?}, viewport bottom {:?}",
+            row_bottom,
+            viewport.bottom()
+        );
+        let header_byte = display_text
+            .find("| Name | Value |")
+            .expect("source table header line");
+        let header_line = display_text[..header_byte].matches('\n').count();
+        let header_line_top = last_layout
+            .iter()
+            .take(header_line)
+            .map(|line| line.size(last_line_height).height)
+            .fold(gpui::px(0.0), |acc, height| acc + height);
+        let header_top_offset = last_bounds.top() + header_line_top;
+        let desired = editor.scroll_handle.offset().y + (viewport.top() - header_top_offset);
+        editor.set_vertical_scroll_offset(desired, cx);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Rendered
+        ),
+        "the second toggle must switch back to rendered mode"
+    );
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let restored_cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[59][1]
+            .clone();
+        let viewport = editor.scroll_handle.bounds();
+        let cell = restored_cell.read(cx);
+        assert_eq!(cell.selected_range, 3..3, "restored cell selection");
+        let bounds = cell.last_bounds.expect("restored cell must be painted");
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()) - 1.0,
+            "restored cell top {:?} must be inside viewport top {:?}",
+            bounds.top(),
+            viewport.top()
+        );
+        assert!(
+            f32::from(bounds.bottom()) <= f32::from(viewport.bottom()) + 1.0,
+            "restored cell bottom {:?} must be inside viewport bottom {:?}",
+            bounds.bottom(),
+            viewport.bottom()
+        );
+    });
+}
+
+#[gpui::test]
+async fn view_mode_round_trip_leaves_already_visible_row_untouched(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..60 {
+        lines.push(format!("intro paragraph {i}"));
+    }
+    lines.push("| Name | Value |".to_string());
+    lines.push("| --- | --- |".to_string());
+    lines.push("| alpha | beta |".to_string());
+    lines.push("| gamma | delta |".to_string());
+    let markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[1][1]
+            .clone();
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 2..2;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Position the viewport so the caret cell's bottom sits about 10px above
+    // the viewport bottom: fully visible but within 20px of the edge.
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[1][1]
+            .clone();
+        let bounds = cell.read(cx).last_bounds.expect("cell painted");
+        let viewport = editor.scroll_handle.bounds();
+        let desired = editor.scroll_handle.offset().y
+            + (viewport.bottom() - gpui::px(10.0) - bounds.bottom());
+        editor.set_vertical_scroll_offset(desired, cx);
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    let (anchor_before, offset_before) = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[1][1]
+            .clone();
+        let bounds = cell.read(cx).last_bounds.expect("cell painted");
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(bounds.top()) >= f32::from(viewport.top()),
+            "caret cell top {:?} must be inside viewport top {:?}",
+            bounds.top(),
+            viewport.top()
+        );
+        assert!(
+            f32::from(bounds.bottom()) <= f32::from(viewport.bottom()),
+            "caret cell bottom {:?} must be inside viewport bottom {:?}",
+            bounds.bottom(),
+            viewport.bottom()
+        );
+        assert!(
+            f32::from(viewport.bottom()) - f32::from(bounds.bottom()) <= 20.0,
+            "caret cell bottom {:?} must sit within 20px of viewport bottom {:?}",
+            bounds.bottom(),
+            viewport.bottom()
+        );
+        (
+            editor.top_of_viewport_source_offset(cx),
+            editor.scroll_handle.offset().y,
+        )
+    });
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Source
+        ),
+        "the first toggle must switch to source mode"
+    );
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..10 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Rendered
+        ),
+        "the second toggle must switch back to rendered mode"
+    );
+
+    editor.update(cx, |editor, cx| {
+        let anchor_after = editor.top_of_viewport_source_offset(cx);
+        assert_eq!(
+            anchor_after, anchor_before,
+            "the top-of-viewport source anchor must be unchanged across the round trip"
+        );
+        let offset_after = editor.scroll_handle.offset().y;
+        assert!(
+            (f32::from(offset_after) - f32::from(offset_before)).abs() <= 0.5,
+            "the scroll offset must be unchanged across the round trip: before {:?}, after {:?}",
+            offset_before,
+            offset_after
+        );
+    });
+}
