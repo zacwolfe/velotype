@@ -21385,6 +21385,135 @@ async fn view_mode_round_trip_empty_cell_row_preserves_selection(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn source_mode_escaped_pipe_cell_preserves_selection_on_toggle(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    for reversed in [false, true] {
+        let markdown = "\n\n| Name | Value |\n| --- | --- |\n| alpha | beta |".to_string();
+        let (editor, cx) = cx
+            .add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+        for _ in 0..3 {
+            redraw(cx);
+        }
+
+        editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+        for _ in 0..4 {
+            redraw(cx);
+        }
+
+        editor.update(cx, |editor, cx| {
+            assert!(matches!(editor.view_mode, ViewMode::Source));
+            let source = editor.document.first_root().expect("source root").clone();
+            source.update(cx, |block, cx| {
+                let text = block.display_text().to_string();
+                let row_start = text.find("| alpha").expect("fixture must contain the row");
+                block.replace_text_in_visible_range(
+                    row_start..text.len(),
+                    "|alpha|beta\\||",
+                    None,
+                    false,
+                    cx,
+                );
+            });
+        });
+        for _ in 0..3 {
+            redraw(cx);
+        }
+
+        editor.update(cx, |editor, cx| {
+            let raw = editor.document.raw_source_text(cx);
+            let last_line = raw.lines().last().expect("source must have a final row");
+            assert!(
+                last_line.contains("beta\\|"),
+                "actual final row: {last_line:?}"
+            );
+            let cells = crate::components::markdown::table::table_row_cells_with_spans(last_line)
+                .expect("the raw final row must still parse as a table row");
+            assert_eq!(cells.len(), 2, "the raw final row must still have exactly two cells");
+        });
+
+        editor.update(cx, |editor, cx| {
+            let raw = editor.document.raw_source_text(cx);
+            let cell_start = raw.find("beta").expect("raw fixture must contain `beta`") + 1;
+            let source = editor.document.first_root().expect("source root").clone();
+            source.update(cx, |block, _cx| {
+                block.selected_range = cell_start..cell_start + 2;
+                block.selection_reversed = reversed;
+            });
+            editor.active_entity_id = Some(source.entity_id());
+        });
+        for _ in 0..2 {
+            redraw(cx);
+        }
+        editor.read_with(cx, |editor, cx| {
+            let raw = editor.document.raw_source_text(cx);
+            let source = editor.document.first_root().expect("source root").read(cx);
+            let range = source.selected_range.clone();
+            assert_eq!(&raw[range.start..range.end], "et");
+            assert_eq!(source.selection_reversed, reversed);
+        });
+
+        editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+        for _ in 0..8 {
+            redraw(cx);
+        }
+        editor.read_with(cx, |editor, cx| {
+            assert!(matches!(editor.view_mode, ViewMode::Rendered));
+            let canonical = editor.document.markdown_text(cx);
+            assert!(
+                canonical.contains("beta\\|"),
+                "canonical Markdown must carry the escaped pipe, got {canonical:?}"
+            );
+            let table = editor
+                .document
+                .root_blocks()
+                .iter()
+                .find(|block| block.read(cx).kind() == BlockKind::Table)
+                .expect("a restored table root block must exist")
+                .clone();
+            let table = table.read(cx);
+            let row = &table
+                .table_runtime
+                .as_ref()
+                .expect("restored table runtime")
+                .rows[0];
+            assert_eq!(row[0].read(cx).display_text(), "alpha");
+            let cell = row[1].read(cx);
+            assert_eq!(cell.display_text(), "beta|");
+            let range = cell.selected_range.clone();
+            assert!(
+                !range.is_empty(),
+                "rendered selection must not collapse: {range:?}"
+            );
+            assert_eq!(
+                &cell.display_text()[range.start..range.end],
+                "et",
+                "rendered range {range:?}, canonical {canonical:?}"
+            );
+            assert_eq!(cell.selection_reversed, reversed);
+        });
+
+        editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+        for _ in 0..8 {
+            redraw(cx);
+        }
+        editor.read_with(cx, |editor, cx| {
+            assert!(matches!(editor.view_mode, ViewMode::Source));
+            let raw = editor.document.raw_source_text(cx);
+            let source = editor.document.first_root().expect("source root").read(cx);
+            let range = source.selected_range.clone();
+            assert!(
+                !range.is_empty(),
+                "source selection must not collapse: {range:?}"
+            );
+            assert_eq!(&raw[range.start..range.end], "et", "source range {range:?}");
+            assert_eq!(source.selection_reversed, reversed);
+        });
+    }
+}
+
+#[gpui::test]
 async fn source_mode_leading_blank_lines_preserve_table_cell_selection_on_toggle(
     cx: &mut TestAppContext,
 ) {
