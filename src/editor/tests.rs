@@ -19837,3 +19837,216 @@ async fn view_mode_round_trip_leaves_already_visible_row_untouched(
         );
     });
 }
+
+#[gpui::test]
+async fn view_mode_round_trip_reveals_caret_row_inside_tall_wrapped_cell(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("| Name | Value |".to_string());
+    lines.push("| --- | --- |".to_string());
+    lines.push(format!("| alpha | {} |", "word ".repeat(1000)));
+    for i in 0..20 {
+        lines.push(format!("trailer paragraph {i}"));
+    }
+    let markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let (cell_id, expected_text, caret) = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][1]
+            .clone();
+        let text = cell.read(cx).display_text().to_string();
+        let caret = text.len() - 5;
+        cell.update(cx, |block, _cx| {
+            block.selected_range = caret..caret;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+        (cell.entity_id(), text, caret)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Precondition: the cell's single hard line soft-wraps into more visual
+    // rows than the viewport is tall, and the caret's visual row starts below
+    // the viewport bottom.
+    editor.update(cx, |editor, cx| {
+                let table = editor
+                    .document
+                    .root_blocks()
+                    .iter()
+                    .find(|block| block.read(cx).kind() == BlockKind::Table)
+                    .expect("a table root block must exist")
+                    .clone();
+                let cell = table
+                    .read(cx)
+                    .table_runtime
+                    .as_ref()
+                    .expect("table runtime")
+                    .rows[0][1]
+                    .clone();
+                assert_eq!(
+                    cell.entity_id(),
+                    cell_id,
+                    "the caret cell must be the same cell"
+                );
+                cell.update(cx, |block, _cx| {
+                    let lines = block
+                        .last_layout
+                        .as_ref()
+                        .expect("the cell must have a layout");
+                    let line = lines.first().expect("the cell must have a line");
+                    assert!(
+                        line.wrap_boundaries().len() >= 1,
+                        "the hard line must soft-wrap"
+                    );
+                    assert!(
+                        f32::from(line.size(block.last_line_height).height)
+                            > f32::from(editor.scroll_handle.bounds().size.height),
+                        "wrapped hard line must be taller than the viewport"
+                    );
+                });
+                let bounds = cell.read(cx).last_bounds;
+                let Some(bounds) = bounds else {
+                    return;
+                };
+                let row_top = cell.read_with(cx, |block, _| {
+                    let line_height = block.last_line_height;
+                    let lines = block
+                        .last_layout
+                        .as_ref()
+                        .expect("the cell must have a layout");
+                    let line = lines.first().expect("the cell must have a line");
+                    let offsets = shaped_row_offsets(line);
+                    let row_index = (0..offsets.len().saturating_sub(1))
+                        .find(|index| caret <= offsets[index + 1])
+                        .unwrap_or_else(|| offsets.len().saturating_sub(2));
+                    bounds.top() + line_height * row_index as f32
+                });
+                assert!(
+                    f32::from(row_top) > f32::from(editor.scroll_handle.bounds().bottom()),
+                    "caret row must start outside the viewport"
+                );
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Round trip through source mode and back.
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Source
+        ),
+        "the first toggle must switch to source mode"
+    );
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(
+            matches!(editor.view_mode, ViewMode::Rendered),
+            "the second toggle must switch back to rendered mode"
+        );
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[0][1]
+            .clone();
+        assert_eq!(
+            cell.read(cx).display_text(),
+            expected_text.as_str(),
+            "restored cell text"
+        );
+        assert_eq!(
+            cell.read(cx).selected_range,
+            caret..caret,
+            "restored cell selection"
+        );
+        assert_eq!(
+            editor.pending_focus,
+            Some(cell.entity_id()),
+            "the restored cell must receive pending focus"
+        );
+    });
+    for _ in 0..12 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a restored table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored table runtime")
+            .rows[0][1]
+            .clone();
+        let bounds = cell
+            .read(cx)
+            .last_bounds
+            .expect("restored cell must be painted");
+        let (row_top, row_bottom) = cell.read_with(cx, |block, _| {
+            let line_height = block.last_line_height;
+            let lines = block
+                .last_layout
+                .as_ref()
+                .expect("restored cell must have a layout");
+            let line = lines.first().expect("restored cell must have a line");
+            let offsets = shaped_row_offsets(line);
+            let row_index = (0..offsets.len().saturating_sub(1))
+                .find(|index| caret <= offsets[index + 1])
+                .unwrap_or_else(|| offsets.len().saturating_sub(2));
+            let row_top = bounds.top() + line_height * row_index as f32;
+            (row_top, row_top + line_height)
+        });
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(row_top) >= f32::from(viewport.top()) - 1.0,
+            "caret row top {:?} must be inside viewport top {:?}",
+            row_top,
+            viewport.top()
+        );
+        assert!(
+            f32::from(row_bottom) <= f32::from(viewport.bottom()) + 1.0,
+            "caret row bottom {:?} must be inside viewport bottom {:?}",
+            row_bottom,
+            viewport.bottom()
+        );
+    });
+}
