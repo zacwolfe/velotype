@@ -18887,3 +18887,108 @@ async fn view_mode_round_trip_keeps_table_cell_caret_visible(cx: &mut TestAppCon
         );
     });
 }
+
+#[gpui::test]
+async fn view_mode_round_trip_preserves_table_cell_selection(cx: &mut TestAppContext) {
+    let markdown = ["| Name | Value |", "| --- | --- |", "| alpha | beta |"].join("\n");
+    let editor = cx.new(|cx| Editor::from_markdown(cx, markdown, None));
+
+    editor.update(cx, |editor, cx| {
+        let table = editor.document.first_root().expect("table root").clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][1]
+            .clone();
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 1..3;
+            block.selection_reversed = true;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Rendered));
+        let restored_table = editor
+            .document
+            .first_root()
+            .expect("restored table")
+            .clone();
+        let restored_cell = restored_table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored runtime")
+            .rows[0][1]
+            .clone();
+        assert_eq!(restored_cell.read(cx).display_text(), "beta");
+        assert_eq!(restored_cell.read(cx).selected_range, 1..3);
+        assert!(restored_cell.read(cx).selection_reversed);
+    });
+}
+
+#[gpui::test]
+async fn view_mode_round_trip_preserves_callout_table_cell_caret(cx: &mut TestAppContext) {
+    let markdown = [
+        "> [!NOTE]",
+        "> | Name | Value |",
+        "> | --- | --- |",
+        "> | alpha | beta |",
+    ]
+    .join("\n");
+    let editor = cx.new(|cx| Editor::from_markdown(cx, markdown, None));
+
+    editor.update(cx, |editor, cx| {
+        let callout = editor.document.first_root().expect("callout root").clone();
+        let table = callout
+            .read(cx)
+            .children
+            .iter()
+            .find(|child| child.read(cx).kind() == BlockKind::Table)
+            .expect("nested table child")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][1]
+            .clone();
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 2..2;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+
+        editor.toggle_view_mode_from_ui(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+
+        editor.toggle_view_mode_from_ui(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Rendered));
+        let restored_callout = editor
+            .document
+            .first_root()
+            .expect("restored callout")
+            .clone();
+        let restored_table = restored_callout
+            .read(cx)
+            .children
+            .iter()
+            .find(|child| child.read(cx).kind() == BlockKind::Table)
+            .expect("restored nested table")
+            .clone();
+        let restored_cell = restored_table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("restored runtime")
+            .rows[0][1]
+            .clone();
+        assert_eq!(restored_cell.read(cx).display_text(), "beta");
+        assert_eq!(restored_cell.read(cx).selected_range, 2..2);
+        assert_eq!(editor.pending_focus, Some(restored_cell.entity_id()));
+    });
+}
