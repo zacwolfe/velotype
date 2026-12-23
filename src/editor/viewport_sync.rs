@@ -128,7 +128,16 @@ impl Editor {
     /// previous frame, and so whether its cached `last_bounds` reflect the
     /// current scroll offset.
     fn painted_in_previous_frame(&self, entity_id: EntityId) -> bool {
-        let Some(visible_index) = self.document.visible_index_for_entity_id(entity_id) else {
+        let Some(visible_index) = self
+            .document
+            .visible_index_for_entity_id(entity_id)
+            .or_else(|| {
+                self.table_cell_binding(entity_id).and_then(|binding| {
+                    self.document
+                        .visible_index_for_entity_id(binding.table_block.entity_id())
+                })
+            })
+        else {
             // Not a windowed row (so never culled); its bounds are as fresh as
             // its last paint.
             return true;
@@ -423,6 +432,21 @@ impl Editor {
             return;
         }
 
+        if !self.painted_in_previous_frame(caret_entity_id) {
+            // The caret's row did not paint last frame (or is a table cell
+            // whose table row did not), so any cached bounds come from a stale
+            // scroll offset. Retry once the next frame measures it, bounded by
+            // the shared scroll-recheck budget.
+            if self.consume_scroll_recheck_attempt() {
+                self.pending_caret_visibility_anchor_offset = Some(anchor_offset);
+                self.pending_caret_visibility_force = force;
+                self.schedule_scroll_recheck(cx);
+            }
+            return;
+        }
+
+        // `row_geometry` yields `None` when `last_bounds`/`last_layout` are
+        // missing, which falls into the bounded-retry path below.
         let row_geometry = {
             let block = caret_entity.read(cx);
             block.last_bounds.and_then(|bounds| {
@@ -482,6 +506,14 @@ impl Editor {
             return;
         }
         self.set_vertical_scroll_offset(clamped_y, cx);
+        // Re-arm so the next frame re-verifies against freshly painted bounds
+        // at the new offset; once the caret row is inside the viewport the
+        // already-visible branch returns without re-arming.
+        if self.consume_scroll_recheck_attempt() {
+            self.pending_caret_visibility_anchor_offset = Some(anchor_offset);
+            self.pending_caret_visibility_force = force;
+            self.schedule_scroll_recheck(cx);
+        }
     }
 
     /// Collects every source span that should count as "in scope" for the
