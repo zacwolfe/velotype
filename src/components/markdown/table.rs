@@ -648,7 +648,10 @@ pub(crate) struct TableRowCell {
 /// `\\` escapes `|` and `\\` (any other escaped char keeps its backslash).
 /// Whitespace-only/empty segments still produce cells so the cell count is
 /// preserved; callers apply their own `>= 2` filtering.
-fn table_row_cells_with_spans(line: &str) -> Option<Vec<TableRowCell>> {
+///
+/// This is the single span-accurate row-cell scanner shared with
+/// `Editor::table_row_cells` in `src/editor/history.rs`.
+pub(crate) fn table_row_cells_with_spans(line: &str) -> Option<Vec<TableRowCell>> {
     let indent = line.bytes().take_while(|b| *b == b' ').count();
     if indent > 3 {
         return None;
