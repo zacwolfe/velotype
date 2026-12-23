@@ -668,7 +668,7 @@ pub(crate) fn table_row_cells_with_spans(line: &str) -> Option<Vec<TableRowCell>
     } else {
         indent
     };
-    let inner_end = indent + rest.trim_end_matches('|').len();
+    let inner_end = indent + rest.strip_suffix('|').unwrap_or(rest).len();
     // A line of only pipes (e.g. "|") has an empty interior slice; emit one
     // empty cell so the cell count always matches `split_table_cells`.
     let mut cells = Vec::new();
@@ -1344,6 +1344,38 @@ mod tests {
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.header[0].serialize_markdown(), "Name");
         assert_eq!(table.rows[1][1].serialize_markdown(), "7");
+    }
+
+    #[test]
+    fn closing_empty_cell_row_and_header_keep_both_columns() {
+        assert_eq!(split_table_cells("|alpha||"), Some(vec!["alpha".to_string(), String::new()]));
+        let cells = table_row_cells_with_spans("|alpha||").expect("cells");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(&"|alpha||"[cells[0].start..cells[0].end], "alpha");
+        assert_eq!(cells[1].content_start, cells[1].content_end);
+        assert!(cells[1].text.is_empty());
+
+        assert_eq!(split_table_cells("| Name ||"), Some(vec!["Name".to_string(), String::new()]));
+        let lines = vec![
+            "| Name ||".to_string(),
+            "| --- | --- |".to_string(),
+            "| alpha | beta |".to_string(),
+        ];
+        let table = parse_table_region(&lines).expect("table should parse");
+        assert_eq!(table.header.len(), 2);
+        assert_eq!(table.header[1].serialize_markdown(), "");
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0][0].serialize_markdown(), "alpha");
+        assert_eq!(table.rows[0][1].serialize_markdown(), "beta");
+
+        assert_eq!(split_table_cells("| |beta|"), Some(vec![String::new(), "beta".to_string()]));
+        assert_eq!(split_table_cells("||beta|"), Some(vec![String::new(), "beta".to_string()]));
+        assert_eq!(split_table_cells("|"), Some(vec![String::new()]));
+        assert_eq!(split_table_cells(r"| a \| b | c |"), Some(vec!["a | b".to_string(), "c".to_string()]));
+        assert_eq!(split_table_cells(""), None);
+        assert_eq!(split_table_cells("    "), None);
+
+        assert_eq!(split_table_cells("| a | b ||"), Some(vec!["a".to_string(), "b".to_string(), String::new()]));
     }
 
     #[test]
