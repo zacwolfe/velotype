@@ -7349,6 +7349,262 @@ async fn switching_view_mode_does_not_scroll_to_the_caret(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+async fn view_mode_toggle_preserves_anchor_without_chasing_an_offscreen_caret(
+    cx: &mut TestAppContext,
+) {
+    init_editor_test_app(cx);
+
+    // ---- Part (a): the anchor survives both toggle directions when the caret
+    // is parked far outside the viewport. An unconditional post-toggle reveal
+    // would chase it and break the anchor; a strict pre-toggle-visibility gate
+    // must not fire here because the outgoing view never framed the caret.
+    let markdown = (0..150)
+        .map(|index| format!("paragraph number {index}\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (editor, cx) =
+        cx.add_window_view(move |_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Put the caret far down the document, then scroll back to the top so the
+    // caret is off screen in both directions of the round trip.
+    editor.update(cx, |editor, cx| {
+        let visible = editor.document.visible_blocks().to_vec();
+        let target = visible[120].entity.clone();
+        target.update(cx, |block, cx| {
+            block.selected_range = 0..0;
+            cx.notify();
+        });
+        editor.active_entity_id = Some(target.entity_id());
+    });
+    for _ in 0..6 {
+        redraw(cx);
+    }
+    editor.update(cx, |editor, _cx| {
+        editor
+            .scroll_handle
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+    });
+    redraw(cx);
+
+    let before_anchor = editor.update(cx, |editor, cx| editor.top_of_viewport_source_offset(cx));
+    assert_eq!(
+        before_anchor, 0,
+        "test starts with the viewport at the very top of the document"
+    );
+    let before_scroll_y = editor.update(cx, |editor, _cx| editor.scroll_handle.offset().y);
+
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Source));
+    });
+    for _ in 0..6 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        let after_anchor = editor.top_of_viewport_source_offset(cx);
+        assert_eq!(
+            after_anchor, before_anchor,
+            "Rendered->Source must keep the same source text at the top of the viewport even \
+             though the caret sits far down the document"
+        );
+        let after = editor.scroll_handle.offset().y;
+        assert!(
+            (f32::from(after) - f32::from(before_scroll_y)).abs() <= 0.5,
+            "Rendered->Source must not chase the off-screen caret: scroll moved from \
+             {before_scroll_y:?} to {after:?}"
+        );
+    });
+
+    editor.update(cx, |editor, cx| {
+        editor.toggle_view_mode(cx);
+        assert!(matches!(editor.view_mode, ViewMode::Rendered));
+    });
+    for _ in 0..6 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        let after_anchor = editor.top_of_viewport_source_offset(cx);
+        assert_eq!(
+            after_anchor, before_anchor,
+            "Source->Rendered must keep the same source text at the top of the viewport even \
+             though the caret sits far down the document"
+        );
+        let after = editor.scroll_handle.offset().y;
+        assert!(
+            (f32::from(after) - f32::from(before_scroll_y)).abs() <= 0.5,
+            "Source->Rendered must not chase the off-screen caret: scroll moved from \
+             {before_scroll_y:?} to {after:?}"
+        );
+    });
+
+    // ---- Part (b): a tall table whose top is framed while the caret sits in a
+    // cell far below the fold. Toggling to Source must reveal the restored caret
+    // line inside the viewport, judged from real painted geometry rather than
+    // stored offsets.
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..6 {
+        lines.push(format!("intro paragraph {i}"));
+    }
+    lines.push("| Name | Value |".to_string());
+    lines.push("| --- | --- |".to_string());
+    for i in 0..60 {
+        lines.push(format!("| alpha {i} | beta {i} |"));
+    }
+    let table_markdown = lines.join("\n");
+    let (editor, cx) = cx.add_window_view(move |_window, cx| {
+        Editor::from_markdown(cx, table_markdown.clone(), None)
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[59][1]
+            .clone();
+        cell.update(cx, |block, _cx| {
+            block.selected_range = 3..3;
+        });
+        editor.active_entity_id = Some(cell.entity_id());
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    // Frame the top of the table at the viewport top so the caret cell sits far
+    // below and off screen.
+    editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let first_cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[0][0]
+            .clone();
+        let bounds = first_cell
+            .read(cx)
+            .last_bounds
+            .expect("first row must be painted");
+        let viewport = editor.scroll_handle.bounds();
+        let desired = editor.scroll_handle.offset().y + (viewport.top() - bounds.top());
+        editor.set_vertical_scroll_offset(desired, cx);
+    });
+    for _ in 0..3 {
+        redraw(cx);
+    }
+
+    let caret_offscreen = editor.update(cx, |editor, cx| {
+        let table = editor
+            .document
+            .root_blocks()
+            .iter()
+            .find(|block| block.read(cx).kind() == BlockKind::Table)
+            .expect("a table root block must exist")
+            .clone();
+        let cell = table
+            .read(cx)
+            .table_runtime
+            .as_ref()
+            .expect("table runtime")
+            .rows[59][1]
+            .clone();
+        let viewport = editor.scroll_handle.bounds();
+        match cell.read(cx).last_bounds {
+            None => true,
+            Some(bounds) => f32::from(bounds.top()) > f32::from(viewport.bottom()),
+        }
+    });
+    assert!(
+        caret_offscreen,
+        "the caret cell must start outside the viewport before the toggle"
+    );
+
+    editor.update(cx, |editor, cx| editor.toggle_view_mode(cx));
+    for _ in 0..8 {
+        redraw(cx);
+    }
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.view_mode),
+            ViewMode::Source
+        ),
+        "the toggle must switch to source mode"
+    );
+
+    editor.update(cx, |editor, cx| {
+        let source = editor
+            .document
+            .first_root()
+            .expect("source block")
+            .clone();
+        let block = source.read(cx);
+        let last_bounds = block.last_bounds.expect("source block must be painted");
+        let last_layout = block
+            .last_layout
+            .as_ref()
+            .expect("source mode populates last_layout");
+        let last_line_height = block.last_line_height;
+        let display_text = block.display_text().to_string();
+        let selected_range = block.selected_range.clone();
+        let selection_reversed = block.selection_reversed;
+        let head = if selection_reversed {
+            selected_range.start
+        } else {
+            selected_range.end
+        };
+        let line_index = display_text[..head.min(display_text.len())]
+            .match_indices('\n')
+            .count();
+        let line_top = last_layout
+            .iter()
+            .take(line_index)
+            .map(|line| line.size(last_line_height).height)
+            .fold(gpui::px(0.0), |acc, height| acc + height);
+        let line_height_total = last_layout[line_index].size(last_line_height).height;
+        let row_top = last_bounds.top() + line_top;
+        let row_bottom = row_top + line_height_total;
+        let viewport = editor.scroll_handle.bounds();
+        assert!(
+            f32::from(row_top) >= f32::from(viewport.top()) - 1.0,
+            "restored Source caret line must be inside the viewport: row top {:?}, viewport \
+             top {:?}",
+            row_top,
+            viewport.top()
+        );
+        assert!(
+            f32::from(row_bottom) <= f32::from(viewport.bottom()) + 1.0,
+            "restored Source caret line must be inside the viewport: row bottom {:?}, viewport \
+             bottom {:?}",
+            row_bottom,
+            viewport.bottom()
+        );
+    });
+}
+
+#[gpui::test]
 async fn source_mode_caret_movement_scrolls_the_viewport(cx: &mut TestAppContext) {
     init_editor_test_app(cx);
     // Regression guard: in source mode the whole document is ONE block, so an
