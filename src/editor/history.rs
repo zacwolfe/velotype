@@ -2,19 +2,6 @@
 
 use super::*;
 
-/// One cell of a parsed table row: its full byte span within the line plus
-/// the span of its whitespace-trimmed content.
-#[derive(Clone, Copy)]
-struct TableCellSpan {
-    /// Full byte span start of the cell segment (kept for span completeness;
-    /// mapping logic only needs `end` and the content span).
-    #[allow(dead_code)]
-    start: usize,
-    end: usize,
-    content_start: usize,
-    content_end: usize,
-}
-
 impl Editor {
     /// Returns a collapsed selection at the start of the source document.
     pub(super) fn empty_selection_snapshot() -> UndoSelectionSnapshot {
@@ -211,58 +198,14 @@ impl Editor {
         }
     }
 
-    /// Parses `line` as a GFM table row with span-accurate cells, mirroring
-    /// `crate::components::markdown::table`'s row rules: at most three leading
-    /// ASCII spaces of indent, optional outer pipes on BOTH sides, `\|` does
-    /// not split, and the segment after the last `|` is a cell only when it
-    /// has non-whitespace content. Returns `None` when the line is not a
-    /// multi-column table row (the same shape as
-    /// `table_row_column_count`'s `>= 2` filter).
-    fn table_row_cells(line: &str) -> Option<Vec<TableCellSpan>> {
-        let indent = line.bytes().take_while(|b| *b == b' ').count();
-        if indent > 3 {
-            return None;
-        }
-        let rest = line[indent..].trim_end();
-        if rest.is_empty() {
-            return None;
-        }
-        let mut cells: Vec<TableCellSpan> = Vec::new();
-        let mut cursor = indent;
-        let mut escaping = false;
-        loop {
-            let mut seg_end = cursor;
-            while seg_end < line.len() {
-                let byte = line.as_bytes()[seg_end];
-                if byte == b'\\' {
-                    escaping = true;
-                    seg_end += 1;
-                } else if byte == b'|' && !escaping {
-                    escaping = false;
-                    break;
-                } else {
-                    escaping = false;
-                    seg_end += 1;
-                }
-            }
-            let seg = &line[cursor..seg_end];
-            let trimmed = seg.trim();
-            if !trimmed.is_empty() {
-                let lead = seg.len() - seg.trim_start().len();
-                let content_start = cursor + lead;
-                let content_end = content_start + trimmed.len();
-                cells.push(TableCellSpan {
-                    start: cursor,
-                    end: seg_end,
-                    content_start,
-                    content_end,
-                });
-            }
-            if seg_end >= line.len() {
-                break;
-            }
-            cursor = seg_end + 1; // skip the `|` delimiter
-        }
+    /// Delegates to the shared span-accurate table row parser, which preserves
+    /// empty and whitespace-only cells: `| |beta|`, `||beta|`, and
+    /// `|  | beta |` each yield an empty cell followed by `beta`.
+    /// The `>= 2` filter mirrors `table_row_column_count`.
+    fn table_row_cells(
+        line: &str,
+    ) -> Option<Vec<crate::components::markdown::table::TableRowCell>> {
+        let cells = crate::components::markdown::table::table_row_cells_with_spans(line)?;
         (cells.len() >= 2).then_some(cells)
     }
 
