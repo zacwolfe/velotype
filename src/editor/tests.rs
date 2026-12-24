@@ -472,6 +472,284 @@ async fn document_present_on_the_first_frame_is_measured_at_the_real_width(
     });
 }
 
+/// Builds one PNG chunk (length, type, payload, CRC-32) for the test fixtures.
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::with_capacity(data.len() + 12);
+    chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(kind);
+    chunk.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in &chunk[4..chunk.len() - 4] {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    chunk.extend_from_slice(&(!crc).to_be_bytes());
+    chunk
+}
+
+/// Writes a valid RGB PNG with the given pixel size so the editor's header
+/// probe and GPUI's decoder both agree on its natural dimensions.
+fn write_test_png(path: &std::path::Path, width: u32, height: u32) {
+    use std::io::Write;
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(2); // color type: truecolor RGB
+    ihdr.extend_from_slice(&[0, 0, 0]); // compression, filter, interlace
+
+    let mut raw = Vec::with_capacity(height as usize * (1 + width as usize * 3));
+    for _ in 0..height {
+        raw.push(0); // no filter
+        for _ in 0..width {
+            raw.extend_from_slice(&[0x80, 0x40, 0x20]);
+        }
+    }
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&raw)
+        .expect("compress png scanlines");
+    let idat = encoder.finish().expect("finish png deflate stream");
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    fs::write(path, png).expect("write test png");
+}
+
+/// A standalone image followed by a trailing paragraph: the trailing row keeps
+/// the image row from being the run's last row, so its measured footprint is
+/// cached in `row_stride_cache` like a real reading session.
+fn image_column_fit_markdown(image_path: &std::path::Path) -> String {
+    format!("![wide]( {} )\n\ntail paragraph after the image\n", image_path.display())
+}
+
+/// The paragraph-block column budget the render path uses for standalone
+/// images: the centered column minus the block's horizontal padding.
+fn paragraph_image_column_budget(viewport_width: f32) -> f32 {
+    let theme = Theme::default_theme();
+    let d = &theme.dimensions;
+    let column = Editor::centered_column_width(viewport_width, d);
+    (column - d.block_padding_x * 2.0).max(160.0)
+}
+
+/// Mounts an image document, drives frames until the image row's footprint is
+/// measured, and returns the measured row stride plus the theme dimensions the
+/// render path budgets against. The stride spans from this row's top to the
+/// next row's top, so it includes the inter-row `block_gap` on top of the
+/// block's own padded height.
+fn mount_image_document_and_measure_stride(
+    cx: &mut TestAppContext,
+    markdown: String,
+) -> (f32, f32, f32, f32, f32) {
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let (stride, padding_y, min_height, block_gap) = editor.read_with(cx, |editor, _cx| {
+        let image_id = editor.document.first_root().expect("root block").entity_id();
+        let stride = editor
+            .row_stride_cache
+            .get(&image_id)
+            .copied()
+            .expect("the image row's measured footprint must be cached");
+        let theme = Theme::default_theme();
+        (
+            stride,
+            theme.dimensions.block_padding_y,
+            theme.dimensions.block_min_height,
+            theme.dimensions.block_gap,
+        )
+    });
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    (stride, padding_y, min_height, block_gap, viewport_width)
+}
+
+/// Converts a measured row stride into the image's fitted display height: the
+/// stride covers the block's padded box plus the next row's top gap.
+fn image_height_from_stride(stride: f32, padding_y: f32, block_gap: f32) -> f32 {
+    (stride - padding_y * 2.0 - block_gap).max(0.0)
+}
+
+#[gpui::test]
+async fn image_block_fits_document_column_at_default_width(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-image-fit-wide-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("wide.png");
+    // 1600x800: natural width far beyond any centered column, 2:1 ratio.
+    write_test_png(&image_path, 1600, 800);
+    let markdown = image_column_fit_markdown(&image_path);
+
+    let (stride, padding_y, min_height, block_gap, viewport_width) =
+        mount_image_document_and_measure_stride(cx, markdown);
+
+    let budget = paragraph_image_column_budget(viewport_width);
+    let image_height = image_height_from_stride(stride, padding_y, block_gap);
+    // The fitted image must never be taller than the column budget allows:
+    // at 2:1 the height is half the width, so width = 2 * height <= budget.
+    let implied_width = image_height * (1600.0 / 800.0);
+    assert!(
+        implied_width <= budget + 0.5,
+        "rendered image width {implied_width} exceeds the {budget}px column budget (stride {stride}, padding {padding_y})"
+    );
+    assert!(
+        image_height >= min_height || stride >= min_height,
+        "the image row must reflect the fitted image, not the minimum block height"
+    );
+    // Ratio preserved: the measured footprint must match the 2:1 fit exactly,
+    // capped by the root image height ceiling the render path applies.
+    let max_height = Theme::default_theme().dimensions.image_root_max_height;
+    let expected_height = (budget / 2.0).min(max_height);
+    assert!(
+        (image_height - expected_height).abs() < 1.5,
+        "fitted image height {image_height} must match the column fit {expected_height} (stride {stride})"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+async fn image_block_fits_document_column_when_window_narrows(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-image-fit-narrow-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("wide.png");
+    write_test_png(&image_path, 1600, 800);
+    let markdown = image_column_fit_markdown(&image_path);
+
+    // Default-width measurement first, for the strict shrink comparison.
+    init_editor_test_app(cx);
+    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let default_stride = editor.read_with(cx, |editor, _cx| {
+        let image_id = editor.document.first_root().expect("root block").entity_id();
+        editor
+            .row_stride_cache
+            .get(&image_id)
+            .copied()
+            .expect("the image row's measured footprint must be cached")
+    });
+    let default_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let default_budget = paragraph_image_column_budget(default_width);
+    drop(editor);
+
+    // Same document in a narrower window: the fitted image must shrink.
+    let narrow_width = 560.0f32;
+    let handle = cx.open_window(
+        gpui::size(gpui::px(narrow_width), gpui::px(800.0)),
+        |_window, cx| Editor::from_markdown(cx, markdown, None),
+    );
+    let narrow_editor = handle.root(cx).expect("narrow window root");
+    let mut narrow_cx = VisualTestContext::from_window(handle.into(), cx);
+    for _ in 0..4 {
+        redraw(&mut narrow_cx);
+    }
+    let narrow_stride = narrow_editor.read_with(&mut narrow_cx, |editor, _cx| {
+        let image_id = editor.document.first_root().expect("root block").entity_id();
+        editor
+            .row_stride_cache
+            .get(&image_id)
+            .copied()
+            .expect("the image row's measured footprint must be cached")
+    });
+
+    let theme = Theme::default_theme();
+    let padding_y = theme.dimensions.block_padding_y;
+    let block_gap = theme.dimensions.block_gap;
+    let narrow_budget = paragraph_image_column_budget(narrow_width);
+    let default_image_height = image_height_from_stride(default_stride, padding_y, block_gap);
+    let narrow_image_height = image_height_from_stride(narrow_stride, padding_y, block_gap);
+    let default_implied_width = default_image_height * (1600.0 / 800.0);
+    let narrow_implied_width = narrow_image_height * (1600.0 / 800.0);
+
+    assert!(
+        narrow_implied_width < default_implied_width,
+        "narrowing the window must shrink the fitted image: {narrow_implied_width} vs {default_implied_width}"
+    );
+    assert!(
+        narrow_implied_width <= narrow_budget + 0.5,
+        "narrow-window image width {narrow_implied_width} exceeds the {narrow_budget}px budget"
+    );
+    assert!(
+        default_implied_width <= default_budget + 0.5,
+        "default-window image width {default_implied_width} exceeds the {default_budget}px budget"
+    );
+    // Ratio preserved at the narrow width too: height matches the 2:1 fit,
+    // capped by the root image height ceiling the render path applies.
+    let max_height = theme.dimensions.image_root_max_height;
+    let expected_narrow_height = (narrow_budget / 2.0).min(max_height);
+    assert!(
+        (narrow_image_height - expected_narrow_height).abs() < 1.5,
+        "narrow fitted image height {narrow_image_height} must match the column fit {expected_narrow_height} (stride {narrow_stride})"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+async fn small_image_is_not_upscaled_past_natural_size_fits_document_column(
+    cx: &mut TestAppContext,
+) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-image-fit-small-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("small.png");
+    // 100x50: narrower than any column, 2:1 ratio.
+    write_test_png(&image_path, 100, 50);
+    let markdown = image_column_fit_markdown(&image_path);
+
+    let (stride, padding_y, _min_height, block_gap, viewport_width) =
+        mount_image_document_and_measure_stride(cx, markdown);
+
+    let budget = paragraph_image_column_budget(viewport_width);
+    assert!(
+        budget > 100.0,
+        "fixture requires a column wider than the small image, got {budget}"
+    );
+    let image_height = image_height_from_stride(stride, padding_y, block_gap);
+    // No upscaling: the measured footprint must match the natural 100x50 box.
+    assert!(
+        (image_height - 50.0).abs() < 1.5,
+        "small image must keep its natural 50px height, measured {image_height} (stride {stride})"
+    );
+    let implied_width = image_height * (100.0 / 50.0);
+    assert!(
+        (implied_width - 100.0).abs() < 3.0,
+        "small image must keep its natural 100px width, implied {implied_width}"
+    );
+    assert!(
+        implied_width <= budget,
+        "natural width must stay within the column budget"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn about_dialog_body_lines_include_repository_and_star_message() {
     let strings = I18nStrings::zh_cn();
