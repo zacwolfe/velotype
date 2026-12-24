@@ -818,6 +818,10 @@ struct MermaidColumnFitGeometry {
     display_width: f32,
     display_height: f32,
     display_scale: f32,
+    /// The display SVG file path the production render path uses, which is
+    /// also the painted-media probe key `render_mermaid_content` records the
+    /// mounted diagram's bounds under.
+    display_path: String,
 }
 
 fn measure_mermaid_column_fit_geometry(
@@ -858,7 +862,370 @@ fn measure_mermaid_column_fit_geometry(
         display_width: display.display_width,
         display_height: display.display_height,
         display_scale: display.display_scale,
+        display_path: display.path.to_string_lossy().into_owned(),
     }
+}
+
+/// Reads the mermaid block's `record.id` from the mounted document, so tests
+/// can address the probe's `mermaid-scroll-<block id>` branch marker. The
+/// fixture document is a single fenced mermaid block, so the mermaid block is
+/// the first root block; the kind check keeps the helper honest if the fixture
+/// ever grows sibling blocks.
+fn mounted_mermaid_block_record_id(
+    editor: &Entity<Editor>,
+    cx: &impl gpui::AppContext,
+) -> uuid::Uuid {
+    let roots = editor.read_with(cx, |editor, _cx| editor.document.root_blocks().to_vec());
+    let mermaid = roots
+        .iter()
+        .find(|block| {
+            block.read_with(cx, |block, _cx| block.kind() == BlockKind::MermaidBlock)
+        })
+        .expect("fixture must contain a mermaid block");
+    mermaid.read_with(cx, |block, _cx| block.record.id)
+}
+
+/// Asserts the painted mermaid diagram is horizontally centered inside its
+/// block's content box. Unfocused mermaid blocks never populate
+/// `Block::last_bounds` (the render path clears it), so the block box is
+/// reconstructed from the same centered-column geometry the render path
+/// budgets against: the column is centered in the viewport and the block's
+/// content area is the column minus its horizontal padding, itself centered
+/// inside the column. Both insets (diagram-left to content-left, content-right
+/// to diagram-right) must match within a small tolerance; this also fails if
+/// the `overflow_x_scroll` branch laid the diagram out left-aligned.
+fn assert_painted_mermaid_horizontally_centered(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    viewport_width: f32,
+) {
+    let theme = Theme::default_theme();
+    let d = &theme.dimensions;
+    let column_width = Editor::centered_column_width(viewport_width, d);
+    let column_left = (viewport_width - column_width) / 2.0;
+    let content_left = column_left + d.block_padding_x;
+    let content_right = column_left + column_width - d.block_padding_x;
+    let diagram_left = f32::from(bounds.origin.x);
+    let diagram_right = diagram_left + f32::from(bounds.size.width);
+    let left_inset = diagram_left - content_left;
+    let right_inset = content_right - diagram_right;
+    let tolerance = 2.0f32;
+    assert!(
+        (left_inset - right_inset).abs() <= tolerance,
+        "painted mermaid diagram must be centered in its block: left inset {left_inset} vs right inset {right_inset} (diagram {diagram_left}..{diagram_right}, content {content_left}..{content_right})"
+    );
+}
+
+/// Mounted counterpart of the display-geometry column-fit tests: asserts the
+/// *mounted* Mermaid diagram's real painted bounds (recorded by the
+/// `painted_media_bounds` probe during the block's actual render) fit the
+/// document column, preserve the intrinsic aspect ratio, stay centered inside
+/// the block, and that the block did NOT take the `overflow_x_scroll`
+/// fallback branch (the probe's `mermaid-scroll-<block id>` marker is absent).
+#[gpui::test]
+async fn mounted_mermaid_diagram_fits_document_column_at_default_width(cx: &mut TestAppContext) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    // Mount the document first: the harness's `TestAppContext::update` only
+    // exposes the app (no window), so the viewport width must come from the
+    // actual mounted window. The mount helper clears the probe before the
+    // first frame and drives the frames, so the recorded bounds belong to this
+    // document's diagram.
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let record_id = mounted_mermaid_block_record_id(&editor, cx);
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+
+    // Derive the probe key and expected geometry through the production
+    // render path: the probe records the diagram's bounds under the rendered
+    // display SVG's path string, which `measure_mermaid_column_fit_geometry`
+    // exposes as `display_path`.
+    let budget = paragraph_image_column_budget(viewport_width);
+    let geometry = measure_mermaid_column_fit_geometry(&markdown, budget, viewport_width);
+    let bounds = crate::components::Block::painted_media_bounds_for_test(&geometry.display_path)
+        .expect("the mermaid probe must record the painted diagram bounds after mounting");
+    let mounted_viewport_width = viewport_width;
+
+    let painted_width = f32::from(bounds.size.width);
+    let painted_height = f32::from(bounds.size.height);
+
+    // The fixture must be demonstrably wider than the centered column, or the
+    // fit assertions below would prove nothing.
+    assert!(
+        geometry.intrinsic_width > budget,
+        "fixture requires a diagram wider than the centered column: intrinsic {} vs budget {budget}",
+        geometry.intrinsic_width
+    );
+
+    // The mounted diagram's painted width must fit the column budget.
+    assert!(
+        painted_width <= budget + 0.5,
+        "painted mermaid width {painted_width} exceeds the {budget}px column budget"
+    );
+    // And must match the production display geometry the probe key came from.
+    assert!(
+        (painted_width - geometry.display_width).abs() <= 1.5,
+        "painted mermaid width {painted_width} must match the production display width {}",
+        geometry.display_width
+    );
+    assert!(
+        (painted_height - geometry.display_height).abs() <= 1.5,
+        "painted mermaid height {painted_height} must match the production display height {}",
+        geometry.display_height
+    );
+
+    // Uniform scale preserves the intrinsic aspect ratio within 1% or 0.5px.
+    let intrinsic_ratio = geometry.intrinsic_height / geometry.intrinsic_width;
+    let painted_ratio = painted_height / painted_width;
+    assert!(
+        (painted_ratio - intrinsic_ratio).abs() <= intrinsic_ratio * 0.01
+            || (painted_height - geometry.intrinsic_height * painted_width
+                / geometry.intrinsic_width)
+                .abs()
+                <= 0.5,
+        "painted mermaid ratio {painted_ratio} deviates from the intrinsic {intrinsic_ratio} ratio"
+    );
+
+    // The diagram must be centered inside the block; this also fails if the
+    // scroll branch laid it out left-aligned.
+    assert_painted_mermaid_horizontally_centered(bounds, mounted_viewport_width);
+
+    // The block must NOT have taken the `overflow_x_scroll` branch: the probe
+    // records a `mermaid-scroll-<block id>` marker only on that branch.
+    let scroll_key = format!("mermaid-scroll-{record_id}");
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&scroll_key).is_none(),
+        "the mounted mermaid block must not take the overflow_x_scroll branch (probe marker {scroll_key} is present)"
+    );
+}
+
+/// The mounted diagram must shrink strictly when the window narrows, grow
+/// back when a second default-size window is opened (the harness cannot
+/// resize an existing window, so a fresh default-size window is the
+/// deterministic way to prove the fit grows back), stay within each viewport's
+/// own budget, preserve the intrinsic ratio in every phase, and never take the
+/// `overflow_x_scroll` branch.
+#[gpui::test]
+async fn mounted_mermaid_diagram_fits_document_column_across_viewport_phases(
+    cx: &mut TestAppContext,
+) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    // Phase 1: default-width window. Mount first so the viewport width comes
+    // from the actual mounted window (the harness's `TestAppContext::update`
+    // only exposes the app, not a window); the mount helper clears the probe
+    // before the first frame.
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let default_record_id = mounted_mermaid_block_record_id(&editor, cx);
+    let default_viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let default_budget = paragraph_image_column_budget(default_viewport_width);
+    let default_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, default_budget, default_viewport_width);
+    let default_bounds = crate::components::Block::painted_media_bounds_for_test(
+        &default_geometry.display_path,
+    )
+    .expect("default-window mermaid probe must record painted bounds");
+    let default_mounted_width = default_viewport_width;
+    let default_painted_width = f32::from(default_bounds.size.width);
+    assert!(
+        default_painted_width <= default_budget + 0.5,
+        "default-window painted mermaid width {default_painted_width} exceeds the {default_budget}px budget"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&format!(
+            "mermaid-scroll-{default_record_id}"
+        ))
+        .is_none(),
+        "the default-width mounted mermaid block must not take the overflow_x_scroll branch"
+    );
+    assert_painted_mermaid_horizontally_centered(default_bounds, default_mounted_width);
+
+    // Phase 2: narrow window. The fitted diagram must shrink strictly.
+    let narrow_width = 560.0f32;
+    let handle = cx.open_window(
+        gpui::size(gpui::px(narrow_width), gpui::px(800.0)),
+        |_window, cx| Editor::from_markdown(cx, markdown.clone(), None),
+    );
+    let mut narrow_cx = VisualTestContext::from_window(handle.into(), cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(&mut narrow_cx);
+    }
+    let narrow_viewport_width =
+        narrow_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let narrow_budget = paragraph_image_column_budget(narrow_viewport_width);
+    let narrow_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, narrow_budget, narrow_viewport_width);
+    let narrow_bounds = crate::components::Block::painted_media_bounds_for_test(
+        &narrow_geometry.display_path,
+    )
+    .expect("narrow-window mermaid probe must record painted bounds");
+    let narrow_painted_width = f32::from(narrow_bounds.size.width);
+    assert!(
+        narrow_painted_width < default_painted_width,
+        "narrowing the window must shrink the painted mermaid diagram: {narrow_painted_width} vs {default_painted_width}"
+    );
+    assert!(
+        narrow_painted_width <= narrow_budget + 0.5,
+        "narrow-window painted mermaid width {narrow_painted_width} exceeds the {narrow_budget}px budget"
+    );
+    let narrow_ratio = f32::from(narrow_bounds.size.height) / narrow_painted_width;
+    let intrinsic_ratio =
+        narrow_geometry.intrinsic_height / narrow_geometry.intrinsic_width;
+    assert!(
+        (narrow_ratio - intrinsic_ratio).abs() <= intrinsic_ratio * 0.01
+            || (f32::from(narrow_bounds.size.height)
+                - narrow_geometry.intrinsic_height * narrow_painted_width
+                    / narrow_geometry.intrinsic_width)
+                .abs()
+                <= 0.5,
+        "narrow-window painted mermaid ratio {narrow_ratio} deviates from the intrinsic {intrinsic_ratio} ratio"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&format!(
+            "mermaid-scroll-{default_record_id}"
+        ))
+        .is_none(),
+        "the narrow-window mounted mermaid block must not take the overflow_x_scroll branch"
+    );
+    assert_painted_mermaid_horizontally_centered(narrow_bounds, narrow_viewport_width);
+
+    // Phase 3: widened again via a second default-size window (the harness
+    // cannot resize an existing window). The fitted diagram must grow back.
+    let wide_handle = cx.open_window(
+        gpui::size(gpui::px(default_viewport_width), gpui::px(800.0)),
+        |_window, cx| Editor::from_markdown(cx, markdown.clone(), None),
+    );
+    let mut wide_cx = VisualTestContext::from_window(wide_handle.into(), &mut narrow_cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(&mut wide_cx);
+    }
+    let wide_viewport_width =
+        wide_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let wide_budget = paragraph_image_column_budget(wide_viewport_width);
+    let wide_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, wide_budget, wide_viewport_width);
+    let wide_bounds = crate::components::Block::painted_media_bounds_for_test(
+        &wide_geometry.display_path,
+    )
+    .expect("widened-window mermaid probe must record painted bounds");
+    let wide_painted_width = f32::from(wide_bounds.size.width);
+    assert!(
+        wide_painted_width > narrow_painted_width,
+        "widening the window must grow the painted mermaid diagram back: {wide_painted_width} vs {narrow_painted_width}"
+    );
+    assert!(
+        wide_painted_width <= wide_budget + 0.5,
+        "widened-window painted mermaid width {wide_painted_width} exceeds the {wide_budget}px budget"
+    );
+    let wide_ratio = f32::from(wide_bounds.size.height) / wide_painted_width;
+    assert!(
+        (wide_ratio - intrinsic_ratio).abs() <= intrinsic_ratio * 0.01
+            || (f32::from(wide_bounds.size.height)
+                - narrow_geometry.intrinsic_height * wide_painted_width
+                    / narrow_geometry.intrinsic_width)
+                .abs()
+                <= 0.5,
+        "widened-window painted mermaid ratio {wide_ratio} deviates from the intrinsic {intrinsic_ratio} ratio"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&format!(
+            "mermaid-scroll-{default_record_id}"
+        ))
+        .is_none(),
+        "the widened-window mounted mermaid block must not take the overflow_x_scroll branch"
+    );
+    assert_painted_mermaid_horizontally_centered(wide_bounds, wide_viewport_width);
+}
+
+/// A second frame pass of the same narrow document must yield identical
+/// painted diagram bounds: the display-cache-hit sizing fix means the cached
+/// display SVG's recorded size is reused verbatim instead of being re-derived
+/// (and possibly re-clamped) on every frame. The first pass is a cache miss
+/// because the display cache entry is cleared before the first render.
+#[gpui::test]
+async fn mounted_mermaid_diagram_fits_document_column_second_frame_pass_is_stable(
+    cx: &mut TestAppContext,
+) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    // Narrow window, with the display cache entry cleared so the first frame
+    // pass is a cache miss.
+    init_editor_test_app(cx);
+    let narrow_width = 560.0f32;
+    let handle = cx.open_window(
+        gpui::size(gpui::px(narrow_width), gpui::px(800.0)),
+        |_window, cx| Editor::from_markdown(cx, markdown.clone(), None),
+    );
+    let mut narrow_cx = VisualTestContext::from_window(handle.into(), cx);
+    let narrow_viewport_width =
+        narrow_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let narrow_budget = paragraph_image_column_budget(narrow_viewport_width);
+    let geometry = measure_mermaid_column_fit_geometry(&markdown, narrow_budget, narrow_viewport_width);
+
+    // The geometry measurement above rebuilt the display cache entry, so clear
+    // it again at the narrow scale to make the first frame pass a genuine
+    // cache miss: the mounted render path must rebuild the display SVG itself.
+    {
+        use crate::components::mermaid::{
+            MermaidPalette, parse_mermaid_fence_source,
+        };
+        let source =
+            parse_mermaid_fence_source(&markdown).expect("fixture must contain a mermaid fence");
+        let palette = MermaidPalette::from_theme(&Theme::default_theme());
+        clear_mermaid_display_cache_entry(&source.body, geometry.display_scale, &palette);
+    }
+
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(&mut narrow_cx);
+    }
+    let first_pass = crate::components::Block::painted_media_bounds_for_test(
+        &geometry.display_path,
+    )
+    .expect("first-pass mermaid probe must record painted bounds");
+    let first_width = f32::from(first_pass.size.width);
+    assert!(
+        first_width <= narrow_budget + 0.5,
+        "first-pass painted mermaid width {first_width} exceeds the {narrow_budget}px budget"
+    );
+
+    // Second frame pass: same document, same window, display cache now warm.
+    // The painted diagram dimensions must be unchanged.
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(&mut narrow_cx);
+    }
+    let second_pass = crate::components::Block::painted_media_bounds_for_test(
+        &geometry.display_path,
+    )
+    .expect("second-pass mermaid probe must record painted bounds");
+    assert_eq!(
+        second_pass.size.width, first_pass.size.width,
+        "second frame pass must not change the painted mermaid width: {:?} vs {:?}",
+        second_pass.size.width, first_pass.size.width
+    );
+    assert_eq!(
+        second_pass.size.height, first_pass.size.height,
+        "second frame pass must not change the painted mermaid height: {:?} vs {:?}",
+        second_pass.size.height, first_pass.size.height
+    );
+    assert_eq!(
+        second_pass.origin.x, first_pass.origin.x,
+        "second frame pass must not move the painted mermaid diagram horizontally: {:?} vs {:?}",
+        second_pass.origin.x, first_pass.origin.x
+    );
 }
 
 /// Deletes the cached Mermaid display SVG that the production path would
