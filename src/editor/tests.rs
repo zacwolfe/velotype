@@ -885,6 +885,22 @@ fn mounted_mermaid_block_record_id(
     mermaid.read_with(cx, |block, _cx| block.record.id)
 }
 
+/// Resolves the mounted Mermaid block's `record.id` from the editor entity
+/// mounted in the window behind `handle` (the handle returned by
+/// `cx.open_window`), never from any other window's editor. Each window
+/// opened by the viewport-phase tests gets its own editor document, so its
+/// mermaid block has its own id and the `mermaid-scroll-<id>` probe marker
+/// must be queried with THAT window's id.
+fn mounted_mermaid_block_record_id_for_window(
+    handle: &gpui::WindowHandle<Editor>,
+    cx: &mut gpui::VisualTestContext,
+) -> uuid::Uuid {
+    let editor = handle
+        .entity(cx)
+        .expect("the window must expose its mounted editor root view");
+    mounted_mermaid_block_record_id(&editor, cx)
+}
+
 /// Asserts the painted mermaid diagram is horizontally centered inside its
 /// block's content box. Unfocused mermaid blocks never populate
 /// `Block::last_bounds` (the render path clears it), so the block box is
@@ -1063,6 +1079,13 @@ async fn mounted_mermaid_diagram_fits_document_column_across_viewport_phases(
     }
     let narrow_viewport_width =
         narrow_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    // Resolve the narrow window's OWN mounted mermaid block id: the marker
+    // must be queried per window, not with the default window's id.
+    let narrow_record_id = mounted_mermaid_block_record_id_for_window(&handle, &mut narrow_cx);
+    assert_ne!(
+        narrow_record_id, default_record_id,
+        "the narrow window's mermaid block must be a distinct block from the default window's"
+    );
     let narrow_budget = paragraph_image_column_budget(narrow_viewport_width);
     let narrow_geometry =
         measure_mermaid_column_fit_geometry(&markdown, narrow_budget, narrow_viewport_width);
@@ -1093,7 +1116,7 @@ async fn mounted_mermaid_diagram_fits_document_column_across_viewport_phases(
     );
     assert!(
         crate::components::Block::painted_media_bounds_for_test(&format!(
-            "mermaid-scroll-{default_record_id}"
+            "mermaid-scroll-{narrow_record_id}"
         ))
         .is_none(),
         "the narrow-window mounted mermaid block must not take the overflow_x_scroll branch"
@@ -1113,6 +1136,17 @@ async fn mounted_mermaid_diagram_fits_document_column_across_viewport_phases(
     }
     let wide_viewport_width =
         wide_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    // Resolve the widened window's OWN mounted mermaid block id and assert it
+    // differs from both earlier windows' ids.
+    let wide_record_id = mounted_mermaid_block_record_id_for_window(&wide_handle, &mut wide_cx);
+    assert_ne!(
+        wide_record_id, default_record_id,
+        "the widened window's mermaid block must be a distinct block from the default window's"
+    );
+    assert_ne!(
+        wide_record_id, narrow_record_id,
+        "the widened window's mermaid block must be a distinct block from the narrow window's"
+    );
     let wide_budget = paragraph_image_column_budget(wide_viewport_width);
     let wide_geometry =
         measure_mermaid_column_fit_geometry(&markdown, wide_budget, wide_viewport_width);
@@ -1141,7 +1175,7 @@ async fn mounted_mermaid_diagram_fits_document_column_across_viewport_phases(
     );
     assert!(
         crate::components::Block::painted_media_bounds_for_test(&format!(
-            "mermaid-scroll-{default_record_id}"
+            "mermaid-scroll-{wide_record_id}"
         ))
         .is_none(),
         "the widened-window mounted mermaid block must not take the overflow_x_scroll branch"
@@ -1171,6 +1205,9 @@ async fn mounted_mermaid_diagram_fits_document_column_second_frame_pass_is_stabl
     let mut narrow_cx = VisualTestContext::from_window(handle.into(), cx);
     let narrow_viewport_width =
         narrow_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    // Resolve this window's OWN mounted mermaid block id so the scroll marker
+    // is asserted absent for the narrow window's block, not the default one.
+    let narrow_record_id = mounted_mermaid_block_record_id_for_window(&handle, &mut narrow_cx);
     let narrow_budget = paragraph_image_column_budget(narrow_viewport_width);
     let geometry = measure_mermaid_column_fit_geometry(&markdown, narrow_budget, narrow_viewport_width);
 
@@ -1200,6 +1237,13 @@ async fn mounted_mermaid_diagram_fits_document_column_second_frame_pass_is_stabl
         first_width <= narrow_budget + 0.5,
         "first-pass painted mermaid width {first_width} exceeds the {narrow_budget}px budget"
     );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&format!(
+            "mermaid-scroll-{narrow_record_id}"
+        ))
+        .is_none(),
+        "the first frame pass must not take the overflow_x_scroll branch"
+    );
 
     // Second frame pass: same document, same window, display cache now warm.
     // The painted diagram dimensions must be unchanged.
@@ -1225,6 +1269,13 @@ async fn mounted_mermaid_diagram_fits_document_column_second_frame_pass_is_stabl
         second_pass.origin.x, first_pass.origin.x,
         "second frame pass must not move the painted mermaid diagram horizontally: {:?} vs {:?}",
         second_pass.origin.x, first_pass.origin.x
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&format!(
+            "mermaid-scroll-{narrow_record_id}"
+        ))
+        .is_none(),
+        "the second frame pass must not take the overflow_x_scroll branch"
     );
 }
 
