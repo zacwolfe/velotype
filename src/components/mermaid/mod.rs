@@ -316,7 +316,7 @@ fn render_mermaid_svg_for_display_with(
                 display_path.display()
             )
         })?;
-        let size = mermaid_svg_intrinsic_size(&svg)?;
+        let size = mermaid_svg_display_size(&svg)?;
         return Ok(MermaidSvgRender {
             path: display_path,
             svg,
@@ -535,6 +535,27 @@ pub(crate) fn scale_mermaid_svg_for_display(
 fn mermaid_svg_intrinsic_size(svg: &str) -> anyhow::Result<MermaidSvgSize> {
     let (start, end) = svg_root_tag_range(svg)?;
     svg_root_size(&svg[start..end])
+}
+
+/// Reads display dimensions from a cached display SVG.
+///
+/// Prefers the root element's explicit numeric `width`/`height` attributes,
+/// because the display rewriter keeps the original `viewBox` while writing
+/// fitted dimensions there. Falls back to the viewBox-first intrinsic size
+/// when explicit numeric dimensions are missing (e.g. responsive bases).
+fn mermaid_svg_display_size(svg: &str) -> anyhow::Result<MermaidSvgSize> {
+    let (start, end) = svg_root_tag_range(svg)?;
+    let root_tag = &svg[start..end];
+    let width = svg_root_attr(root_tag, "width")
+        .as_deref()
+        .and_then(parse_svg_length);
+    let height = svg_root_attr(root_tag, "height")
+        .as_deref()
+        .and_then(parse_svg_length);
+    match (width, height) {
+        (Some(width), Some(height)) => Ok(MermaidSvgSize { width, height }),
+        _ => mermaid_svg_intrinsic_size(svg),
+    }
 }
 
 /// Locates the SVG opening tag while respecting quoted `>` characters.
@@ -1211,11 +1232,103 @@ mod tests {
                 .expect("cached render");
         assert_eq!(renderer_calls(&source.body), 1);
         assert_eq!(second.path, display_path);
-        assert_eq!(second.display_width, first.display_width);
-        assert_eq!(second.display_height, first.display_height);
+        // The cached SVG stores dimensions rounded to three decimals, so
+        // compare with a small tolerance.
+        assert!((second.display_width - first.display_width).abs() < 0.01);
+        assert!((second.display_height - first.display_height).abs() < 0.01);
 
         remove_cache_file(&display_path);
         remove_cache_file(&base_path);
+    }
+
+    #[test]
+    fn oversized_display_cache_hit_reports_fitted_dimensions() {
+        let body = std::iter::once("flowchart LR".to_string())
+            .chain((0..24).map(|index| {
+                format!(
+                    "A{index}[Node {index} with a long descriptive label] --> B{}",
+                    index + 1
+                )
+            }))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = MermaidSource {
+            raw: format!("```mermaid\n{body}\n```"),
+            body: body.clone(),
+            info: "mermaid".to_string(),
+        };
+        let palette = test_palette();
+        let available_width = 240.0;
+
+        let base_key = mermaid_cache_key(&body, &palette);
+        let base_path = mermaid_base_cache_path(&base_key).expect("base path");
+        remove_cache_file(&base_path);
+
+        let first = render_mermaid_svg_for_display_with(
+            &source,
+            available_width,
+            960.0,
+            &palette,
+            test_renderer,
+        )
+        .expect("first render");
+        assert!(first.display_scale < 1.0);
+        assert!(first.display_width <= available_width + 0.5);
+
+        // Sanity check the fixture: the intrinsic width must exceed the budget.
+        let intrinsic_width = first.display_width / first.display_scale;
+        assert!(intrinsic_width > available_width);
+
+        let second = render_mermaid_svg_for_display_with(
+            &source,
+            available_width,
+            960.0,
+            &palette,
+            test_renderer,
+        )
+        .expect("cached render");
+        // The second render must be a display-cache hit.
+        assert_eq!(second.path, first.path);
+        // The cached SVG stores dimensions rounded to three decimals, so
+        // compare with a small tolerance.
+        assert!((second.display_width - first.display_width).abs() < 0.01);
+        assert!((second.display_height - first.display_height).abs() < 0.01);
+        assert_eq!(second.display_scale, first.display_scale);
+        assert!(second.display_width <= available_width + 0.5);
+
+        // Both renders report dimensions equal to intrinsic size * scale.
+        for rendered in [&first, &second] {
+            assert!((rendered.display_width - intrinsic_width * rendered.display_scale).abs() < 0.5);
+            let intrinsic_height = first.display_height / first.display_scale;
+            assert!(
+                (rendered.display_height - intrinsic_height * rendered.display_scale).abs() < 0.5
+            );
+        }
+
+        remove_cache_file(&second.path);
+        remove_cache_file(&base_path);
+    }
+
+    #[test]
+    fn display_size_prefers_explicit_root_dimensions_over_viewbox() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120.000" height="60.000" viewBox="0 0 600 300"><rect/></svg>"#;
+        assert_eq!(
+            mermaid_svg_display_size(svg).expect("display size"),
+            MermaidSvgSize {
+                width: 120.0,
+                height: 60.0
+            }
+        );
+
+        // Responsive width falls back to the viewBox-first intrinsic size.
+        let responsive = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 600 300"><rect/></svg>"#;
+        assert_eq!(
+            mermaid_svg_display_size(responsive).expect("fallback size"),
+            MermaidSvgSize {
+                width: 600.0,
+                height: 300.0
+            }
+        );
     }
 
     #[test]
