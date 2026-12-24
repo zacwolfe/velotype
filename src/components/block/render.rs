@@ -1573,7 +1573,7 @@ impl Block {
         document: &HtmlDocument,
         theme: &Theme,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> AnyElement {
         let c = &theme.colors;
         let d = &theme.dimensions;
@@ -1600,7 +1600,7 @@ impl Block {
             .gap(px(d.block_gap * 0.4))
             .children(
                 document.nodes.iter().map(|node| {
-                    self.render_html_node(node, theme, HtmlComputedStyle::root(theme), cx, viewport_width)
+                    self.render_html_node(node, theme, HtmlComputedStyle::root(theme), cx, available_width)
                 }),
             )
             .into_any_element()
@@ -1613,7 +1613,7 @@ impl Block {
         theme: &Theme,
         inherited_style: HtmlComputedStyle,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> AnyElement {
         let c = &theme.colors;
         let d = &theme.dimensions;
@@ -1636,7 +1636,7 @@ impl Block {
         if let HtmlNodeKind::MarkdownImage(syntax) = &node.kind {
             if let Some(runtime) = self.image_runtime_for_syntax(syntax.syntax.clone()) {
                 let strings = cx.global::<I18nManager>().strings_arc();
-                let column_width = px(container_image_width_budget(self, viewport_width, d));
+                let column_width = px(available_width);
                 return self.render_image_content(
                     &runtime,
                     column_width.into(),
@@ -1712,7 +1712,7 @@ impl Block {
                         node_style.computed,
                         has_markdown_children,
                         cx,
-                        viewport_width,
+                        available_width,
                     ));
                 if node_style.computed.centered {
                     element = element.items_center().text_center();
@@ -1723,14 +1723,14 @@ impl Block {
                 element.into_any_element()
             }
             "strong" | "b" => {
-                self.render_html_inline_container(node, theme, node_style, FontWeight::BOLD, cx, viewport_width)
+                self.render_html_inline_container(node, theme, node_style, FontWeight::BOLD, cx, available_width)
             }
             "em" | "i" | "span" | "abbr" | "dfn" | "time" | "u" | "ins" | "del" | "small"
             | "sup" | "sub" | "a" => {
-                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx, viewport_width)
+                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx, available_width)
             }
             "mark" => {
-                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx, viewport_width)
+                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx, available_width)
             }
             "code" | "kbd" => {
                 let mut element =
@@ -1742,7 +1742,13 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(
+                                child,
+                                theme,
+                                node_style.computed,
+                                cx,
+                                (available_width - 8.0).max(0.0),
+                            )
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1758,7 +1764,13 @@ impl Block {
                         div().child("\u{201C}").into_any_element(),
                         div()
                             .children(node.children.iter().map(|child| {
-                                self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                                self.render_html_node(
+                                    child,
+                                    theme,
+                                    node_style.computed,
+                                    cx,
+                                    (available_width - if node_style.background.is_some() { 4.0 } else { 0.0 }).max(0.0),
+                                )
                             }))
                             .into_any_element(),
                         div().child("\u{201D}").into_any_element(),
@@ -1786,7 +1798,13 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(
+                                child,
+                                theme,
+                                node_style.computed,
+                                cx,
+                                (available_width - d.quote_padding_left - d.quote_border_width).max(0.0),
+                            )
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1808,9 +1826,9 @@ impl Block {
                 }
                 element.into_any_element()
             }
-            "img" => self.render_html_image(node, theme, node_style, cx, viewport_width),
+            "img" => self.render_html_image(node, theme, node_style, cx, available_width),
             "table" => {
-                self.render_html_table(node, theme, node_style, cx, viewport_width)
+                self.render_html_table(node, theme, node_style, cx, available_width)
             }
             "thead" | "tbody" | "tfoot" => {
                 let mut element =
@@ -1821,7 +1839,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(child, theme, node_style.computed, cx, available_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1829,7 +1847,7 @@ impl Block {
                 element.into_any_element()
             }
             "tr" => {
-                self.render_html_table_row(node, theme, node_style, cx, viewport_width)
+                self.render_html_table_row(node, theme, node_style, cx, available_width)
             }
             "th" | "td" => {
                 let mut element =
@@ -1848,7 +1866,13 @@ impl Block {
                             FontWeight::NORMAL
                         })
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(
+                                child,
+                                theme,
+                                node_style.computed,
+                                cx,
+                                (available_width - d.table_cell_padding_x * 2.0 - 2.0).max(0.0),
+                            )
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1856,7 +1880,7 @@ impl Block {
                 element.into_any_element()
             }
             "details" => {
-                self.render_html_details(node, theme, node_style, cx, viewport_width)
+                self.render_html_details(node, theme, node_style, cx, available_width)
             }
             "summary" => {
                 let mut element =
@@ -1866,7 +1890,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(child, theme, node_style.computed, cx, available_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1884,7 +1908,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(child, theme, node_style.computed, cx, available_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1899,7 +1923,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(child, theme, node_style.computed, cx, available_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1913,7 +1937,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(child, theme, node_style.computed, cx, available_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1931,7 +1955,7 @@ impl Block {
         inherited_style: HtmlComputedStyle,
         has_markdown_children: bool,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> Vec<AnyElement> {
         let mut children = Vec::new();
         let mut index = 0;
@@ -1948,7 +1972,7 @@ impl Block {
                         theme,
                         &strings,
                         cx,
-                        viewport_width,
+                        available_width,
                     ))
                 });
                 children.push(
@@ -1972,7 +1996,7 @@ impl Block {
                 || child.tag_name != "#text"
                 || !child.raw_source.trim().is_empty()
             {
-                children.push(self.render_html_node(child, theme, inherited_style, cx, viewport_width));
+                children.push(self.render_html_node(child, theme, inherited_style, cx, available_width));
             }
             index += 1;
         }
@@ -1987,9 +2011,9 @@ impl Block {
         theme: &Theme,
         strings: &I18nStrings,
         cx: &mut Context<Self>,
-        // Badge images keep their fixed inline budget; the column width is
+        // Badge images keep their fixed inline budget; the available width is
         // accepted for call-signature uniformity with the other HTML renderers.
-        _viewport_width: f32,
+        _available_width: f32,
     ) -> AnyElement {
         let Some(runtime) = self.image_runtime_for_syntax(image.syntax.clone()) else {
             return div()
@@ -2042,8 +2066,14 @@ impl Block {
         node_style: HtmlNodeVisualStyle,
         weight: FontWeight,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> AnyElement {
+        // Inline containers with a background apply 2px horizontal padding.
+        let child_width = if node_style.background.is_some() {
+            (available_width - 4.0).max(0.0)
+        } else {
+            available_width
+        };
         let mut element = div()
             .flex()
             .min_w(px(0.0))
@@ -2053,7 +2083,7 @@ impl Block {
             .children(
                 node.children
                     .iter()
-                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, viewport_width)),
+                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, child_width)),
             );
         if let Some(bg) = node_style.background {
             element = element.bg(bg).rounded(px(3.0)).px(px(2.0));
@@ -2081,7 +2111,7 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> AnyElement {
         let parsed_image = parse_html_image_block(&node.raw_source);
         let src = parsed_image
@@ -2114,8 +2144,7 @@ impl Block {
             resolved_source: self.resolve_image_source_cached(src, self.image_base_dir()),
         };
         let strings = cx.global::<I18nManager>().strings_arc();
-        let column_width =
-            px(container_image_width_budget(self, viewport_width, &theme.dimensions) * zoom);
+        let column_width = px(available_width * zoom);
         let content = self.render_image_content(
             &runtime,
             column_width.into(),
@@ -2139,7 +2168,7 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> AnyElement {
         let mut element = div()
             .w_full()
@@ -2150,7 +2179,15 @@ impl Block {
             .children(
                 node.children
                     .iter()
-                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, viewport_width)),
+                    .map(|child| {
+                        self.render_html_node(
+                            child,
+                            theme,
+                            node_style.computed,
+                            cx,
+                            (available_width - 2.0).max(0.0),
+                        )
+                    }),
             );
         if let Some(bg) = node_style.background {
             element = element.bg(bg);
@@ -2165,7 +2202,7 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> AnyElement {
         let mut element = div()
             .w_full()
@@ -2175,7 +2212,7 @@ impl Block {
             .children(
                 node.children
                     .iter()
-                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, viewport_width)),
+                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, available_width)),
             );
         if let Some(bg) = node_style.background {
             element = element.bg(bg);
@@ -2190,9 +2227,12 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
-        viewport_width: f32,
+        available_width: f32,
     ) -> AnyElement {
         let is_open = attr_value(node, "open").is_some() || self.html_details_open;
+        // The details shell adds block padding and a 1px border on each side.
+        let inner_width =
+            (available_width - theme.dimensions.block_padding_x * 2.0 - 2.0).max(0.0);
         let summary = node
             .children
             .iter()
@@ -2224,7 +2264,7 @@ impl Block {
                     )
                     .child(if is_open { "\u{25BE}" } else { "\u{25B8}" })
                     .children(summary.into_iter().map(|summary| {
-                        self.render_html_node(summary, theme, node_style.computed, cx, viewport_width)
+                        self.render_html_node(summary, theme, node_style.computed, cx, inner_width)
                     })),
             );
         if let Some(bg) = node_style.background {
@@ -2238,7 +2278,7 @@ impl Block {
                         .w_full()
                         .pt(px(theme.dimensions.block_padding_y))
                         .children(body.map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
+                            self.render_html_node(child, theme, node_style.computed, cx, inner_width)
                         })),
                 );
         }
@@ -3787,7 +3827,11 @@ impl Render for Block {
                         &html,
                         &theme,
                         cx,
-                        f32::from(window.viewport_size().width.max(px(1.0))),
+                        document_image_width_budget(
+                            self,
+                            f32::from(window.viewport_size().width.max(px(1.0))),
+                            &theme.dimensions,
+                        ),
                     ))
                     .into_any_element()
             }
