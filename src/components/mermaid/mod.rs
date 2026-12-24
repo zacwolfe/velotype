@@ -403,6 +403,17 @@ pub(crate) fn mermaid_cache_key(source: &str, palette: &MermaidPalette) -> Strin
     format!("{:016x}", hasher.finish())
 }
 
+/// Normalizes a display scale for the SVG rewrite and its cache key. Any
+/// finite positive scale is honored as-is (including scales far below 0.1 for
+/// very wide diagrams); non-finite or non-positive inputs fall back to 1.0.
+fn normalize_mermaid_display_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
 /// Stable cache key for editor display SVG content, scale, and palette.
 pub(crate) fn mermaid_display_cache_key(
     source: &str,
@@ -411,7 +422,7 @@ pub(crate) fn mermaid_display_cache_key(
 ) -> String {
     let mut hasher = DefaultHasher::new();
     mermaid_cache_key(source, palette).hash(&mut hasher);
-    scale.max(0.1).to_bits().hash(&mut hasher);
+    normalize_mermaid_display_scale(scale).to_bits().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
@@ -504,7 +515,7 @@ pub(crate) fn scale_mermaid_svg_for_display(
     svg: &str,
     scale: f32,
 ) -> anyhow::Result<(String, MermaidSvgSize)> {
-    let scale = scale.max(0.1);
+    let scale = normalize_mermaid_display_scale(scale);
     let (start, end) = svg_root_tag_range(svg)?;
     let root_tag = &svg[start..end];
     let base_size = svg_root_size(root_tag)?;
@@ -1094,6 +1105,47 @@ mod tests {
         assert!(!root.contains("100%"));
         assert!(!root.contains("max-width"));
         assert!(!root.contains("style="));
+    }
+
+    #[test]
+    fn display_svg_scaling_honors_sub_tenth_scales() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>"#;
+        let (scaled, size) = scale_mermaid_svg_for_display(svg, 0.05).expect("scaled svg");
+
+        // Display size must be base_size * 0.05, NOT clamped up to base_size * 0.1.
+        assert!((size.width - 100.0 * 0.05).abs() < 0.01);
+        assert!((size.height - 50.0 * 0.05).abs() < 0.01);
+        assert!(size.width > 0.0 && size.height > 0.0);
+        assert!(scaled.contains(r#"width="5.000""#));
+        assert!(scaled.contains(r#"height="2.500""#));
+    }
+
+    #[test]
+    fn display_cache_key_separates_sub_tenth_scales_and_is_stable() {
+        let source = "flowchart LR\nA --> B";
+        let palette = test_palette();
+
+        let key_005 = mermaid_display_cache_key(source, 0.05, &palette);
+        let key_01 = mermaid_display_cache_key(source, 0.1, &palette);
+        assert_ne!(key_005, key_01);
+
+        // Repeated calls with the same scale produce identical keys.
+        assert_eq!(key_005, mermaid_display_cache_key(source, 0.05, &palette));
+        assert_eq!(key_01, mermaid_display_cache_key(source, 0.1, &palette));
+    }
+
+    #[test]
+    fn degenerate_scales_normalize_to_one_for_rewrite_and_key() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>"#;
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let (_, size) = scale_mermaid_svg_for_display(svg, scale).expect("scaled svg");
+            assert_eq!(size.width, 100.0);
+            assert_eq!(size.height, 50.0);
+
+            let palette = test_palette();
+            let key = mermaid_display_cache_key("flowchart LR\nA --> B", scale, &palette);
+            assert_eq!(key, mermaid_display_cache_key("flowchart LR\nA --> B", 1.0, &palette));
+        }
     }
 
     #[test]
