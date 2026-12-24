@@ -881,7 +881,7 @@ impl Block {
             let probe_key_for_image = probe_key.clone();
             bounded.on_children_prepainted(move |child_bounds, _, _| {
                 if let Some(bounds) = child_bounds.first().copied() {
-                    painted_media_bounds::record(probe_key_for_image, bounds);
+                    painted_media_bounds::record(probe_key_for_image.clone(), bounds);
                 }
             })
         };
@@ -2780,12 +2780,15 @@ impl Render for Block {
             cx,
         );
 
-        if showing_rendered_image && self.kind() == BlockKind::Paragraph {
-            let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-            let max_width = px(document_image_width_budget(self, viewport_width, d));
-            if let Some(runtime) = self.image_runtime() {
-                return focused_base
-                    .child(self.render_image_content(
+        // A rendered standalone paragraph image is built here but not returned
+        // early: it flows through the same shared tail (`wrap_with_quote_guides`)
+        // as every other block kind, so quote-guide insets apply to it too.
+        let rendered_paragraph_image =
+            if showing_rendered_image && self.kind() == BlockKind::Paragraph {
+                let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
+                let max_width = px(document_image_width_budget(self, viewport_width, d));
+                self.image_runtime().map(|runtime| {
+                    self.render_image_content(
                         runtime,
                         max_width.into(),
                         ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
@@ -2793,10 +2796,12 @@ impl Render for Block {
                         px(d.image_root_placeholder_height),
                         &theme,
                         &strings,
-                    ))
-                    .into_any_element();
-            }
-        }
+                    )
+                    .into_any_element()
+                })
+            } else {
+                None
+            };
 
         let content = match self.kind() {
             BlockKind::Separator => {
@@ -4041,22 +4046,28 @@ impl Render for Block {
             BlockKind::Paragraph
             | BlockKind::Comment
             | BlockKind::RawMarkdown
-            | BlockKind::Heading { .. } => focused_base
-                .text_size(px(t.text_size))
-                .text_color(c.text_default)
-                .line_height(rems(t.text_line_height))
-                .child(self.render_text_or_mixed_inline_visuals(
-                    &theme,
-                    focused,
-                    is_placeholder,
-                    None,
-                    None,
-                    c.text_default,
-                    t.text_size,
-                    FontWeight::NORMAL,
-                    cx,
-                ))
-                .into_any_element(),
+            | BlockKind::Heading { .. } => {
+                if let Some(image) = rendered_paragraph_image {
+                    focused_base.child(image).into_any_element()
+                } else {
+                    focused_base
+                        .text_size(px(t.text_size))
+                        .text_color(c.text_default)
+                        .line_height(rems(t.text_line_height))
+                        .child(self.render_text_or_mixed_inline_visuals(
+                            &theme,
+                            focused,
+                            is_placeholder,
+                            None,
+                            None,
+                            c.text_default,
+                            t.text_size,
+                            FontWeight::NORMAL,
+                            cx,
+                        ))
+                        .into_any_element()
+                }
+            }
         };
 
         wrap_with_quote_guides(content, visible_quote_guides(self), &theme)
