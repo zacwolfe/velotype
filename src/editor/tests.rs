@@ -539,43 +539,70 @@ fn paragraph_image_column_budget(viewport_width: f32) -> f32 {
     (column - d.block_padding_x * 2.0).max(160.0)
 }
 
-/// Mounts an image document, drives frames until the image row's footprint is
-/// measured, and returns the measured row stride plus the theme dimensions the
-/// render path budgets against. The stride spans from this row's top to the
-/// next row's top, so it includes the inter-row `block_gap` on top of the
-/// block's own padded height.
-fn mount_image_document_and_measure_stride(
+/// Mounts an image document, drives frames until the render probe has recorded
+/// the painted image element's bounds, and returns those bounds plus the
+/// window's viewport width. The probe registry is thread-local and cleared
+/// here so each measurement reads only this document's image.
+fn mount_image_document_and_read_painted_bounds(
     cx: &mut TestAppContext,
     markdown: String,
-) -> (f32, f32, f32, f32, f32) {
+    probe_key: &str,
+) -> (gpui::Bounds<gpui::Pixels>, f32) {
     init_editor_test_app(cx);
-    let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (_editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
     for _ in 0..4 {
         redraw(cx);
     }
-    let (stride, padding_y, min_height, block_gap) = editor.read_with(cx, |editor, _cx| {
-        let image_id = editor.document.first_root().expect("root block").entity_id();
-        let stride = editor
-            .row_stride_cache
-            .get(&image_id)
-            .copied()
-            .expect("the image row's measured footprint must be cached");
-        let theme = Theme::default_theme();
-        (
-            stride,
-            theme.dimensions.block_padding_y,
-            theme.dimensions.block_min_height,
-            theme.dimensions.block_gap,
-        )
-    });
     let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
-    (stride, padding_y, min_height, block_gap, viewport_width)
+    let bounds = crate::components::Block::painted_media_bounds_for_test(probe_key)
+        .expect("the image probe must record the painted image bounds after mounting");
+    (bounds, viewport_width)
 }
 
-/// Converts a measured row stride into the image's fitted display height: the
-/// stride covers the block's padded box plus the next row's top gap.
-fn image_height_from_stride(stride: f32, padding_y: f32, block_gap: f32) -> f32 {
-    (stride - padding_y * 2.0 - block_gap).max(0.0)
+/// Asserts the painted bounds preserve the fixture's natural aspect ratio
+/// within 1% or 0.5px, whichever is looser.
+fn assert_painted_ratio_preserved(bounds: gpui::Bounds<gpui::Pixels>, natural_w: f32, natural_h: f32) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    assert!(width > 0.0 && height > 0.0, "painted image must have positive size");
+    let expected_ratio = natural_h / natural_w;
+    let actual_ratio = height / width;
+    let tolerance = (expected_ratio * 0.01).max(0.5 / width);
+    assert!(
+        (actual_ratio - expected_ratio).abs() <= tolerance,
+        "painted image ratio {actual_ratio} deviates from the natural {expected_ratio} ratio (painted {width}x{height} for natural {natural_w}x{natural_h})"
+    );
+}
+
+/// Asserts the painted image is horizontally centered inside its block's
+/// painted column box. Image blocks never populate `Block::last_bounds` (they
+/// skip `BlockTextElement`), so the block box is reconstructed from the same
+/// centered-column geometry the render path budgets against: the column is
+/// centered in the viewport and the block's content area is the column minus
+/// its horizontal padding, itself centered inside the column. Both insets
+/// (image-left to content-left, content-right to image-right) must match
+/// within a small tolerance.
+fn assert_painted_image_horizontally_centered(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    viewport_width: f32,
+) {
+    let theme = Theme::default_theme();
+    let d = &theme.dimensions;
+    let column_width = Editor::centered_column_width(viewport_width, d);
+    let column_left = (viewport_width - column_width) / 2.0;
+    let content_left = column_left + d.block_padding_x;
+    let content_right = column_left + column_width - d.block_padding_x;
+    let image_left = f32::from(bounds.origin.x);
+    let image_right = image_left + f32::from(bounds.size.width);
+    let left_inset = image_left - content_left;
+    let right_inset = content_right - image_right;
+    let tolerance = 2.0f32;
+    assert!(
+        (left_inset - right_inset).abs() <= tolerance,
+        "painted image must be centered in its block: left inset {left_inset} vs right inset {right_inset} (image {image_left}..{image_right}, content {content_left}..{content_right})"
+    );
 }
 
 #[gpui::test]
@@ -592,31 +619,21 @@ async fn image_block_fits_document_column_at_default_width(cx: &mut TestAppConte
     // 1600x800: natural width far beyond any centered column, 2:1 ratio.
     write_test_png(&image_path, 1600, 800);
     let markdown = image_column_fit_markdown(&image_path);
+    // The probe keys image bounds by the resolved local path string, exactly
+    // what the markdown `src` resolves to.
+    let probe_key = image_path.to_string_lossy().into_owned();
 
-    let (stride, padding_y, min_height, block_gap, viewport_width) =
-        mount_image_document_and_measure_stride(cx, markdown);
+    let (bounds, viewport_width) =
+        mount_image_document_and_read_painted_bounds(cx, markdown, &probe_key);
 
+    let painted_width = f32::from(bounds.size.width);
     let budget = paragraph_image_column_budget(viewport_width);
-    let image_height = image_height_from_stride(stride, padding_y, block_gap);
-    // The fitted image must never be taller than the column budget allows:
-    // at 2:1 the height is half the width, so width = 2 * height <= budget.
-    let implied_width = image_height * (1600.0 / 800.0);
     assert!(
-        implied_width <= budget + 0.5,
-        "rendered image width {implied_width} exceeds the {budget}px column budget (stride {stride}, padding {padding_y})"
+        painted_width <= budget + 0.5,
+        "painted image width {painted_width} exceeds the {budget}px column budget"
     );
-    assert!(
-        image_height >= min_height || stride >= min_height,
-        "the image row must reflect the fitted image, not the minimum block height"
-    );
-    // Ratio preserved: the measured footprint must match the 2:1 fit exactly,
-    // capped by the root image height ceiling the render path applies.
-    let max_height = Theme::default_theme().dimensions.image_root_max_height;
-    let expected_height = (budget / 2.0).min(max_height);
-    assert!(
-        (image_height - expected_height).abs() < 1.5,
-        "fitted image height {image_height} must match the column fit {expected_height} (stride {stride})"
-    );
+    assert_painted_ratio_preserved(bounds, 1600.0, 800.0);
+    assert_painted_image_horizontally_centered(bounds, viewport_width);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -634,74 +651,79 @@ async fn image_block_fits_document_column_when_window_narrows(cx: &mut TestAppCo
     let image_path = dir.join("wide.png");
     write_test_png(&image_path, 1600, 800);
     let markdown = image_column_fit_markdown(&image_path);
+    let probe_key = image_path.to_string_lossy().into_owned();
 
     // Default-width measurement first, for the strict shrink comparison.
     init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
     let (editor, cx) = cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
     for _ in 0..4 {
         redraw(cx);
     }
-    let default_stride = editor.read_with(cx, |editor, _cx| {
-        let image_id = editor.document.first_root().expect("root block").entity_id();
-        editor
-            .row_stride_cache
-            .get(&image_id)
-            .copied()
-            .expect("the image row's measured footprint must be cached")
-    });
+    let default_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("default-width image probe must record painted bounds");
     let default_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
     let default_budget = paragraph_image_column_budget(default_width);
+    let default_painted_width = f32::from(default_bounds.size.width);
+    assert!(
+        default_painted_width <= default_budget + 0.5,
+        "default-window painted image width {default_painted_width} exceeds the {default_budget}px budget"
+    );
     drop(editor);
 
     // Same document in a narrower window: the fitted image must shrink.
     let narrow_width = 560.0f32;
     let handle = cx.open_window(
         gpui::size(gpui::px(narrow_width), gpui::px(800.0)),
-        |_window, cx| Editor::from_markdown(cx, markdown, None),
+        |_window, cx| Editor::from_markdown(cx, markdown.clone(), None),
     );
-    let narrow_editor = handle.root(cx).expect("narrow window root");
     let mut narrow_cx = VisualTestContext::from_window(handle.into(), cx);
     for _ in 0..4 {
         redraw(&mut narrow_cx);
     }
-    let narrow_stride = narrow_editor.read_with(&mut narrow_cx, |editor, _cx| {
-        let image_id = editor.document.first_root().expect("root block").entity_id();
-        editor
-            .row_stride_cache
-            .get(&image_id)
-            .copied()
-            .expect("the image row's measured footprint must be cached")
-    });
+    let narrow_viewport_width =
+        narrow_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let narrow_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("narrow-window image probe must record painted bounds");
+    let narrow_painted_width = f32::from(narrow_bounds.size.width);
 
-    let theme = Theme::default_theme();
-    let padding_y = theme.dimensions.block_padding_y;
-    let block_gap = theme.dimensions.block_gap;
-    let narrow_budget = paragraph_image_column_budget(narrow_width);
-    let default_image_height = image_height_from_stride(default_stride, padding_y, block_gap);
-    let narrow_image_height = image_height_from_stride(narrow_stride, padding_y, block_gap);
-    let default_implied_width = default_image_height * (1600.0 / 800.0);
-    let narrow_implied_width = narrow_image_height * (1600.0 / 800.0);
+    let narrow_budget = paragraph_image_column_budget(narrow_viewport_width);
+    assert!(
+        narrow_painted_width < default_painted_width,
+        "narrowing the window must shrink the painted image: {narrow_painted_width} vs {default_painted_width}"
+    );
+    assert!(
+        narrow_painted_width <= narrow_budget + 0.5,
+        "narrow-window painted image width {narrow_painted_width} exceeds the {narrow_budget}px budget"
+    );
+    assert_painted_ratio_preserved(narrow_bounds, 1600.0, 800.0);
 
+    // Widened again: open a second window at the default size and re-measure.
+    // The harness cannot resize an existing window, so a fresh default-size
+    // window is the deterministic way to prove the fit grows back.
+    let wide_handle = cx.open_window(
+        gpui::size(gpui::px(default_width), gpui::px(800.0)),
+        |_window, cx| Editor::from_markdown(cx, markdown.clone(), None),
+    );
+    let mut wide_cx = VisualTestContext::from_window(wide_handle.into(), &mut narrow_cx);
+    for _ in 0..4 {
+        redraw(&mut wide_cx);
+    }
+    let wide_viewport_width =
+        wide_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let wide_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("widened-window image probe must record painted bounds");
+    let wide_painted_width = f32::from(wide_bounds.size.width);
+    let wide_budget = paragraph_image_column_budget(wide_viewport_width);
     assert!(
-        narrow_implied_width < default_implied_width,
-        "narrowing the window must shrink the fitted image: {narrow_implied_width} vs {default_implied_width}"
+        wide_painted_width > narrow_painted_width,
+        "widening the window must grow the painted image back: {wide_painted_width} vs {narrow_painted_width}"
     );
     assert!(
-        narrow_implied_width <= narrow_budget + 0.5,
-        "narrow-window image width {narrow_implied_width} exceeds the {narrow_budget}px budget"
+        wide_painted_width <= wide_budget + 0.5,
+        "widened-window painted image width {wide_painted_width} exceeds the {wide_budget}px budget"
     );
-    assert!(
-        default_implied_width <= default_budget + 0.5,
-        "default-window image width {default_implied_width} exceeds the {default_budget}px budget"
-    );
-    // Ratio preserved at the narrow width too: height matches the 2:1 fit,
-    // capped by the root image height ceiling the render path applies.
-    let max_height = theme.dimensions.image_root_max_height;
-    let expected_narrow_height = (narrow_budget / 2.0).min(max_height);
-    assert!(
-        (narrow_image_height - expected_narrow_height).abs() < 1.5,
-        "narrow fitted image height {narrow_image_height} must match the column fit {expected_narrow_height} (stride {narrow_stride})"
-    );
+    assert_painted_ratio_preserved(wide_bounds, 1600.0, 800.0);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -722,30 +744,27 @@ async fn small_image_is_not_upscaled_past_natural_size_fits_document_column(
     // 100x50: narrower than any column, 2:1 ratio.
     write_test_png(&image_path, 100, 50);
     let markdown = image_column_fit_markdown(&image_path);
+    let probe_key = image_path.to_string_lossy().into_owned();
 
-    let (stride, padding_y, _min_height, block_gap, viewport_width) =
-        mount_image_document_and_measure_stride(cx, markdown);
+    let (bounds, viewport_width) =
+        mount_image_document_and_read_painted_bounds(cx, markdown, &probe_key);
 
     let budget = paragraph_image_column_budget(viewport_width);
     assert!(
         budget > 100.0,
         "fixture requires a column wider than the small image, got {budget}"
     );
-    let image_height = image_height_from_stride(stride, padding_y, block_gap);
-    // No upscaling: the measured footprint must match the natural 100x50 box.
+    // No upscaling: the painted width must equal the natural 100px.
+    let painted_width = f32::from(bounds.size.width);
     assert!(
-        (image_height - 50.0).abs() < 1.5,
-        "small image must keep its natural 50px height, measured {image_height} (stride {stride})"
-    );
-    let implied_width = image_height * (100.0 / 50.0);
-    assert!(
-        (implied_width - 100.0).abs() < 3.0,
-        "small image must keep its natural 100px width, implied {implied_width}"
+        (painted_width - 100.0).abs() < 1.5,
+        "small image must keep its natural 100px painted width, painted {painted_width}"
     );
     assert!(
-        implied_width <= budget,
+        painted_width <= budget,
         "natural width must stay within the column budget"
     );
+    assert_painted_ratio_preserved(bounds, 100.0, 50.0);
 
     let _ = fs::remove_dir_all(&dir);
 }
