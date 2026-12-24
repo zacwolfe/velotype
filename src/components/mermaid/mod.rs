@@ -442,9 +442,24 @@ pub(crate) fn mermaid_display_scale(
     available_width: f32,
     viewport_width: f32,
 ) -> f32 {
+    // Guard against degenerate sizes so a NaN/inf scale can never reach the
+    // display cache key or the SVG rewriter.
+    if !intrinsic_width.is_finite() || intrinsic_width <= 0.0 {
+        return 1.0;
+    }
+    if !available_width.is_finite() || available_width <= 0.0 {
+        return 1.0;
+    }
+
+    // Uniform column clamp: the display width must not exceed the document
+    // column budget. Because the same scale is applied to width and height,
+    // the intrinsic aspect ratio is preserved.
+    let column_fit_scale = available_width / intrinsic_width;
+
     let line_count = semantic_mermaid_line_count(source);
     if line_count <= SIMPLE_MERMAID_LINE_LIMIT {
-        return 1.0;
+        // Simple diagrams never upscale; they only shrink to fit the column.
+        return column_fit_scale.min(1.0);
     }
 
     let intrinsic_width = intrinsic_width.max(1.0);
@@ -473,6 +488,9 @@ pub(crate) fn mermaid_display_scale(
         .min(height_sanity_scale)
         .min(MERMAID_MAX_SCALE)
         .max(1.0)
+        // Never let the diagram exceed the document column, even when the
+        // floor of 1.0 would otherwise push it past the budget.
+        .min(available_width / intrinsic_width)
 }
 
 /// Removes up to three leading spaces from a Markdown fence line.
@@ -935,7 +953,100 @@ mod tests {
             .join("\n");
         let scale = mermaid_display_scale(&complex, 1400.0, 400.0, 720.0, 960.0);
 
-        assert_eq!(scale, 1.0);
+        // The column-width clamp keeps the diagram inside the budget instead
+        // of letting the 1.0 floor push it past the document column.
+        assert!(scale < 1.0);
+        assert!(1400.0 * scale <= 720.0 + 0.5);
+    }
+
+    #[test]
+    fn wide_simple_diagram_scales_down_preserving_aspect_ratio() {
+        let simple = "flowchart LR\nA --> B\nB --> C";
+        let scale = mermaid_display_scale(simple, 1200.0, 600.0, 600.0, 960.0);
+
+        assert!(scale < 1.0);
+        assert!(1200.0 * scale <= 600.0 + 0.5);
+        // Uniform scale keeps the intrinsic aspect ratio intact.
+        let display_width = 1200.0 * scale;
+        let display_height = 600.0 * scale;
+        assert!((display_height / display_width - 600.0 / 1200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn narrow_simple_diagram_stays_at_unit_scale() {
+        let simple = "flowchart LR\nA --> B\nB --> C";
+        assert_eq!(
+            mermaid_display_scale(simple, 240.0, 120.0, 720.0, 960.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn wide_complex_diagram_is_clamped_by_column_width() {
+        let complex = std::iter::once("flowchart LR".to_string())
+            .chain((0..40).map(|index| format!("A{index} --> A{}", index + 1)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let scale = mermaid_display_scale(&complex, 2000.0, 500.0, 640.0, 960.0);
+
+        assert!(scale.is_finite());
+        assert!(2000.0 * scale <= 640.0 + 0.5);
+        // The clamp is tighter than the 1.0 floor here.
+        assert!(scale < 1.0);
+    }
+
+    #[test]
+    fn degenerate_inputs_yield_finite_nonzero_scale() {
+        let simple = "flowchart LR\nA --> B";
+        let complex = std::iter::once("flowchart LR".to_string())
+            .chain((0..20).map(|index| format!("A{index} --> A{}", index + 1)))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for scale in [
+            mermaid_display_scale(simple, 0.0, 100.0, 720.0, 960.0),
+            mermaid_display_scale(simple, -5.0, 100.0, 720.0, 960.0),
+            mermaid_display_scale(simple, 200.0, 100.0, 0.0, 960.0),
+            mermaid_display_scale(&complex, 0.0, 0.0, 0.0, 0.0),
+        ] {
+            assert!(scale.is_finite());
+            assert!(scale > 0.0);
+        }
+    }
+
+    #[test]
+    fn display_render_reported_size_matches_scale_and_aspect_ratio() {
+        let source =
+            parse_mermaid_fence_source("```mermaid\nflowchart LR\nA --> B\nB --> C\n```")
+                .expect("source");
+        let palette = test_palette();
+        let rendered =
+            render_mermaid_svg_for_display_with(&source, 720.0, 960.0, &palette, test_renderer)
+                .expect("display svg");
+
+        let display_width = rendered.display_width;
+        let display_height = rendered.display_height;
+        assert!(display_width > 0.0 && display_height > 0.0);
+
+        // Recover the intrinsic size from the reported display size and scale.
+        let intrinsic_width = display_width / rendered.display_scale;
+        let intrinsic_height = display_height / rendered.display_scale;
+        assert!(display_width <= 720.0 + 0.5);
+
+        // The reported scale is consistent with the scale function itself.
+        let scale = mermaid_display_scale(
+            &source.body,
+            intrinsic_width,
+            intrinsic_height,
+            720.0,
+            960.0,
+        );
+        assert!((scale - rendered.display_scale).abs() < 1e-3);
+
+        // Uniform scaling preserves the intrinsic aspect ratio.
+        assert!(
+            (display_height / display_width - intrinsic_height / intrinsic_width).abs() < 1e-3
+        );
     }
 
     #[test]
