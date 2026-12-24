@@ -24912,48 +24912,41 @@ fn mirrored_effective_list_item_image_width(
         .max(160.0)
 }
 
-/// Asserts the painted image does not overflow its block horizontally: its
-/// left edge is not left of the block's painted content-box left edge and its
-/// right edge is not right of that edge plus the block's painted width, within
-/// a small tolerance. Image blocks skip `BlockTextElement`, so their
-/// `last_bounds` stays `None`; when the block does report painted `last_bounds`
-/// the check uses them directly, and otherwise the block's content box is
-/// reconstructed from the same mirrored inset arithmetic the render path
-/// budgets against (the block shell sits inside the centered column and adds
-/// `block_padding_x + nested_block_indent * render_depth` of horizontal
-/// padding on each side).
+/// Asserts the painted image does not overflow its block's laid-out content
+/// box horizontally, using the content-column bounds the render path records
+/// under `image-content-{probe_key}` (both recorded bounds come from
+/// `on_children_prepainted` child bounds, so they share one coordinate
+/// convention). Also asserts the image is horizontally centered inside the
+/// measured content box within the same tolerance.
 fn assert_painted_image_within_block_bounds(
+    probe_key: &str,
     bounds: gpui::Bounds<gpui::Pixels>,
-    block: &Entity<crate::components::Block>,
-    viewport_width: f32,
-    cx: &mut TestAppContext,
 ) {
-    let theme = Theme::default_theme();
-    let d = &theme.dimensions;
     let tolerance = 2.0f32;
     let image_left = f32::from(bounds.origin.x);
     let image_right = image_left + f32::from(bounds.size.width);
 
-    let (block_left, block_right) = block.read_with(cx, |block, _cx| {
-        if let Some(last_bounds) = block.last_bounds {
-            (f32::from(last_bounds.origin.x), f32::from(last_bounds.right()))
-        } else {
-            // Reconstruct the block's painted content box: the centered column
-            // minus the shell's horizontal padding (`block_padding_x` plus the
-            // nested indentation for the block's render depth).
-            let column_width = Editor::centered_column_width(viewport_width, d);
-            let column_left = (viewport_width - column_width) / 2.0;
-            let depth_padding = d.block_padding_x + d.nested_block_indent * block.render_depth as f32;
-            (column_left + depth_padding, column_left + column_width - depth_padding)
-        }
-    });
+    let content = crate::components::Block::painted_media_bounds_for_test(&format!(
+        "image-content-{probe_key}"
+    ))
+    .expect("render path must record the laid-out content box for the mounted image");
+    let content_left = f32::from(content.origin.x);
+    let content_right = content_left + f32::from(content.size.width);
+
     assert!(
-        image_left >= block_left - tolerance,
-        "painted image left edge {image_left} must not overflow left of the block content box {block_left}"
+        image_left >= content_left - tolerance,
+        "painted image left edge {image_left} must not overflow left of the laid-out content box left edge {content_left}"
     );
     assert!(
-        image_right <= block_right + tolerance,
-        "painted image right edge {image_right} must not overflow right of the block content box {block_right}"
+        image_right <= content_right + tolerance,
+        "painted image right edge {image_right} must not overflow right of the laid-out content box right edge {content_right}"
+    );
+
+    let left_inset = image_left - content_left;
+    let right_inset = content_right - image_right;
+    assert!(
+        (left_inset - right_inset).abs() <= tolerance,
+        "painted image must be horizontally centered inside the laid-out content box: left inset {left_inset}, right inset {right_inset}"
     );
 }
 
@@ -25091,8 +25084,39 @@ async fn quote_and_list_image_fits_document_column_inset_budget(cx: &mut TestApp
     assert_painted_ratio_preserved(quote_bounds, 1600.0, 800.0);
     assert_painted_ratio_preserved(list_bounds, 1600.0, 800.0);
 
-    assert_painted_image_within_block_bounds(quote_bounds, &quote_image_block, viewport_width, cx);
-    assert_painted_image_within_block_bounds(list_bounds, &list_image_block, viewport_width, cx);
+    // The measured content boxes must be genuinely inset relative to the
+    // paragraph-level column budget, proving the quote-guide inset (for the
+    // blockquote) and the marker column / gap inset (for the list item) are
+    // part of the measured box, and must not exceed their mirrored budgets.
+    let quote_content = crate::components::Block::painted_media_bounds_for_test(&format!(
+        "image-content-{quote_probe_key}"
+    ))
+    .expect("the blockquote image content box must be recorded");
+    let list_content = crate::components::Block::painted_media_bounds_for_test(&format!(
+        "image-content-{list_probe_key}"
+    ))
+    .expect("the list-item image content box must be recorded");
+    let quote_content_width = f32::from(quote_content.size.width);
+    let list_content_width = f32::from(list_content.size.width);
+    assert!(
+        quote_content_width <= paragraph_budget - 1.0,
+        "blockquote measured content width {quote_content_width} must be inset from the paragraph budget {paragraph_budget} (quote-guide inset missing?)"
+    );
+    assert!(
+        list_content_width <= paragraph_budget - 1.0,
+        "list-item measured content width {list_content_width} must be inset from the paragraph budget {paragraph_budget} (marker column / gap inset missing?)"
+    );
+    assert!(
+        quote_content_width <= quote_budget + 2.0,
+        "blockquote measured content width {quote_content_width} exceeds the mirrored quote inset budget {quote_budget}"
+    );
+    assert!(
+        list_content_width <= list_budget + 2.0,
+        "list-item measured content width {list_content_width} exceeds the mirrored list inset budget {list_budget}"
+    );
+
+    assert_painted_image_within_block_bounds(&quote_probe_key, quote_bounds);
+    assert_painted_image_within_block_bounds(&list_probe_key, list_bounds);
 
     let _ = fs::remove_dir_all(&dir);
 }
