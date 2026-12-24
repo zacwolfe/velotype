@@ -750,6 +750,190 @@ async fn small_image_is_not_upscaled_past_natural_size_fits_document_column(
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Builds a Markdown document containing one fenced ```mermaid block whose
+/// diagram is a deterministic `flowchart LR` chain of long-labeled nodes.
+/// The fixture is authored so its intrinsic SVG width comfortably exceeds the
+/// default test window's centered column budget (about 1262px); the
+/// `mermaid_block_fits_document_column_at_default_width` test asserts that
+/// requirement loudly instead of letting a too-narrow fixture pass silently.
+fn wide_mermaid_column_fit_markdown() -> String {
+    const LABELS: [&str; 10] = [
+        "Alpha intake gateway collects incoming telemetry payloads from edge sensors",
+        "Beta enrichment service augments each payload with contextual metadata",
+        "Gamma validation pipeline rejects malformed events before further handling",
+        "Delta routing layer distributes validated events to downstream consumers",
+        "Epsilon storage cluster persists event streams with replication guarantees",
+        "Zeta analytics engine computes rolling aggregates over the event stream",
+        "Eta alerting service evaluates thresholds and dispatches notifications",
+        "Theta audit trail records every transition for compliance reporting",
+        "Iota replay queue supports deterministic reprocessing of historical events",
+        "Kappa export bridge forwards curated events to partner systems securely",
+    ];
+    let mut diagram = String::from("flowchart LR\n");
+    for (index, label) in LABELS.iter().enumerate() {
+        diagram.push_str(&format!("    node{:02}[\"{label}\"]", index));
+        if index + 1 < LABELS.len() {
+            diagram.push_str(&format!(" --> node{:02}\n", index + 1));
+        } else {
+            diagram.push('\n');
+        }
+    }
+    format!("```mermaid\n{diagram}```\n")
+}
+
+/// Intrinsic and display geometry of a mermaid fixture, measured through the
+/// production `render_mermaid_svg_for_display` path rather than a hand-rolled
+/// measurement. `intrinsic_*` comes from a very large available width (which
+/// yields scale 1.0); `display_*` comes from the real column budget and the
+/// real window viewport width.
+///
+/// The display cache is keyed by source + scale + palette, so a stale entry
+/// from an earlier run would be served verbatim and its reported size would
+/// not reflect the scale the production code computes for the current budget.
+/// The helper therefore deletes the display cache entry for the scale it is
+/// about to measure before rendering, keeping the measurement reproducible on
+/// warm caches.
+struct MermaidColumnFitGeometry {
+    intrinsic_width: f32,
+    intrinsic_height: f32,
+    display_width: f32,
+    display_height: f32,
+    display_scale: f32,
+}
+
+fn measure_mermaid_column_fit_geometry(
+    markdown: &str,
+    budget: f32,
+    viewport_width: f32,
+) -> MermaidColumnFitGeometry {
+    use crate::components::mermaid::{
+        MermaidPalette, parse_mermaid_fence_source, render_mermaid_svg_for_display,
+    };
+
+    let source = parse_mermaid_fence_source(markdown)
+        .expect("fixture must contain a parseable mermaid fence");
+    let palette = MermaidPalette::from_theme(&Theme::default_theme());
+
+    // Intrinsic geometry: a very large available width makes the column clamp
+    // a no-op, so the production path reports the diagram's intrinsic size.
+    let intrinsic = render_mermaid_svg_for_display(&source, 1_000_000.0, viewport_width, &palette)
+        .expect("intrinsic mermaid render must succeed");
+
+    // Display geometry at the real budget. Compute the production scale for
+    // this budget first and drop any stale cache entry at that scale, so the
+    // render below rebuilds the display SVG from the current inputs.
+    let display_scale = crate::components::mermaid::mermaid_display_scale(
+        &source.body,
+        intrinsic.display_width,
+        intrinsic.display_height,
+        budget,
+        viewport_width,
+    );
+    clear_mermaid_display_cache_entry(&source.body, display_scale, &palette);
+    let display = render_mermaid_svg_for_display(&source, budget, viewport_width, &palette)
+        .expect("display mermaid render must succeed");
+
+    MermaidColumnFitGeometry {
+        intrinsic_width: intrinsic.display_width,
+        intrinsic_height: intrinsic.display_height,
+        display_width: display.display_width,
+        display_height: display.display_height,
+        display_scale: display.display_scale,
+    }
+}
+
+/// Deletes the cached Mermaid display SVG that the production path would
+/// serve for `source_body` at `scale`, so the next production render
+/// recomputes the scaled SVG instead of reading a stale file. The display
+/// cache is keyed by source + scale + palette; a stale entry would otherwise
+/// make geometry measurements depend on whatever an earlier run cached.
+///
+/// The cache path is derived with the same production key function and the
+/// same per-user cache directory layout (`<cache_dir>/mermaid-svg/display/
+/// <key>.svg`) that the production code uses, so this removes exactly the
+/// entry the next render looks up. When the project directories cannot be
+/// resolved, the production code falls back to the system temp directory,
+/// which tests never populate, so there is nothing to clear.
+fn clear_mermaid_display_cache_entry(
+    source_body: &str,
+    scale: f32,
+    palette: &crate::components::mermaid::MermaidPalette,
+) {
+    use crate::components::mermaid::mermaid_display_cache_key;
+    use directories::ProjectDirs;
+
+    let Some(dirs) = ProjectDirs::from("com", "manyougz", "Velotype") else {
+        return;
+    };
+    let key = mermaid_display_cache_key(source_body, scale, palette);
+    let path = dirs
+        .cache_dir()
+        .join("mermaid-svg")
+        .join("display")
+        .join(format!("{key}.svg"));
+    let _ = fs::remove_file(path);
+}
+
+#[gpui::test]
+async fn mermaid_block_fits_document_column_at_default_width(cx: &mut TestAppContext) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    init_editor_test_app(cx);
+    let (_editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let budget = paragraph_image_column_budget(viewport_width);
+
+    let geometry = measure_mermaid_column_fit_geometry(&markdown, budget, viewport_width);
+
+    // The fixture must be demonstrably wider than the centered column, or the
+    // clamp assertions below would prove nothing.
+    assert!(
+        geometry.intrinsic_width >= 2200.0,
+        "fixture requires a diagram wider than the centered column: intrinsic {} vs budget {budget}",
+        geometry.intrinsic_width
+    );
+    assert!(
+        geometry.intrinsic_width > budget,
+        "fixture requires a diagram wider than the centered column: intrinsic {} vs budget {budget}",
+        geometry.intrinsic_width
+    );
+    // The display width must fit the column budget.
+    assert!(
+        geometry.display_width <= budget + 0.5,
+        "display width {} exceeds the {budget}px column budget",
+        geometry.display_width
+    );
+    // The clamp must actually fire: the diagram had to shrink.
+    assert!(
+        geometry.display_width < geometry.intrinsic_width,
+        "display width {} must be strictly smaller than the intrinsic width {}",
+        geometry.display_width,
+        geometry.intrinsic_width
+    );
+    assert!(
+        geometry.display_scale < 1.0,
+        "a diagram wider than the column must render below unit scale, got {}",
+        geometry.display_scale
+    );
+    // Uniform scale preserves the aspect ratio.
+    let intrinsic_ratio = geometry.intrinsic_height / geometry.intrinsic_width;
+    let display_ratio = geometry.display_height / geometry.display_width;
+    assert!(
+        (display_ratio - intrinsic_ratio).abs() <= intrinsic_ratio * 0.01
+            || (geometry.display_height - geometry.intrinsic_height
+                * geometry.display_width
+                / geometry.intrinsic_width)
+                .abs()
+                <= 0.5,
+        "aspect ratio must be preserved: intrinsic {intrinsic_ratio} vs display {display_ratio}"
+    );
+}
+
 #[test]
 fn about_dialog_body_lines_include_repository_and_star_message() {
     let strings = I18nStrings::zh_cn();
