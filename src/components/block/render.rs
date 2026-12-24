@@ -7,6 +7,33 @@ use std::sync::Arc;
 
 use gpui::*;
 
+#[cfg(test)]
+pub(crate) mod painted_media_bounds {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use gpui::{Bounds, Pixels};
+
+    thread_local! {
+        static REGISTRY: RefCell<HashMap<String, Bounds<Pixels>>> =
+            const { RefCell::new(HashMap::new()) };
+    }
+
+    pub(crate) fn record(key: String, bounds: Bounds<Pixels>) {
+        REGISTRY.with(|registry| {
+            registry.borrow_mut().insert(key, bounds);
+        });
+    }
+
+    pub(crate) fn get(key: &str) -> Option<Bounds<Pixels>> {
+        REGISTRY.with(|registry| registry.borrow().get(key).copied())
+    }
+
+    pub(crate) fn clear() {
+        REGISTRY.with(|registry| registry.borrow_mut().clear());
+    }
+}
+
 /// Key context used by a focused block's action handlers.
 const BLOCK_EDITOR_CONTEXT: &str = "BlockEditor";
 
@@ -694,7 +721,33 @@ fn html_badge_run_end(nodes: &[HtmlNode], start: usize) -> Option<usize> {
     Some(end)
 }
 
+/// Derives a stable probe key from a resolved image source.
+#[cfg(test)]
+fn painted_media_key_for(source: &ImageResolvedSource) -> String {
+    match source {
+        ImageResolvedSource::Local(path) => path.to_string_lossy().into_owned(),
+        ImageResolvedSource::Remote(uri) => format!("remote:{uri}"),
+        ImageResolvedSource::Inline(image) => {
+            format!("inline:{}", image.metadata().map_or(0, |m| m.len()))
+        }
+        ImageResolvedSource::Unusable => "unusable".to_string(),
+    }
+}
+
 impl Block {
+    /// Test-only accessor for the painted bounds recorded for a mounted image
+    /// or Mermaid diagram, keyed by resolved source path or SVG path.
+    #[cfg(test)]
+    pub(crate) fn painted_media_bounds_for_test(key: &str) -> Option<Bounds<Pixels>> {
+        painted_media_bounds::get(key)
+    }
+
+    /// Test-only reset of the painted-bounds probe registry.
+    #[cfg(test)]
+    pub(crate) fn clear_painted_media_bounds_for_test() {
+        painted_media_bounds::clear();
+    }
+
     /// Toggles the rendered HTML details body and consumes the click.
     fn on_html_details_toggle_mouse_down(
         &mut self,
@@ -812,6 +865,15 @@ impl Block {
             .flex()
             .justify_center()
             .child(image);
+        #[cfg(test)]
+        let bounded = {
+            let probe_key = painted_media_key_for(&source);
+            bounded.on_children_prepainted(move |child_bounds, _, _| {
+                if let Some(bounds) = child_bounds.first().copied() {
+                    painted_media_bounds::record(probe_key.clone(), bounds);
+                }
+            })
+        };
 
         let mut container = div()
             .w_full()
@@ -967,13 +1029,49 @@ impl Block {
                         .h(px(display_height))
                 };
                 let content = if display_width <= available_width + 0.5 {
-                    div()
+                    #[cfg(test)]
+                    let diagram = {
+                        let probe_key = image_path.clone();
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .on_children_prepainted(move |child_bounds, _, _| {
+                                if let Some(bounds) = child_bounds.first().copied() {
+                                    painted_media_bounds::record(probe_key.clone(), bounds);
+                                }
+                            })
+                            .child(image())
+                    };
+                    #[cfg(not(test))]
+                    let diagram = div()
                         .w_full()
                         .flex()
                         .justify_center()
-                        .child(image())
-                        .into_any_element()
+                        .child(image());
+                    diagram.into_any_element()
                 } else {
+                    #[cfg(test)]
+                    {
+                        painted_media_bounds::record(
+                            format!("mermaid-scroll-{}", self.record.id),
+                            Bounds::default(),
+                        );
+                    }
+                    #[cfg(test)]
+                    let scroll_child = {
+                        let probe_key = image_path.clone();
+                        div()
+                            .w(px(display_width))
+                            .on_children_prepainted(move |child_bounds, _, _| {
+                                if let Some(bounds) = child_bounds.first().copied() {
+                                    painted_media_bounds::record(probe_key.clone(), bounds);
+                                }
+                            })
+                            .child(image())
+                    };
+                    #[cfg(not(test))]
+                    let scroll_child = div().w(px(display_width)).child(image());
                     div()
                         .id(ElementId::Name(
                             format!("mermaid-scroll-{}", self.record.id).into(),
@@ -981,7 +1079,7 @@ impl Block {
                         .w_full()
                         .overflow_x_scroll()
                         .scrollbar_width(px(0.0))
-                        .child(div().w(px(display_width)).child(image()))
+                        .child(scroll_child)
                         .into_any_element()
                 };
 
