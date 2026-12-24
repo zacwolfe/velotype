@@ -24421,3 +24421,260 @@ async fn view_mode_toggle_table_cell_selection_visible_anchor_control(
         );
     });
 }
+
+/// Mirrors the private render-level image budget helpers in
+/// `src/components/block/render.rs` (`container_image_width_budget`,
+/// `effective_image_width`, and `effective_list_item_image_width`) so tests
+/// can assert the painted bounds against the exact inset budget the render
+/// path applies. The arithmetic here is a deliberate copy of those helpers:
+/// the centered column minus the quote inset (`quote_padding_left` times the
+/// visible quote guides) and the callout inset, then minus the block padding
+/// (`block_padding_x * 2.0`) and the nested list indentation
+/// (`nested_block_indent * render_depth`); list items additionally subtract
+/// their marker column (`list_marker_width`) plus `list_marker_gap`.
+fn mirrored_container_image_width_budget(
+    viewport_width: f32,
+    visible_quote_guides: usize,
+    callout_depth: usize,
+    d: &crate::theme::ThemeDimensions,
+) -> f32 {
+    let base_width = Editor::centered_column_width(viewport_width, d);
+    let quote_inset = d.quote_padding_left * visible_quote_guides as f32;
+    let callout_inset = if callout_depth > 0 {
+        d.callout_padding_x * 2.0 + d.callout_border_width
+    } else {
+        0.0
+    };
+    base_width - quote_inset - callout_inset
+}
+
+/// Mirrors `effective_image_width` in `src/components/block/render.rs`: the
+/// container budget minus block padding and nested indentation, floored at
+/// 160px. Used for the image inside the blockquote.
+fn mirrored_effective_image_width(
+    viewport_width: f32,
+    visible_quote_guides: usize,
+    callout_depth: usize,
+    render_depth: usize,
+    d: &crate::theme::ThemeDimensions,
+) -> f32 {
+    let list_inset = d.nested_block_indent * render_depth as f32;
+    (mirrored_container_image_width_budget(
+        viewport_width,
+        visible_quote_guides,
+        callout_depth,
+        d,
+    ) - d.block_padding_x * 2.0
+        - list_inset)
+        .max(160.0)
+}
+
+/// Mirrors `effective_list_item_image_width` in `src/components/block/render.rs`:
+/// the container budget minus block padding, nested indentation, the bulleted
+/// marker column, and the marker gap, floored at 160px. Used for the image
+/// inside the bulleted list item.
+fn mirrored_effective_list_item_image_width(
+    viewport_width: f32,
+    visible_quote_guides: usize,
+    callout_depth: usize,
+    render_depth: usize,
+    d: &crate::theme::ThemeDimensions,
+) -> f32 {
+    let marker_width = d.list_marker_width;
+    let list_inset = d.nested_block_indent * render_depth as f32;
+    (mirrored_container_image_width_budget(
+        viewport_width,
+        visible_quote_guides,
+        callout_depth,
+        d,
+    ) - d.block_padding_x * 2.0
+        - list_inset
+        - marker_width
+        - d.list_marker_gap)
+        .max(160.0)
+}
+
+/// Asserts the painted image does not overflow its block horizontally: its
+/// left edge is not left of the block's painted content-box left edge and its
+/// right edge is not right of that edge plus the block's painted width, within
+/// a small tolerance. Image blocks skip `BlockTextElement`, so their
+/// `last_bounds` stays `None`; when the block does report painted `last_bounds`
+/// the check uses them directly, and otherwise the block's content box is
+/// reconstructed from the same mirrored inset arithmetic the render path
+/// budgets against (the block shell sits inside the centered column and adds
+/// `block_padding_x + nested_block_indent * render_depth` of horizontal
+/// padding on each side).
+fn assert_painted_image_within_block_bounds(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    block: &Entity<crate::components::Block>,
+    viewport_width: f32,
+    cx: &mut TestAppContext,
+) {
+    let theme = Theme::default_theme();
+    let d = &theme.dimensions;
+    let tolerance = 2.0f32;
+    let image_left = f32::from(bounds.origin.x);
+    let image_right = image_left + f32::from(bounds.size.width);
+
+    let (block_left, block_right) = block.read_with(cx, |block, _cx| {
+        if let Some(last_bounds) = block.last_bounds {
+            (f32::from(last_bounds.origin.x), f32::from(last_bounds.right()))
+        } else {
+            // Reconstruct the block's painted content box: the centered column
+            // minus the shell's horizontal padding (`block_padding_x` plus the
+            // nested indentation for the block's render depth).
+            let column_width = Editor::centered_column_width(viewport_width, d);
+            let column_left = (viewport_width - column_width) / 2.0;
+            let depth_padding = d.block_padding_x + d.nested_block_indent * block.render_depth as f32;
+            (column_left + depth_padding, column_left + column_width - depth_padding)
+        }
+    });
+    assert!(
+        image_left >= block_left - tolerance,
+        "painted image left edge {image_left} must not overflow left of the block content box {block_left}"
+    );
+    assert!(
+        image_right <= block_right + tolerance,
+        "painted image right edge {image_right} must not overflow right of the block content box {block_right}"
+    );
+}
+
+/// Regression half of `media_tests_do_not_measure_painted_bounds` for images
+/// inside reduced-width containers: a standalone image in a blockquote and a
+/// standalone image in a bulleted list item must both paint inside their inset
+/// content budgets — strictly narrower than the paragraph-level column budget —
+/// keep their natural 2:1 ratio, and stay within their block's painted content
+/// box.
+#[gpui::test]
+async fn quote_and_list_image_fits_document_column_inset_budget(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-image-inset-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    // Two distinct 1600x800 PNGs so the painted-bounds probe keys differ.
+    let quote_image_path = dir.join("quote-wide.png");
+    let list_image_path = dir.join("list-wide.png");
+    write_test_png(&quote_image_path, 1600, 800);
+    write_test_png(&list_image_path, 1600, 800);
+    let quote_probe_key = quote_image_path.to_string_lossy().into_owned();
+    let list_probe_key = list_image_path.to_string_lossy().into_owned();
+
+    let markdown = format!(
+        "> ![wide]( {} )\n\n- ![wide]( {} )\n\ntail paragraph after the inset images\n",
+        quote_image_path.display(),
+        list_image_path.display()
+    );
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.into(), None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+
+    let quote_bounds = crate::components::Block::painted_media_bounds_for_test(&quote_probe_key)
+        .expect("the blockquote image probe must record painted bounds");
+    let list_bounds = crate::components::Block::painted_media_bounds_for_test(&list_probe_key)
+        .expect("the list-item image probe must record painted bounds");
+
+    // Locate the two image blocks and their container geometry for the budget
+    // mirror and the overflow check.
+    let (quote_image_block, list_image_block) = editor.read_with(cx, |editor, cx| {
+        let mut quote_block = None;
+        let mut list_block = None;
+        for visible in editor.document.visible_blocks() {
+            let block = visible.entity.read(cx);
+            if block.image_runtime().is_none() {
+                continue;
+            }
+            let src = block.display_text();
+            if src.contains(&quote_image_path.to_string_lossy().to_string()) {
+                quote_block = Some(visible.entity.clone());
+            } else if src.contains(&list_image_path.to_string_lossy().to_string()) {
+                list_block = Some(visible.entity.clone());
+            }
+        }
+        (
+            quote_block.expect("the blockquote image block must be mounted"),
+            list_block.expect("the list-item image block must be mounted"),
+        )
+    });
+    let (quote_guides, quote_callout_depth, quote_render_depth) =
+        quote_image_block.read_with(cx, |block, _cx| {
+            (
+                block.visible_quote_depth,
+                block.callout_depth,
+                block.render_depth,
+            )
+        });
+    let (list_guides, list_callout_depth, list_render_depth) =
+        list_image_block.read_with(cx, |block, _cx| {
+            (
+                block.visible_quote_depth,
+                block.callout_depth,
+                block.render_depth,
+            )
+        });
+
+    let theme = Theme::default_theme();
+    let d = &theme.dimensions;
+    let paragraph_budget = paragraph_image_column_budget(viewport_width);
+    let quote_budget = mirrored_effective_image_width(
+        viewport_width,
+        quote_guides,
+        quote_callout_depth,
+        quote_render_depth,
+        d,
+    );
+    let list_budget = mirrored_effective_list_item_image_width(
+        viewport_width,
+        list_guides,
+        list_callout_depth,
+        list_render_depth,
+        d,
+    );
+
+    // The inset budgets must actually be tighter than the paragraph-level
+    // budget, otherwise the fixture would not exercise the inset path.
+    assert!(
+        quote_budget < paragraph_budget,
+        "the quote inset budget {quote_budget} must be tighter than the paragraph budget {paragraph_budget}"
+    );
+    assert!(
+        list_budget < paragraph_budget,
+        "the list-item inset budget {list_budget} must be tighter than the paragraph budget {paragraph_budget}"
+    );
+
+    let quote_painted_width = f32::from(quote_bounds.size.width);
+    let list_painted_width = f32::from(list_bounds.size.width);
+    assert!(
+        quote_painted_width < paragraph_budget,
+        "blockquote image width {quote_painted_width} must be strictly narrower than the paragraph budget {paragraph_budget}"
+    );
+    assert!(
+        list_painted_width < paragraph_budget,
+        "list-item image width {list_painted_width} must be strictly narrower than the paragraph budget {paragraph_budget}"
+    );
+    assert!(
+        quote_painted_width <= quote_budget + 0.5,
+        "blockquote image width {quote_painted_width} exceeds the mirrored quote inset budget {quote_budget}"
+    );
+    assert!(
+        list_painted_width <= list_budget + 0.5,
+        "list-item image width {list_painted_width} exceeds the mirrored list inset budget {list_budget}"
+    );
+
+    assert_painted_ratio_preserved(quote_bounds, 1600.0, 800.0);
+    assert_painted_ratio_preserved(list_bounds, 1600.0, 800.0);
+
+    assert_painted_image_within_block_bounds(quote_bounds, &quote_image_block, viewport_width, cx);
+    assert_painted_image_within_block_bounds(list_bounds, &list_image_block, viewport_width, cx);
+
+    let _ = fs::remove_dir_all(&dir);
+}
