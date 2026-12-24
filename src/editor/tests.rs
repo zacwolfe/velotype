@@ -934,6 +934,139 @@ async fn mermaid_block_fits_document_column_at_default_width(cx: &mut TestAppCon
     );
 }
 
+/// Narrowing the window must shrink the fitted mermaid diagram: the display
+/// geometry is measured through the production `render_mermaid_svg_for_display`
+/// path with each window's own column budget (derived from that window's
+/// *actual* viewport width), never by back-converting a measured row stride.
+/// A mermaid block's measured stride includes `block_padding_y * 2`, the
+/// inter-row `block_gap`, and the mermaid content wrapper's own
+/// `py(px(d.block_padding_y.max(6.0)))`, so stride-derived widths are
+/// chrome-sensitive and were the source of the earlier 488-vs-525.99
+/// measurement error. Production display geometry avoids that entirely.
+#[gpui::test]
+async fn mermaid_block_fits_document_column_when_window_narrows(
+    cx: &mut TestAppContext,
+) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    // Default-width measurement first, for the strict shrink comparison.
+    init_editor_test_app(cx);
+    let (_editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let default_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let default_budget = paragraph_image_column_budget(default_width);
+    let default_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, default_budget, default_width);
+    drop(_editor);
+
+    // Same document in a narrower window; the fitted diagram must shrink.
+    let narrow_width = 560.0f32;
+    let handle = cx.open_window(
+        gpui::size(gpui::px(narrow_width), gpui::px(800.0)),
+        |_window, cx| Editor::from_markdown(cx, markdown.clone(), None),
+    );
+    let mut narrow_cx = VisualTestContext::from_window(handle.into(), cx);
+    for _ in 0..4 {
+        redraw(&mut narrow_cx);
+    }
+    // Budget from the narrow window's *actual* viewport width, not the
+    // requested size, so window-manager chrome cannot skew the measurement.
+    let narrow_viewport_width =
+        narrow_cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let narrow_budget = paragraph_image_column_budget(narrow_viewport_width);
+    let narrow_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, narrow_budget, narrow_viewport_width);
+
+    assert!(
+        narrow_geometry.display_width < default_geometry.display_width,
+        "narrowing the window must shrink the fitted diagram: {} vs {}",
+        narrow_geometry.display_width,
+        default_geometry.display_width
+    );
+    assert!(
+        narrow_geometry.display_width <= narrow_budget + 0.5,
+        "narrow-window display width {} exceeds the {narrow_budget}px budget",
+        narrow_geometry.display_width
+    );
+    // The clamp must actually fire at the narrow width too.
+    assert!(
+        narrow_geometry.display_width < narrow_geometry.intrinsic_width,
+        "narrow display width {} must be strictly smaller than the intrinsic width {}",
+        narrow_geometry.display_width,
+        narrow_geometry.intrinsic_width
+    );
+    // Uniform scale preserves the aspect ratio at the narrow width too.
+    let intrinsic_ratio = narrow_geometry.intrinsic_height / narrow_geometry.intrinsic_width;
+    let display_ratio = narrow_geometry.display_height / narrow_geometry.display_width;
+    assert!(
+        (display_ratio - intrinsic_ratio).abs() <= intrinsic_ratio * 0.01
+            || (narrow_geometry.display_height - narrow_geometry.intrinsic_height
+                * narrow_geometry.display_width
+                / narrow_geometry.intrinsic_width)
+                .abs()
+                <= 0.5,
+        "aspect ratio must be preserved: intrinsic {intrinsic_ratio} vs display {display_ratio}"
+    );
+}
+
+/// The wide fixture must stay out of `render_mermaid_content`'s
+/// `overflow_x_scroll` fallback branch: at the default viewport the fitted
+/// display width must satisfy the centered-branch predicate
+/// `display_width <= column_budget + 0.5`, with the intrinsic aspect ratio
+/// preserved. The test measures through the production display geometry, so
+/// it fails if `mermaid_display_scale`'s column clamp regresses (e.g. if the
+/// display width would exceed the budget and the block would take the
+/// horizontal-scroll branch instead).
+#[gpui::test]
+async fn wide_mermaid_diagram_stays_out_of_horizontal_scroll_branch_fits_document_column(
+    cx: &mut TestAppContext,
+) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    init_editor_test_app(cx);
+    let (_editor, cx) = cx.add_window_view(|_window, cx| {
+        Editor::from_markdown(cx, markdown.clone(), None)
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let budget = paragraph_image_column_budget(viewport_width);
+    let geometry = measure_mermaid_column_fit_geometry(&markdown, budget, viewport_width);
+
+    // The fixture must be demonstrably wider than the centered column, or the
+    // branch-predicate assertion below would prove nothing.
+    assert!(
+        geometry.intrinsic_width > budget,
+        "fixture requires a diagram wider than the centered column: intrinsic {} vs budget {budget}",
+        geometry.intrinsic_width
+    );
+    // Centered-branch predicate: `render_mermaid_content` picks the centered
+    // branch instead of the `overflow_x_scroll` fallback only when
+    // `display_width <= available_width + 0.5`.
+    assert!(
+        geometry.display_width <= budget + 0.5,
+        "display width {} exceeds the {budget}px column budget, so the block would take the horizontal-scroll branch",
+        geometry.display_width
+    );
+    // Uniform scale preserves the aspect ratio.
+    let intrinsic_ratio = geometry.intrinsic_height / geometry.intrinsic_width;
+    let display_ratio = geometry.display_height / geometry.display_width;
+    assert!(
+        (display_ratio - intrinsic_ratio).abs() <= intrinsic_ratio * 0.01
+            || (geometry.display_height - geometry.intrinsic_height
+                * geometry.display_width
+                / geometry.intrinsic_width)
+                .abs()
+                <= 0.5,
+        "aspect ratio must be preserved: intrinsic {intrinsic_ratio} vs display {display_ratio}"
+    );
+}
+
 #[test]
 fn about_dialog_body_lines_include_repository_and_star_message() {
     let strings = I18nStrings::zh_cn();
