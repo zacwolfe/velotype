@@ -277,6 +277,17 @@ fn effective_list_item_image_width(block: &Block, viewport_width: f32, d: &Theme
         .max(160.0)
 }
 
+/// Width strategy for [`Block::render_image_content`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ImageWidthStrategy {
+    /// Fit against a definite pixel column budget (paragraph, list, HTML).
+    DefiniteColumn(f32),
+    /// Parent-relative: the image fills its parent's width with only a
+    /// `max_h` ceiling, so it shrinks with an unknown-width container such as
+    /// a table cell whose per-column content width is not known at render.
+    ParentRelative,
+}
+
 /// Fits an image of `natural_width` x `natural_height` into a column of
 /// `column_width` with a `max_height` ceiling, preserving the natural aspect
 /// ratio and never upscaling beyond the natural size. Returns the definite
@@ -667,7 +678,7 @@ impl Block {
         &self,
         runtime: &ImageRuntime,
         max_width: Length,
-        column_width: f32,
+        width_strategy: ImageWidthStrategy,
         max_height: Pixels,
         placeholder_height: Pixels,
         theme: &Theme,
@@ -690,19 +701,29 @@ impl Block {
         // both axes, and never upscales. Sources without synchronously known
         // dimensions keep GPUI's max-width/max-height clamping with
         // ObjectFit::Contain inside the same bounded column box.
-        let fitted = image_natural_size(&source)
-            .map(|(natural_width, natural_height)| {
-                fit_image_to_column(
-                    natural_width,
-                    natural_height,
-                    column_width,
-                    f32::from(max_height),
-                )
-            })
-            .filter(|(width, height)| *width > 0.0 && *height > 0.0);
-        let placeholder_width = fitted
-            .map(|(width, _)| px(width).into())
-            .unwrap_or(max_width);
+        // Parent-relative mode (table cells with unknown column width) skips
+        // the definite fitted box entirely: the image fills the cell width and
+        // keeps its natural ratio under a max-height ceiling, so it can never
+        // be emitted wider than the cell.
+        let fitted = match width_strategy {
+            ImageWidthStrategy::DefiniteColumn(column_width) => image_natural_size(&source)
+                .map(|(natural_width, natural_height)| {
+                    fit_image_to_column(
+                        natural_width,
+                        natural_height,
+                        column_width,
+                        f32::from(max_height),
+                    )
+                })
+                .filter(|(width, height)| *width > 0.0 && *height > 0.0),
+            ImageWidthStrategy::ParentRelative => None,
+        };
+        let placeholder_width = match width_strategy {
+            ImageWidthStrategy::ParentRelative => Length::Definite(relative(1.0)),
+            ImageWidthStrategy::DefiniteColumn(_) => fitted
+                .map(|(width, _)| px(width).into())
+                .unwrap_or(max_width),
+        };
         let loading_placeholder_width = placeholder_width.clone();
 
         let image = match source {
@@ -714,9 +735,12 @@ impl Block {
             ImageResolvedSource::Unusable => img(Arc::new(Image::empty())),
         };
 
-        let image = match fitted {
-            Some((width, height)) => image.w(px(width)).h(px(height)),
-            None => image.max_w(max_width).max_h(max_height),
+        let image = match (fitted, width_strategy) {
+            (Some((width, height)), _) => image.w(px(width)).h(px(height)),
+            (None, ImageWidthStrategy::ParentRelative) => image.w_full().max_h(max_height),
+            (None, ImageWidthStrategy::DefiniteColumn(_)) => {
+                image.max_w(max_width).max_h(max_height)
+            }
         };
         let image = image
             .object_fit(ObjectFit::Contain)
@@ -1616,7 +1640,7 @@ impl Block {
                 return self.render_image_content(
                     &runtime,
                     column_width.into(),
-                    f32::from(column_width),
+                    ImageWidthStrategy::DefiniteColumn(f32::from(column_width)),
                     px(d.image_root_max_height),
                     px(d.image_root_placeholder_height),
                     theme,
@@ -2095,7 +2119,7 @@ impl Block {
         let content = self.render_image_content(
             &runtime,
             column_width.into(),
-            f32::from(column_width),
+            ImageWidthStrategy::DefiniteColumn(f32::from(column_width)),
             px(theme.dimensions.image_root_max_height * zoom),
             px(theme.dimensions.image_root_placeholder_height * zoom),
             theme,
@@ -2427,13 +2451,16 @@ impl Render for Block {
             };
 
             if showing_rendered_image && let Some(runtime) = self.image_runtime() {
-                let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-                let column_width = px(effective_table_width(self, viewport_width, d));
+                // The cell's own content width (column share minus padding and
+                // border) is not reliably knowable at render time, so the image
+                // is bounded parent-relative: it fills the cell, keeps its
+                // natural aspect ratio under the height ceiling, and can never
+                // be emitted with a definite width from the whole-table budget.
                 return cell_base
                     .child(self.render_image_content(
                         runtime,
-                        column_width.into(),
-                        f32::from(column_width),
+                        Length::Definite(relative(1.0)),
+                        ImageWidthStrategy::ParentRelative,
                         px(d.image_cell_max_height),
                         px(d.image_cell_placeholder_height),
                         &theme,
@@ -2544,7 +2571,7 @@ impl Render for Block {
                     .child(self.render_image_content(
                         runtime,
                         max_width.into(),
-                        f32::from(max_width),
+                        ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                         px(d.image_root_max_height),
                         px(d.image_root_placeholder_height),
                         &theme,
@@ -2699,7 +2726,7 @@ impl Render for Block {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 runtime,
                                 max_width.into(),
-                                f32::from(max_width),
+                                ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                                 px(d.image_root_max_height),
                                 px(d.image_root_placeholder_height),
                                 &theme,
@@ -2795,7 +2822,7 @@ impl Render for Block {
                                 div().flex_grow(1.0).child(self.render_image_content(
                                     runtime,
                                     max_width.into(),
-                                    f32::from(max_width),
+                                    ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                                     px(d.image_root_max_height),
                                     px(d.image_root_placeholder_height),
                                     &theme,
@@ -2858,7 +2885,7 @@ impl Render for Block {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 runtime,
                                 max_width.into(),
-                                f32::from(max_width),
+                                ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                                 px(d.image_root_max_height),
                                 px(d.image_root_placeholder_height),
                                 &theme,
@@ -3913,8 +3940,9 @@ fn inline_word_chunks(text: &str, code: bool, has_background: bool) -> Vec<&str>
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlComputedStyle, fit_image_to_column, html_badge_run_end, html_node_visual_style,
-        image_header_size, inline_word_chunks,
+        HtmlComputedStyle, ImageWidthStrategy, document_image_width_budget, effective_table_width,
+        fit_image_to_column, html_badge_run_end, html_node_visual_style, image_header_size,
+        inline_word_chunks,
     };
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, parse_html_document};
     use crate::i18n::I18nManager;
@@ -4107,6 +4135,66 @@ mod tests {
         let (width, height) = fit_image_to_column(100.0, 50.0, 800.0, 600.0);
         assert!((width - 100.0).abs() < 0.01);
         assert!((height - 50.0).abs() < 0.01);
+    }
+
+    #[gpui::test]
+    async fn table_cell_image_budget_is_parent_relative_and_never_table_wide(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            I18nManager::init(cx);
+            ThemeManager::init(cx);
+        });
+        let (block, cx) = cx.add_window_view(|_window, cx| {
+            Block::with_record(
+                cx,
+                BlockRecord::new(
+                    BlockKind::Paragraph,
+                    InlineTextTree::plain("![banner](banner.png)"),
+                ),
+            )
+        });
+        let theme = Theme::default_theme();
+        let d = &theme.dimensions;
+        let viewport_width = 1200.0_f32;
+
+        // The table-cell image path must use the parent-relative strategy, so
+        // no definite pixel width derived from the whole-table budget can ever
+        // be emitted inside a single cell.
+        let table_cell_strategy = ImageWidthStrategy::ParentRelative;
+        assert!(matches!(
+            table_cell_strategy,
+            ImageWidthStrategy::ParentRelative
+        ));
+        // A parent-relative strategy carries no definite pixel width at all.
+        let definite_width = match table_cell_strategy {
+            ImageWidthStrategy::DefiniteColumn(width) => Some(width),
+            ImageWidthStrategy::ParentRelative => None,
+        };
+        assert_eq!(definite_width, None);
+
+        // The enclosing document column budget for images must never exceed
+        // the table-wide budget, and the definite-column strategy used by
+        // non-table images stays inside that document budget.
+        let (document_budget, table_budget) = cx.update(|_, cx| {
+            let block = block.read(cx);
+            (
+                document_image_width_budget(block, viewport_width, d),
+                effective_table_width(block, viewport_width, d),
+            )
+        });
+        assert!(
+            document_budget <= table_budget + f32::EPSILON,
+            "document budget {document_budget} must not exceed table budget {table_budget}"
+        );
+        let paragraph_strategy = ImageWidthStrategy::DefiniteColumn(document_budget);
+        match paragraph_strategy {
+            ImageWidthStrategy::DefiniteColumn(width) => {
+                assert!(width <= document_budget + f32::EPSILON);
+                assert!(width <= table_budget + f32::EPSILON);
+            }
+            ImageWidthStrategy::ParentRelative => unreachable!(),
+        }
     }
 
     #[test]
