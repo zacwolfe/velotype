@@ -7,6 +7,17 @@ use std::sync::Arc;
 
 use gpui::*;
 
+/// Test-only registry of painted media bounds.
+///
+/// The [`Block::render_image_content`] path records two entries:
+/// - `probe_key` (as produced by `painted_media_key_for`): the painted
+///   bounds of the image element itself.
+/// - `image-content-{probe_key}`: the painted bounds of the laid-out
+///   content-column wrapper (`bounded`) that the image is centered inside.
+///
+/// Both entries are readable through
+/// [`Block::painted_media_bounds_for_test`] and cleared by
+/// [`Block::clear_painted_media_bounds_for_test`].
 #[cfg(test)]
 pub(crate) mod painted_media_bounds {
     use std::cell::RefCell;
@@ -867,9 +878,10 @@ impl Block {
             .child(image);
         #[cfg(test)]
         let bounded = {
+            let probe_key_for_image = probe_key.clone();
             bounded.on_children_prepainted(move |child_bounds, _, _| {
                 if let Some(bounds) = child_bounds.first().copied() {
-                    painted_media_bounds::record(probe_key.clone(), bounds);
+                    painted_media_bounds::record(probe_key_for_image, bounds);
                 }
             })
         };
@@ -897,6 +909,21 @@ impl Block {
                     .child(SharedString::from(title.clone())),
             );
         }
+
+        #[cfg(test)]
+        let container = {
+            container.on_children_prepainted(move |child_bounds, _, _| {
+                // `bounded` is the first child of `container`; record the
+                // laid-out content-column wrapper's bounds alongside the
+                // image element's own bounds recorded above.
+                if let Some(bounds) = child_bounds.first().copied() {
+                    painted_media_bounds::record(
+                        format!("image-content-{probe_key}"),
+                        bounds,
+                    );
+                }
+            })
+        };
 
         container.into_any_element()
     }
