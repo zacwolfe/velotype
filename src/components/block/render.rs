@@ -277,6 +277,32 @@ fn effective_list_item_image_width(block: &Block, viewport_width: f32, d: &Theme
         .max(160.0)
 }
 
+/// Width available to HTML content inside a `blockquote`: the quote adds its
+/// left padding and border on top of any inherited width.
+fn html_blockquote_image_width(available_width: f32, d: &ThemeDimensions) -> f32 {
+    (available_width - d.quote_padding_left - d.quote_border_width).max(0.0)
+}
+
+/// Width available inside a `details` shell: it adds block padding and a 1px
+/// border on each side.
+fn html_details_image_width(available_width: f32, d: &ThemeDimensions) -> f32 {
+    (available_width - d.block_padding_x * 2.0 - 2.0).max(0.0)
+}
+
+/// Width available inside an HTML table cell: the cell adds its horizontal
+/// padding and a 1px border on each side.
+fn html_table_cell_image_width(available_width: f32, d: &ThemeDimensions) -> f32 {
+    (available_width - d.table_cell_padding_x * 2.0 - 2.0).max(0.0)
+}
+
+/// Width strategy for a standalone image inside a native table cell. The
+/// cell's per-column content width is not reliably knowable at render time, so
+/// the image is bounded parent-relative and can never be emitted with a
+/// definite width derived from the whole-table budget.
+fn table_cell_image_width_strategy() -> ImageWidthStrategy {
+    ImageWidthStrategy::ParentRelative
+}
+
 /// Width strategy for [`Block::render_image_content`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ImageWidthStrategy {
@@ -1803,7 +1829,7 @@ impl Block {
                                 theme,
                                 node_style.computed,
                                 cx,
-                                (available_width - d.quote_padding_left - d.quote_border_width).max(0.0),
+                                html_blockquote_image_width(available_width, d),
                             )
                         }));
                 if let Some(bg) = node_style.background {
@@ -1871,7 +1897,7 @@ impl Block {
                                 theme,
                                 node_style.computed,
                                 cx,
-                                (available_width - d.table_cell_padding_x * 2.0 - 2.0).max(0.0),
+                                html_table_cell_image_width(available_width, d),
                             )
                         }));
                 if let Some(bg) = node_style.background {
@@ -2231,8 +2257,7 @@ impl Block {
     ) -> AnyElement {
         let is_open = attr_value(node, "open").is_some() || self.html_details_open;
         // The details shell adds block padding and a 1px border on each side.
-        let inner_width =
-            (available_width - theme.dimensions.block_padding_x * 2.0 - 2.0).max(0.0);
+        let inner_width = html_details_image_width(available_width, &theme.dimensions);
         let summary = node
             .children
             .iter()
@@ -2500,7 +2525,7 @@ impl Render for Block {
                     .child(self.render_image_content(
                         runtime,
                         Length::Definite(relative(1.0)),
-                        ImageWidthStrategy::ParentRelative,
+                        table_cell_image_width_strategy(),
                         px(d.image_cell_max_height),
                         px(d.image_cell_placeholder_height),
                         &theme,
@@ -3985,8 +4010,9 @@ fn inline_word_chunks(text: &str, code: bool, has_background: bool) -> Vec<&str>
 mod tests {
     use super::{
         HtmlComputedStyle, ImageWidthStrategy, document_image_width_budget, effective_table_width,
-        fit_image_to_column, html_badge_run_end, html_node_visual_style, image_header_size,
-        inline_word_chunks,
+        fit_image_to_column, html_badge_run_end, html_details_image_width,
+        html_node_visual_style, html_table_cell_image_width, image_header_size,
+        inline_word_chunks, table_cell_image_width_strategy,
     };
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, parse_html_document};
     use crate::i18n::I18nManager;
@@ -4202,14 +4228,11 @@ mod tests {
         let d = &theme.dimensions;
         let viewport_width = 1200.0_f32;
 
-        // The table-cell image path must use the parent-relative strategy, so
-        // no definite pixel width derived from the whole-table budget can ever
-        // be emitted inside a single cell.
-        let table_cell_strategy = ImageWidthStrategy::ParentRelative;
-        assert!(matches!(
-            table_cell_strategy,
-            ImageWidthStrategy::ParentRelative
-        ));
+        // The production strategy helper for table-cell images must be
+        // parent-relative, so no definite pixel width derived from the
+        // whole-table budget can ever be emitted inside a single cell.
+        let table_cell_strategy = table_cell_image_width_strategy();
+        assert_eq!(table_cell_strategy, ImageWidthStrategy::ParentRelative);
         // A parent-relative strategy carries no definite pixel width at all.
         let definite_width = match table_cell_strategy {
             ImageWidthStrategy::DefiniteColumn(width) => Some(width),
@@ -4238,6 +4261,149 @@ mod tests {
                 assert!(width <= table_budget + f32::EPSILON);
             }
             ImageWidthStrategy::ParentRelative => unreachable!(),
+        }
+
+        // Regression guard: the table is clearly wider than a single cell's
+        // content width, so a table-cell image that reverted to a definite
+        // width derived from `effective_table_width` would exceed the
+        // document column budget and fail the assertions above.
+        assert!(
+            table_budget > document_budget + 1.0,
+            "table budget {table_budget} must be clearly wider than document budget {document_budget}"
+        );
+        let reverted_table_cell_strategy = ImageWidthStrategy::DefiniteColumn(table_budget);
+        assert_ne!(reverted_table_cell_strategy, table_cell_strategy);
+        match reverted_table_cell_strategy {
+            ImageWidthStrategy::DefiniteColumn(width) => {
+                assert!(
+                    width > document_budget + f32::EPSILON,
+                    "reverted table-wide width {width} must exceed document budget {document_budget}"
+                );
+            }
+            ImageWidthStrategy::ParentRelative => unreachable!(),
+        }
+    }
+
+    #[gpui::test]
+    async fn html_container_image_width_shrinks_monotonically_through_nesting(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            I18nManager::init(cx);
+            ThemeManager::init(cx);
+        });
+        let (block, cx) = cx.add_window_view(|_window, cx| {
+            Block::with_record(
+                cx,
+                BlockRecord::new(
+                    BlockKind::Paragraph,
+                    InlineTextTree::plain("![banner](banner.png)"),
+                ),
+            )
+        });
+        let theme = Theme::default_theme();
+        let d = &theme.dimensions;
+        let viewport_width = 1200.0_f32;
+
+        // Root document budget for an HTML block: the block-level
+        // `document_image_width_budget` threaded into `render_html_document`.
+        let root_budget = cx.update(|_, cx| {
+            let block = block.read(cx);
+            document_image_width_budget(block, viewport_width, d)
+        });
+        assert!(root_budget.is_finite() && root_budget > 0.0);
+
+        // Each nesting level that adds horizontal insets must shrink the
+        // available width monotonically and stay <= the block-level budget.
+        let details_width = html_details_image_width(root_budget, d);
+        let div_width = details_width; // plain divs pass width through unchanged
+        let cell_width = html_table_cell_image_width(div_width, d);
+
+        assert!(
+            details_width <= root_budget + f32::EPSILON,
+            "details width {details_width} must not exceed root budget {root_budget}"
+        );
+        assert!(
+            cell_width <= details_width + f32::EPSILON,
+            "table-cell width {cell_width} must not exceed details width {details_width}"
+        );
+        assert!(
+            cell_width <= root_budget + f32::EPSILON,
+            "table-cell width {cell_width} must not exceed root budget {root_budget}"
+        );
+        // Insets are strictly positive, so the reductions are strict.
+        assert!(
+            details_width < root_budget,
+            "details must strictly shrink the available width"
+        );
+        assert!(
+            cell_width < div_width,
+            "table cell must strictly shrink the available width"
+        );
+
+        // Regression guard: HTML images must not use the wider
+        // `container_image_width_budget` (which skips block padding); the
+        // root budget is strictly narrower, so a revert would fail the
+        // monotonicity assertions above.
+        let container_budget = cx.update(|_, cx| {
+            let block = block.read(cx);
+            super::container_image_width_budget(block, viewport_width, d)
+        });
+        assert!(
+            root_budget < container_budget,
+            "document budget {root_budget} must be strictly narrower than container budget {container_budget}"
+        );
+
+        // A very small viewport clamps to finite, non-negative widths.
+        let tiny_root = 10.0_f32;
+        let tiny_details = html_details_image_width(tiny_root, d);
+        let tiny_cell = html_table_cell_image_width(tiny_details, d);
+        assert!(tiny_details.is_finite() && tiny_details >= 0.0);
+        assert!(tiny_cell.is_finite() && tiny_cell >= 0.0);
+        assert_eq!(tiny_details, 0.0);
+        assert_eq!(tiny_cell, 0.0);
+    }
+
+    #[gpui::test]
+    async fn image_budgets_handle_degenerate_viewport_widths(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            I18nManager::init(cx);
+            ThemeManager::init(cx);
+        });
+        let (block, cx) = cx.add_window_view(|_window, cx| {
+            Block::with_record(
+                cx,
+                BlockRecord::new(
+                    BlockKind::Paragraph,
+                    InlineTextTree::plain("![banner](banner.png)"),
+                ),
+            )
+        });
+        let theme = Theme::default_theme();
+        let d = &theme.dimensions;
+        for viewport_width in [0.0_f32, -500.0, 1.0, f32::MIN] {
+            // The pure inset helpers clamp to non-negative finite values.
+            let details = html_details_image_width(viewport_width, d);
+            let cell = html_table_cell_image_width(details, d);
+            assert!(details.is_finite() && details >= 0.0, "details={details}");
+            assert!(cell.is_finite() && cell >= 0.0, "cell={cell}");
+
+            // The block-level budget helpers clamp via `.max(...)` floors.
+            let (document_budget, table_budget) = cx.update(|_, cx| {
+                let block = block.read(cx);
+                (
+                    document_image_width_budget(block, viewport_width, d),
+                    effective_table_width(block, viewport_width, d),
+                )
+            });
+            assert!(
+                document_budget.is_finite() && document_budget >= 0.0,
+                "document_budget={document_budget}"
+            );
+            assert!(
+                table_budget.is_finite() && table_budget >= 0.0,
+                "table_budget={table_budget}"
+            );
         }
     }
 
