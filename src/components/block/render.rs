@@ -265,6 +265,119 @@ fn effective_list_item_image_width(block: &Block, viewport_width: f32, d: &Theme
         .max(160.0)
 }
 
+/// Fits an image of `natural_width` x `natural_height` into a column of
+/// `column_width` with a `max_height` ceiling, preserving the natural aspect
+/// ratio and never upscaling beyond the natural size. Returns the definite
+/// display box as `(width, height)`; degenerate inputs produce finite,
+/// non-negative results.
+fn fit_image_to_column(
+    natural_width: f32,
+    natural_height: f32,
+    column_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    let natural_width = natural_width.max(0.0);
+    let natural_height = natural_height.max(0.0);
+    let column_width = column_width.max(0.0);
+    let max_height = max_height.max(0.0);
+    if natural_width <= 0.0 || natural_height <= 0.0 || column_width <= 0.0 || max_height <= 0.0
+    {
+        return (0.0, 0.0);
+    }
+    // Start from the natural size, then shrink uniformly until both axes fit;
+    // this preserves the natural height/width ratio and never upscales.
+    let scale = (column_width / natural_width).min(max_height / natural_height).min(1.0);
+    (natural_width * scale, natural_height * scale)
+}
+
+/// Maximum number of leading bytes read when probing an image header.
+const IMAGE_HEADER_PROBE_BYTES: u64 = 64 * 1024;
+
+/// Extracts intrinsic pixel dimensions from the leading bytes of a raster
+/// image. Supports PNG, GIF, BMP, and JPEG; returns `None` for anything else
+/// (or a truncated header) so callers fall back to GPUI's own sizing.
+fn image_header_size(bytes: &[u8]) -> Option<(f32, f32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // IHDR chunk: width and height are big-endian u32 at offsets 16/20.
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((width as f32, height as f32));
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let width = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let height = u16::from_le_bytes([bytes[8], bytes[9]]);
+        return Some((width as f32, height as f32));
+    }
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        // BMP stores signed dimensions; top-down bitmaps use a negative height.
+        let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).abs();
+        let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).abs();
+        return Some((width as f32, height as f32));
+    }
+    jpeg_header_size(bytes)
+}
+
+/// Walks JPEG marker segments looking for a start-of-frame marker, which
+/// carries the intrinsic dimensions as big-endian u16 values.
+fn jpeg_header_size(bytes: &[u8]) -> Option<(f32, f32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        // Standalone markers carry no payload; EOI/SOS end the header scan.
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) || marker == 0x00 {
+            i += 2;
+            if marker == 0xD9 {
+                return None;
+            }
+            continue;
+        }
+        if marker == 0xDA {
+            return None;
+        }
+        let segment_length = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        // SOF0..SOF15 except the reserved DHT/JPG/DAC markers (C4, C8, CC).
+        let is_start_of_frame =
+            (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_start_of_frame && i + 9 < bytes.len() {
+            let height = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            let width = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+            return Some((width as f32, height as f32));
+        }
+        if segment_length < 2 {
+            return None;
+        }
+        i += 2 + segment_length;
+    }
+    None
+}
+
+/// Best-effort intrinsic size for a resolved image source. Local files are
+/// probed by reading their header; remote, inline, and unusable sources have
+/// no synchronously available dimensions, so callers use GPUI's own sizing.
+fn image_natural_size(source: &ImageResolvedSource) -> Option<(f32, f32)> {
+    match source {
+        ImageResolvedSource::Local(path) => {
+            use std::io::Read;
+            let mut file = std::fs::File::open(path).ok()?;
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(IMAGE_HEADER_PROBE_BYTES)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            image_header_size(&bytes)
+        }
+        ImageResolvedSource::Remote(_) | ImageResolvedSource::Inline(_) => None,
+        ImageResolvedSource::Unusable => None,
+    }
+}
+
 /// Returns a human-readable list ordinal: numbers at depth 0, lowercase
 /// letters at depth 1, and unicode roman numerals at depth 2+.
 fn numbered_list_marker(depth: usize, ordinal: usize) -> String {
@@ -542,6 +655,7 @@ impl Block {
         &self,
         runtime: &ImageRuntime,
         max_width: Length,
+        column_width: f32,
         max_height: Pixels,
         placeholder_height: Pixels,
         theme: &Theme,
@@ -558,6 +672,27 @@ impl Block {
         let runtime_for_fallback = runtime.clone();
         let runtime_for_loading = runtime.clone();
 
+        // Fit the image into the document column through the pure aspect-fit
+        // helper: when the intrinsic size is known (local files are probed by
+        // header), emit a definite box that preserves the natural ratio, fits
+        // both axes, and never upscales. Sources without synchronously known
+        // dimensions keep GPUI's max-width/max-height clamping with
+        // ObjectFit::Contain inside the same bounded column box.
+        let fitted = image_natural_size(&source)
+            .map(|(natural_width, natural_height)| {
+                fit_image_to_column(
+                    natural_width,
+                    natural_height,
+                    column_width,
+                    f32::from(max_height),
+                )
+            })
+            .filter(|(width, height)| *width > 0.0 && *height > 0.0);
+        let placeholder_width = fitted
+            .map(|(width, _)| px(width).into())
+            .unwrap_or(max_width);
+        let loading_placeholder_width = placeholder_width.clone();
+
         let image = match source {
             ImageResolvedSource::Local(path) => img(path),
             ImageResolvedSource::Remote(uri) => crate::net::remote_image(uri),
@@ -566,14 +701,17 @@ impl Block {
             // element below — the placeholder this case should show anyway.
             ImageResolvedSource::Unusable => img(Arc::new(Image::empty())),
         };
-        let image = image.max_w(max_width);
+
+        let image = match fitted {
+            Some((width, height)) => image.w(px(width)).h(px(height)),
+            None => image.max_w(max_width).max_h(max_height),
+        };
         let image = image
-            .max_h(max_height)
             .object_fit(ObjectFit::Contain)
             .with_fallback(move || {
                 render_image_placeholder(
                     &runtime_for_fallback,
-                    max_width,
+                    placeholder_width,
                     placeholder_height,
                     &placeholder_theme,
                     &placeholder_strings,
@@ -582,12 +720,22 @@ impl Block {
             .with_loading(move || {
                 render_loading_placeholder(
                     &runtime_for_loading,
-                    max_width,
+                    loading_placeholder_width,
                     placeholder_height,
                     &loading_theme,
                     &loading_strings,
                 )
             });
+
+        // Bound the image inside a definite-width column box so the painted
+        // image scales down into the column in both axes (the same bounded
+        // container idiom used for display math), instead of keeping its
+        // natural height while only the width is clamped.
+        let bounded = div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(image);
 
         let mut container = div()
             .w_full()
@@ -596,7 +744,7 @@ impl Block {
             .items_center()
             .justify_center()
             .gap(px(d.image_caption_gap))
-            .child(image);
+            .child(bounded);
 
         if let Some(title) = runtime
             .title
@@ -1389,6 +1537,7 @@ impl Block {
         document: &HtmlDocument,
         theme: &Theme,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> AnyElement {
         let c = &theme.colors;
         let d = &theme.dimensions;
@@ -1415,7 +1564,7 @@ impl Block {
             .gap(px(d.block_gap * 0.4))
             .children(
                 document.nodes.iter().map(|node| {
-                    self.render_html_node(node, theme, HtmlComputedStyle::root(theme), cx)
+                    self.render_html_node(node, theme, HtmlComputedStyle::root(theme), cx, viewport_width)
                 }),
             )
             .into_any_element()
@@ -1428,6 +1577,7 @@ impl Block {
         theme: &Theme,
         inherited_style: HtmlComputedStyle,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> AnyElement {
         let c = &theme.colors;
         let d = &theme.dimensions;
@@ -1450,9 +1600,11 @@ impl Block {
         if let HtmlNodeKind::MarkdownImage(syntax) = &node.kind {
             if let Some(runtime) = self.image_runtime_for_syntax(syntax.syntax.clone()) {
                 let strings = cx.global::<I18nManager>().strings_arc();
+                let column_width = px(container_image_width_budget(self, viewport_width, d));
                 return self.render_image_content(
                     &runtime,
-                    Length::Definite(relative(1.0)),
+                    column_width.into(),
+                    f32::from(column_width),
                     px(d.image_root_max_height),
                     px(d.image_root_placeholder_height),
                     theme,
@@ -1524,6 +1676,7 @@ impl Block {
                         node_style.computed,
                         has_markdown_children,
                         cx,
+                        viewport_width,
                     ));
                 if node_style.computed.centered {
                     element = element.items_center().text_center();
@@ -1534,14 +1687,14 @@ impl Block {
                 element.into_any_element()
             }
             "strong" | "b" => {
-                self.render_html_inline_container(node, theme, node_style, FontWeight::BOLD, cx)
+                self.render_html_inline_container(node, theme, node_style, FontWeight::BOLD, cx, viewport_width)
             }
             "em" | "i" | "span" | "abbr" | "dfn" | "time" | "u" | "ins" | "del" | "small"
             | "sup" | "sub" | "a" => {
-                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx)
+                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx, viewport_width)
             }
             "mark" => {
-                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx)
+                self.render_html_inline_container(node, theme, node_style, FontWeight::NORMAL, cx, viewport_width)
             }
             "code" | "kbd" => {
                 let mut element =
@@ -1553,7 +1706,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1569,7 +1722,7 @@ impl Block {
                         div().child("\u{201C}").into_any_element(),
                         div()
                             .children(node.children.iter().map(|child| {
-                                self.render_html_node(child, theme, node_style.computed, cx)
+                                self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                             }))
                             .into_any_element(),
                         div().child("\u{201D}").into_any_element(),
@@ -1597,7 +1750,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1619,8 +1772,10 @@ impl Block {
                 }
                 element.into_any_element()
             }
-            "img" => self.render_html_image(node, theme, node_style, cx),
-            "table" => self.render_html_table(node, theme, node_style, cx),
+            "img" => self.render_html_image(node, theme, node_style, cx, viewport_width),
+            "table" => {
+                self.render_html_table(node, theme, node_style, cx, viewport_width)
+            }
             "thead" | "tbody" | "tfoot" => {
                 let mut element =
                     div()
@@ -1630,14 +1785,16 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
                 }
                 element.into_any_element()
             }
-            "tr" => self.render_html_table_row(node, theme, node_style, cx),
+            "tr" => {
+                self.render_html_table_row(node, theme, node_style, cx, viewport_width)
+            }
             "th" | "td" => {
                 let mut element =
                     div()
@@ -1655,14 +1812,16 @@ impl Block {
                             FontWeight::NORMAL
                         })
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
                 }
                 element.into_any_element()
             }
-            "details" => self.render_html_details(node, theme, node_style, cx),
+            "details" => {
+                self.render_html_details(node, theme, node_style, cx, viewport_width)
+            }
             "summary" => {
                 let mut element =
                     div()
@@ -1671,7 +1830,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1689,7 +1848,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1704,7 +1863,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1718,7 +1877,7 @@ impl Block {
                         .text_size(px(node_style.computed.font_size))
                         .text_color(node_style.computed.color)
                         .children(node.children.iter().map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         }));
                 if let Some(bg) = node_style.background {
                     element = element.bg(bg);
@@ -1736,6 +1895,7 @@ impl Block {
         inherited_style: HtmlComputedStyle,
         has_markdown_children: bool,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> Vec<AnyElement> {
         let mut children = Vec::new();
         let mut index = 0;
@@ -1752,6 +1912,7 @@ impl Block {
                         theme,
                         &strings,
                         cx,
+                        viewport_width,
                     ))
                 });
                 children.push(
@@ -1775,7 +1936,7 @@ impl Block {
                 || child.tag_name != "#text"
                 || !child.raw_source.trim().is_empty()
             {
-                children.push(self.render_html_node(child, theme, inherited_style, cx));
+                children.push(self.render_html_node(child, theme, inherited_style, cx, viewport_width));
             }
             index += 1;
         }
@@ -1790,6 +1951,9 @@ impl Block {
         theme: &Theme,
         strings: &I18nStrings,
         cx: &mut Context<Self>,
+        // Badge images keep their fixed inline budget; the column width is
+        // accepted for call-signature uniformity with the other HTML renderers.
+        _viewport_width: f32,
     ) -> AnyElement {
         let Some(runtime) = self.image_runtime_for_syntax(image.syntax.clone()) else {
             return div()
@@ -1842,6 +2006,7 @@ impl Block {
         node_style: HtmlNodeVisualStyle,
         weight: FontWeight,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> AnyElement {
         let mut element = div()
             .flex()
@@ -1852,7 +2017,7 @@ impl Block {
             .children(
                 node.children
                     .iter()
-                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx)),
+                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, viewport_width)),
             );
         if let Some(bg) = node_style.background {
             element = element.bg(bg).rounded(px(3.0)).px(px(2.0));
@@ -1880,6 +2045,7 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> AnyElement {
         let parsed_image = parse_html_image_block(&node.raw_source);
         let src = parsed_image
@@ -1912,9 +2078,12 @@ impl Block {
             resolved_source: self.resolve_image_source_cached(src, self.image_base_dir()),
         };
         let strings = cx.global::<I18nManager>().strings_arc();
+        let column_width =
+            px(container_image_width_budget(self, viewport_width, &theme.dimensions) * zoom);
         let content = self.render_image_content(
             &runtime,
-            Length::Definite(relative(zoom)),
+            column_width.into(),
+            f32::from(column_width),
             px(theme.dimensions.image_root_max_height * zoom),
             px(theme.dimensions.image_root_placeholder_height * zoom),
             theme,
@@ -1934,6 +2103,7 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> AnyElement {
         let mut element = div()
             .w_full()
@@ -1944,7 +2114,7 @@ impl Block {
             .children(
                 node.children
                     .iter()
-                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx)),
+                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, viewport_width)),
             );
         if let Some(bg) = node_style.background {
             element = element.bg(bg);
@@ -1959,6 +2129,7 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> AnyElement {
         let mut element = div()
             .w_full()
@@ -1968,7 +2139,7 @@ impl Block {
             .children(
                 node.children
                     .iter()
-                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx)),
+                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, viewport_width)),
             );
         if let Some(bg) = node_style.background {
             element = element.bg(bg);
@@ -1983,6 +2154,7 @@ impl Block {
         theme: &Theme,
         node_style: HtmlNodeVisualStyle,
         cx: &mut Context<Self>,
+        viewport_width: f32,
     ) -> AnyElement {
         let is_open = attr_value(node, "open").is_some() || self.html_details_open;
         let summary = node
@@ -2016,7 +2188,7 @@ impl Block {
                     )
                     .child(if is_open { "\u{25BE}" } else { "\u{25B8}" })
                     .children(summary.into_iter().map(|summary| {
-                        self.render_html_node(summary, theme, node_style.computed, cx)
+                        self.render_html_node(summary, theme, node_style.computed, cx, viewport_width)
                     })),
             );
         if let Some(bg) = node_style.background {
@@ -2030,7 +2202,7 @@ impl Block {
                         .w_full()
                         .pt(px(theme.dimensions.block_padding_y))
                         .children(body.map(|child| {
-                            self.render_html_node(child, theme, node_style.computed, cx)
+                            self.render_html_node(child, theme, node_style.computed, cx, viewport_width)
                         })),
                 );
         }
@@ -2243,10 +2415,13 @@ impl Render for Block {
             };
 
             if showing_rendered_image && let Some(runtime) = self.image_runtime() {
+                let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
+                let column_width = px(effective_table_width(self, viewport_width, d));
                 return cell_base
                     .child(self.render_image_content(
                         runtime,
-                        Length::Definite(relative(1.0)),
+                        column_width.into(),
+                        f32::from(column_width),
                         px(d.image_cell_max_height),
                         px(d.image_cell_placeholder_height),
                         &theme,
@@ -2357,6 +2532,7 @@ impl Render for Block {
                     .child(self.render_image_content(
                         runtime,
                         max_width.into(),
+                        f32::from(max_width),
                         px(d.image_root_max_height),
                         px(d.image_root_placeholder_height),
                         &theme,
@@ -2511,6 +2687,7 @@ impl Render for Block {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 runtime,
                                 max_width.into(),
+                                f32::from(max_width),
                                 px(d.image_root_max_height),
                                 px(d.image_root_placeholder_height),
                                 &theme,
@@ -2606,6 +2783,7 @@ impl Render for Block {
                                 div().flex_grow(1.0).child(self.render_image_content(
                                     runtime,
                                     max_width.into(),
+                                    f32::from(max_width),
                                     px(d.image_root_max_height),
                                     px(d.image_root_placeholder_height),
                                     &theme,
@@ -2668,6 +2846,7 @@ impl Render for Block {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 runtime,
                                 max_width.into(),
+                                f32::from(max_width),
                                 px(d.image_root_max_height),
                                 px(d.image_root_placeholder_height),
                                 &theme,
@@ -3565,7 +3744,12 @@ impl Render for Block {
                     .text_size(px(t.text_size))
                     .text_color(c.text_default)
                     .line_height(rems(t.text_line_height))
-                    .child(self.render_html_document(&html, &theme, cx))
+                    .child(self.render_html_document(
+                        &html,
+                        &theme,
+                        cx,
+                        f32::from(window.viewport_size().width.max(px(1.0))),
+                    ))
                     .into_any_element()
             }
             BlockKind::MathBlock => {
@@ -3717,7 +3901,8 @@ fn inline_word_chunks(text: &str, code: bool, has_background: bool) -> Vec<&str>
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlComputedStyle, html_badge_run_end, html_node_visual_style, inline_word_chunks,
+        HtmlComputedStyle, fit_image_to_column, html_badge_run_end, html_node_visual_style,
+        image_header_size, inline_word_chunks,
     };
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, parse_html_document};
     use crate::i18n::I18nManager;
@@ -3878,5 +4063,115 @@ mod tests {
             "expected language input to sit near the code block right edge; right_gap={right_gap}, text_bounds={text_bounds:?}, language_bounds={language_bounds:?}"
         );
         assert!(language_bounds.size.width <= px(156.0));
+    }
+
+    #[test]
+    fn fit_image_to_column_shrinks_oversized_landscape_image() {
+        // A 2000x1000 image in a 500px column shrinks to 500x250, keeping the
+        // 1:2 natural ratio and never exceeding the column width.
+        let (width, height) = fit_image_to_column(2000.0, 1000.0, 500.0, 2000.0);
+        assert!(width <= 500.0 + f32::EPSILON);
+        assert!(height <= 2000.0 + f32::EPSILON);
+        assert!((width - 500.0).abs() < 0.01);
+        assert!((height - 250.0).abs() < 0.01);
+        assert!((width / height - 2000.0 / 1000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn fit_image_to_column_clamps_tall_image_by_max_height() {
+        // A 400x4000 image in a 800px column with a 600px ceiling clamps to
+        // 60x600, keeping the 1:10 natural ratio.
+        let (width, height) = fit_image_to_column(400.0, 4000.0, 800.0, 600.0);
+        assert!(width <= 800.0 + f32::EPSILON);
+        assert!(height <= 600.0 + f32::EPSILON);
+        assert!((width - 60.0).abs() < 0.01);
+        assert!((height - 600.0).abs() < 0.01);
+        assert!((width / height - 400.0 / 4000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn fit_image_to_column_never_upsizes_small_image() {
+        // A 100x50 image in a 800px column stays at its natural size.
+        let (width, height) = fit_image_to_column(100.0, 50.0, 800.0, 600.0);
+        assert!((width - 100.0).abs() < 0.01);
+        assert!((height - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fit_image_to_column_handles_degenerate_inputs() {
+        // Zero or negative dimensions produce finite, non-negative results
+        // instead of NaN or panic.
+        for (nw, nh, cw, mh) in [
+            (0.0, 100.0, 500.0, 600.0),
+            (100.0, 0.0, 500.0, 600.0),
+            (100.0, 100.0, 0.0, 600.0),
+            (100.0, 100.0, 500.0, 0.0),
+            (-10.0, -20.0, 500.0, 600.0),
+            (100.0, 100.0, -500.0, -600.0),
+        ] {
+            let (width, height) = fit_image_to_column(nw, nh, cw, mh);
+            assert!(width.is_finite() && width >= 0.0, "width={width}");
+            assert!(height.is_finite() && height >= 0.0, "height={height}");
+        }
+    }
+
+    #[test]
+    fn image_header_size_reads_png_gif_and_bmp_headers() {
+        // PNG: signature + IHDR chunk with big-endian dimensions.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes()); // IHDR length
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1920u32.to_be_bytes());
+        png.extend_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(image_header_size(&png), Some((1920.0, 1080.0)));
+
+        // GIF: signature + logical screen descriptor (little-endian).
+        // GIF logical screen descriptor: dimensions sit directly after the
+        // 6-byte signature as little-endian u16 values.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&640u16.to_le_bytes());
+        gif.extend_from_slice(&480u16.to_le_bytes());
+        assert_eq!(image_header_size(&gif), Some((640.0, 480.0)));
+
+        // BMP: "BM" + 16 bytes of padding + little-endian dimensions.
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.extend_from_slice(&320i32.to_le_bytes());
+        bmp.extend_from_slice(&(-200i32).to_le_bytes()); // top-down bitmap
+        assert_eq!(image_header_size(&bmp), Some((320.0, 200.0)));
+    }
+
+    #[test]
+    fn image_header_size_reads_jpeg_start_of_frame() {
+        // SOI + APP0 segment + SOF0 with big-endian dimensions.
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE0]);
+        jpeg.extend_from_slice(&10u16.to_be_bytes()); // APP0 length
+        jpeg.extend_from_slice(&[0u8; 8]);
+        jpeg.extend_from_slice(&[0xFF, 0xC0]);
+        jpeg.extend_from_slice(&17u16.to_be_bytes()); // SOF0 length
+        jpeg.push(8); // precision
+        jpeg.extend_from_slice(&768u16.to_be_bytes()); // height
+        jpeg.extend_from_slice(&1024u16.to_be_bytes()); // width
+        jpeg.extend_from_slice(&[0u8; 3]); // component count + sample data
+        assert_eq!(image_header_size(&jpeg), Some((1024.0, 768.0)));
+
+        // Truncated or non-image data yields None so callers fall back.
+        assert_eq!(image_header_size(&[0xFF, 0xD8, 0xFF]), None);
+        assert_eq!(image_header_size(b"not an image at all"), None);
+    }
+
+    #[test]
+    fn header_size_feeds_fit_image_to_column_without_upscaling() {
+        // A 2000x1000 PNG probed into a 500px column shrinks to 500x250.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2000u32.to_be_bytes());
+        png.extend_from_slice(&1000u32.to_be_bytes());
+        let (natural_width, natural_height) = image_header_size(&png).unwrap();
+        let (width, height) = fit_image_to_column(natural_width, natural_height, 500.0, 2000.0);
+        assert!((width - 500.0).abs() < 0.01);
+        assert!((height - 250.0).abs() < 0.01);
     }
 }
