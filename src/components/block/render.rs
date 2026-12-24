@@ -247,6 +247,18 @@ fn effective_image_width(block: &Block, viewport_width: f32, d: &ThemeDimensions
         .max(160.0)
 }
 
+/// Kind-aware column budget shared by images and mermaid diagrams: list-item
+/// blocks subtract their marker column and gap, everything else uses the
+/// paragraph budget.
+fn document_image_width_budget(block: &Block, viewport_width: f32, d: &ThemeDimensions) -> f32 {
+    match block.kind() {
+        BlockKind::BulletedListItem | BlockKind::NumberedListItem | BlockKind::TaskListItem { .. } => {
+            effective_list_item_image_width(block, viewport_width, d)
+        }
+        _ => effective_image_width(block, viewport_width, d),
+    }
+}
+
 /// Budgets a list-item image after its marker column and gap.
 fn effective_list_item_image_width(block: &Block, viewport_width: f32, d: &ThemeDimensions) -> f32 {
     let marker_width = match block.kind() {
@@ -877,7 +889,7 @@ impl Block {
         };
 
         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-        let available_width = effective_image_width(self, viewport_width, d);
+        let available_width = document_image_width_budget(self, viewport_width, d);
 
         let palette = MermaidPalette::from_theme(theme);
         match render_mermaid_svg_for_display(&source, available_width, viewport_width, &palette) {
@@ -2526,7 +2538,7 @@ impl Render for Block {
 
         if showing_rendered_image && self.kind() == BlockKind::Paragraph {
             let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-            let max_width = px(effective_image_width(self, viewport_width, d));
+            let max_width = px(document_image_width_budget(self, viewport_width, d));
             if let Some(runtime) = self.image_runtime() {
                 return focused_base
                     .child(self.render_image_content(
@@ -2682,7 +2694,7 @@ impl Render for Block {
                     if showing_rendered_image {
                         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
                         let max_width =
-                            px(effective_list_item_image_width(self, viewport_width, d));
+                            px(document_image_width_budget(self, viewport_width, d));
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 runtime,
@@ -2778,7 +2790,7 @@ impl Render for Block {
                             let viewport_width =
                                 f32::from(window.viewport_size().width.max(px(1.0)));
                             let max_width =
-                                px(effective_list_item_image_width(self, viewport_width, d));
+                                px(document_image_width_budget(self, viewport_width, d));
                             if let Some(runtime) = self.image_runtime() {
                                 div().flex_grow(1.0).child(self.render_image_content(
                                     runtime,
@@ -2841,7 +2853,7 @@ impl Render for Block {
                     if showing_rendered_image {
                         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
                         let max_width =
-                            px(effective_list_item_image_width(self, viewport_width, d));
+                            px(document_image_width_budget(self, viewport_width, d));
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 runtime,
