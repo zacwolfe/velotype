@@ -295,6 +295,14 @@ fn html_table_cell_image_width(available_width: f32, d: &ThemeDimensions) -> f32
     (available_width - d.table_cell_padding_x * 2.0 - 2.0).max(0.0)
 }
 
+/// Width available to one cell of an HTML table row: the row's content width
+/// shared across its cells, so an image fitted inside one cell cannot be
+/// sized from the whole row width and overflow neighbouring cells.
+fn html_table_row_cell_width(available_width: f32, cell_count: usize) -> f32 {
+    let count = cell_count.max(1) as f32;
+    (available_width / count).max(0.0)
+}
+
 /// Width strategy for a standalone image inside a native table cell. The
 /// cell's per-column content width is not reliably knowable at render time, so
 /// the image is bounded parent-relative and can never be emitted with a
@@ -2236,15 +2244,26 @@ impl Block {
         cx: &mut Context<Self>,
         available_width: f32,
     ) -> AnyElement {
+        let cell_count = node
+            .children
+            .iter()
+            .filter(|child| matches!(child.tag_name.as_str(), "td" | "th"))
+            .count();
+        let cell_width = html_table_row_cell_width(available_width, cell_count);
         let mut element = div()
             .w_full()
             .flex()
             .text_size(px(node_style.computed.font_size))
             .text_color(node_style.computed.color)
             .children(
-                node.children
-                    .iter()
-                    .map(|child| self.render_html_node(child, theme, node_style.computed, cx, available_width)),
+                node.children.iter().map(|child| {
+                    let child_width = if matches!(child.tag_name.as_str(), "td" | "th") {
+                        cell_width
+                    } else {
+                        available_width
+                    };
+                    self.render_html_node(child, theme, node_style.computed, cx, child_width)
+                }),
             );
         if let Some(bg) = node_style.background {
             element = element.bg(bg);
@@ -4018,13 +4037,29 @@ mod tests {
     use super::{
         HtmlComputedStyle, ImageWidthStrategy, document_image_width_budget, effective_table_width,
         fit_image_to_column, html_badge_run_end, html_details_image_width,
-        html_node_visual_style, html_table_cell_image_width, image_header_size,
-        inline_word_chunks, table_cell_image_width_strategy,
+        html_node_visual_style, html_table_cell_image_width, html_table_row_cell_width,
+        image_header_size, inline_word_chunks, table_cell_image_width_strategy,
     };
     use crate::components::{Block, BlockKind, BlockRecord, InlineTextTree, parse_html_document};
     use crate::i18n::I18nManager;
     use crate::theme::{Theme, ThemeManager};
     use gpui::{Hsla, Rgba, TestAppContext, px};
+
+    #[test]
+    fn html_table_row_cell_width_shares_row_width_across_cells() {
+        let d = Theme::default_theme().dimensions.clone();
+        let two_cell = html_table_row_cell_width(1200.0, 2);
+        assert!((two_cell - 600.0).abs() < 1e-3);
+        assert!(two_cell < 1200.0);
+        assert!(two_cell > 0.0);
+        assert_eq!(html_table_row_cell_width(1200.0, 1), 1200.0);
+        assert!(html_table_row_cell_width(1200.0, 0).is_finite());
+        assert!(html_table_row_cell_width(1200.0, 0) >= 0.0);
+        assert!(html_table_row_cell_width(-50.0, 2).is_finite());
+        assert!(html_table_row_cell_width(-50.0, 2) >= 0.0);
+        assert!(html_table_cell_image_width(html_table_row_cell_width(1200.0, 2), &d)
+            < html_table_cell_image_width(1200.0, &d));
+    }
 
     #[test]
     fn consecutive_linked_badges_share_a_row_but_blank_lines_break_it() {
