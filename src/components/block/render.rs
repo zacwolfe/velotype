@@ -16,7 +16,7 @@ pub(crate) mod painted_media_bounds {
 
     thread_local! {
         static REGISTRY: RefCell<HashMap<String, Bounds<Pixels>>> =
-            const { RefCell::new(HashMap::new()) };
+            RefCell::new(HashMap::new());
     }
 
     pub(crate) fn record(key: String, bounds: Bounds<Pixels>) {
@@ -727,9 +727,7 @@ fn painted_media_key_for(source: &ImageResolvedSource) -> String {
     match source {
         ImageResolvedSource::Local(path) => path.to_string_lossy().into_owned(),
         ImageResolvedSource::Remote(uri) => format!("remote:{uri}"),
-        ImageResolvedSource::Inline(image) => {
-            format!("inline:{}", image.metadata().map_or(0, |m| m.len()))
-        }
+        ImageResolvedSource::Inline(image) => format!("inline:{}", image.id),
         ImageResolvedSource::Unusable => "unusable".to_string(),
     }
 }
@@ -775,6 +773,8 @@ impl Block {
         let d = &theme.dimensions;
         let t = &theme.typography;
         let source = runtime.resolved_source.clone();
+        #[cfg(test)]
+        let probe_key = painted_media_key_for(&source);
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
         let placeholder_strings = strings.clone();
@@ -867,7 +867,6 @@ impl Block {
             .child(image);
         #[cfg(test)]
         let bounded = {
-            let probe_key = painted_media_key_for(&source);
             bounded.on_children_prepainted(move |child_bounds, _, _| {
                 if let Some(bounds) = child_bounds.first().copied() {
                     painted_media_bounds::record(probe_key.clone(), bounds);
@@ -1023,6 +1022,8 @@ impl Block {
                 let display_width = rendered.display_width.max(1.0);
                 let display_height = rendered.display_height.max(1.0);
                 let image_path = rendered.path.clone();
+                #[cfg(test)]
+                let probe_key = image_path.to_string_lossy().into_owned();
                 let image = move || {
                     img(image_path.clone())
                         .w(px(display_width))
@@ -1031,7 +1032,7 @@ impl Block {
                 let content = if display_width <= available_width + 0.5 {
                     #[cfg(test)]
                     let diagram = {
-                        let probe_key = image_path.clone();
+                        let probe_key = probe_key.clone();
                         div()
                             .w_full()
                             .flex()
@@ -1060,7 +1061,7 @@ impl Block {
                     }
                     #[cfg(test)]
                     let scroll_child = {
-                        let probe_key = image_path.clone();
+                        let probe_key = probe_key.clone();
                         div()
                             .w(px(display_width))
                             .on_children_prepainted(move |child_bounds, _, _| {
