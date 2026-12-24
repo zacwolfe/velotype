@@ -493,15 +493,16 @@ pub(crate) fn mermaid_display_scale(
     let height_sanity_scale =
         (viewport_width * MERMAID_MAX_VIEWPORT_WIDTH_RATIO / intrinsic_height).max(1.0);
 
-    complexity_scale
+    (complexity_scale
         .max(column_fit_scale)
         .min(viewport_limit_scale)
         .min(height_sanity_scale)
         .min(MERMAID_MAX_SCALE)
-        .max(1.0)
-        // Never let the diagram exceed the document column, even when the
-        // floor of 1.0 would otherwise push it past the budget.
-        .min(available_width / intrinsic_width)
+        // Never upscale above natural size: diagrams only shrink to fit the
+        // document column, and the same scale applies to width and height so
+        // the intrinsic aspect ratio is preserved.
+        .min(1.0)
+        .min(available_width / intrinsic_width))
 }
 
 /// Removes up to three leading spaces from a Markdown fence line.
@@ -960,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn display_scale_uses_intrinsic_size_and_caps_growth() {
+    fn display_scale_never_upscales_complex_diagrams() {
         let simple = "flowchart LR\nA --> B\nB --> C";
         assert_eq!(
             mermaid_display_scale(simple, 240.0, 120.0, 720.0, 960.0),
@@ -972,9 +973,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let scale = mermaid_display_scale(&complex, 260.0, 140.0, 720.0, 960.0);
-        assert!(scale > 1.0);
-        assert!(scale <= MERMAID_MAX_SCALE);
-        assert!(260.0 * scale <= 960.0 * MERMAID_MAX_VIEWPORT_WIDTH_RATIO);
+        // A complex diagram that already fits stays at natural size.
+        assert!(scale <= 1.0);
+        assert_eq!(scale, 1.0);
+        assert!(260.0 * scale <= 720.0 + 0.5);
     }
 
     #[test]
@@ -985,10 +987,13 @@ mod tests {
             .join("\n");
         let scale = mermaid_display_scale(&complex, 1400.0, 400.0, 720.0, 960.0);
 
-        // The column-width clamp keeps the diagram inside the budget instead
-        // of letting the 1.0 floor push it past the document column.
+        // The column-width clamp keeps the diagram inside the budget.
         assert!(scale < 1.0);
         assert!(1400.0 * scale <= 720.0 + 0.5);
+        // Uniform scale keeps the intrinsic aspect ratio intact.
+        let display_width = 1400.0 * scale;
+        let display_height = 400.0 * scale;
+        assert!((display_height / display_width - 400.0 / 1400.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1023,8 +1028,11 @@ mod tests {
 
         assert!(scale.is_finite());
         assert!(2000.0 * scale <= 640.0 + 0.5);
-        // The clamp is tighter than the 1.0 floor here.
         assert!(scale < 1.0);
+        // Uniform scale keeps the intrinsic aspect ratio intact.
+        let display_width = 2000.0 * scale;
+        let display_height = 500.0 * scale;
+        assert!((display_height / display_width - 500.0 / 2000.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1191,7 +1199,7 @@ mod tests {
 
         assert!(rendered.display_width > 1.0);
         assert!(rendered.display_height > 1.0);
-        assert!(rendered.display_scale >= 1.0);
+        assert!(rendered.display_scale <= 1.0);
         assert!(
             rendered
                 .svg
