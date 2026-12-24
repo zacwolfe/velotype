@@ -728,9 +728,11 @@ impl Block {
         // dimensions keep GPUI's max-width/max-height clamping with
         // ObjectFit::Contain inside the same bounded column box.
         // Parent-relative mode (table cells with unknown column width) skips
-        // the definite fitted box entirely: the image fills the cell width and
-        // keeps its natural ratio under a max-height ceiling, so it can never
-        // be emitted wider than the cell.
+        // the definite fitted box entirely: the image is clamped to the parent
+        // width via `max_w(relative(1.0))` and keeps its natural ratio under a
+        // max-height ceiling. Small images paint at their natural size instead
+        // of being upscaled to fill the cell, and oversized images shrink into
+        // the cell, so the image can never be emitted wider than the cell.
         let fitted = match width_strategy {
             ImageWidthStrategy::DefiniteColumn(column_width) => image_natural_size(&source)
                 .map(|(natural_width, natural_height)| {
@@ -763,7 +765,9 @@ impl Block {
 
         let image = match (fitted, width_strategy) {
             (Some((width, height)), _) => image.w(px(width)).h(px(height)),
-            (None, ImageWidthStrategy::ParentRelative) => image.w_full().max_h(max_height),
+            (None, ImageWidthStrategy::ParentRelative) => {
+                image.max_w(max_width).max_h(max_height)
+            }
             (None, ImageWidthStrategy::DefiniteColumn(_)) => {
                 image.max_w(max_width).max_h(max_height)
             }
@@ -789,10 +793,12 @@ impl Block {
                 )
             });
 
-        // Bound the image inside a definite-width column box so the painted
-        // image scales down into the column in both axes (the same bounded
-        // container idiom used for display math), instead of keeping its
-        // natural height while only the width is clamped.
+        // Bound the image inside a full-width column box so the painted image
+        // scales down into the column in both axes (the same bounded container
+        // idiom used for display math), instead of keeping its natural height
+        // while only the width is clamped. The image child is left without
+        // `flex_grow`, so the flex row centers it without stretching a
+        // parent-relative image beyond its clamped natural size.
         let bounded = div()
             .w_full()
             .flex()
@@ -2518,9 +2524,10 @@ impl Render for Block {
             if showing_rendered_image && let Some(runtime) = self.image_runtime() {
                 // The cell's own content width (column share minus padding and
                 // border) is not reliably knowable at render time, so the image
-                // is bounded parent-relative: it fills the cell, keeps its
-                // natural aspect ratio under the height ceiling, and can never
-                // be emitted with a definite width from the whole-table budget.
+                // is bounded parent-relative: it is clamped to the cell content
+                // box, keeps its natural aspect ratio under the height ceiling,
+                // never upscales a small image, and can never be emitted with a
+                // definite width from the whole-table budget.
                 return cell_base
                     .child(self.render_image_content(
                         runtime,
