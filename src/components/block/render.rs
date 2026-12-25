@@ -800,7 +800,6 @@ impl Block {
     /// media renderers consume so the controls cannot drift apart. The row is
     /// `flex_shrink_0` and each button likewise, so the row never pushes the
     /// media content out of the column.
-    #[allow(dead_code)] // The media renderers consume this row in the follow-up subtasks.
     fn media_overlay_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<ThemeManager>().current_arc();
         let c = &theme.colors;
@@ -855,6 +854,7 @@ impl Block {
     /// Renders a resolved image with loading, fallback, and optional caption.
     fn render_image_content(
         &self,
+        cx: &mut Context<Self>,
         runtime: &ImageRuntime,
         max_width: Length,
         width_strategy: ImageWidthStrategy,
@@ -869,6 +869,36 @@ impl Block {
         let source = runtime.resolved_source.clone();
         #[cfg(test)]
         let probe_key = painted_media_key_for(&source);
+
+        // Source mode: skip the image entirely and paint the block's raw
+        // markdown source on the same source surface the Mermaid error branch
+        // uses, while keeping the overlay row mounted above so the user can
+        // toggle back to the rendered image.
+        if self.media_source_mode {
+            let raw = self
+                .record
+                .raw_fallback
+                .as_deref()
+                .unwrap_or_else(|| self.display_text());
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(self.media_overlay_row(cx))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded_sm()
+                        .bg(c.source_mode_block_bg)
+                        .px(px(d.block_padding_x))
+                        .py(px(d.block_padding_y))
+                        .text_size(px(t.text_size))
+                        .line_height(rems(t.text_line_height))
+                        .text_color(c.text_default)
+                        .child(SharedString::from(raw.to_string())),
+                )
+                .into_any_element();
+        }
         let placeholder_theme = theme.clone();
         let loading_theme = theme.clone();
         let placeholder_strings = strings.clone();
@@ -1008,7 +1038,13 @@ impl Block {
             })
         };
 
-        container.into_any_element()
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.media_overlay_row(cx))
+            .child(container)
+            .into_any_element()
     }
 
     /// Renders display math as SVG, retaining source text on parse/render failure.
@@ -1887,6 +1923,7 @@ impl Block {
                 let strings = cx.global::<I18nManager>().strings_arc();
                 let column_width = px(available_width);
                 return self.render_image_content(
+                    cx,
                     &runtime,
                     column_width.into(),
                     ImageWidthStrategy::DefiniteColumn(f32::from(column_width)),
@@ -2395,6 +2432,7 @@ impl Block {
         let strings = cx.global::<I18nManager>().strings_arc();
         let column_width = px(available_width * zoom);
         let content = self.render_image_content(
+            cx,
             &runtime,
             column_width.into(),
             ImageWidthStrategy::DefiniteColumn(f32::from(column_width)),
@@ -2758,6 +2796,7 @@ impl Render for Block {
                 // definite width from the whole-table budget.
                 return cell_base
                     .child(self.render_image_content(
+                        cx,
                         runtime,
                         Length::Definite(relative(1.0)),
                         table_cell_image_width_strategy(),
@@ -2872,6 +2911,7 @@ impl Render for Block {
                 let max_width = px(document_image_width_budget(self, viewport_width, d));
                 self.image_runtime().map(|runtime| {
                     self.render_image_content(
+                        cx,
                         runtime,
                         max_width.into(),
                         ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
@@ -3029,6 +3069,7 @@ impl Render for Block {
                             px(document_image_width_budget(self, viewport_width, d));
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
+                                cx,
                                 runtime,
                                 max_width.into(),
                                 ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
@@ -3125,6 +3166,7 @@ impl Render for Block {
                                 px(document_image_width_budget(self, viewport_width, d));
                             if let Some(runtime) = self.image_runtime() {
                                 div().flex_grow(1.0).child(self.render_image_content(
+                                    cx,
                                     runtime,
                                     max_width.into(),
                                     ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
@@ -3188,6 +3230,7 @@ impl Render for Block {
                             px(document_image_width_budget(self, viewport_width, d));
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
+                                cx,
                                 runtime,
                                 max_width.into(),
                                 ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
