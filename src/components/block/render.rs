@@ -890,6 +890,7 @@ impl Block {
     fn render_image_content(
         &self,
         cx: &mut Context<Self>,
+        show_overlay: bool,
         runtime: &ImageRuntime,
         max_width: Length,
         width_strategy: ImageWidthStrategy,
@@ -909,7 +910,7 @@ impl Block {
         // markdown source on the same source surface the Mermaid error branch
         // uses, while keeping the overlay row mounted above so the user can
         // toggle back to the rendered image.
-        if self.media_source_mode {
+        if show_overlay && self.media_source_mode {
             let raw = self
                 .record
                 .raw_fallback
@@ -1074,13 +1075,17 @@ impl Block {
             })
         };
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(self.media_overlay_row(cx))
-            .child(container)
-            .into_any_element()
+        if show_overlay {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(self.media_overlay_row(cx))
+                .child(container)
+                .into_any_element()
+        } else {
+            container.into_any_element()
+        }
     }
 
     /// Renders display math as SVG, retaining source text on parse/render failure.
@@ -2001,6 +2006,7 @@ impl Block {
                 let column_width = px(available_width);
                 return self.render_image_content(
                     cx,
+                    false,
                     &runtime,
                     column_width.into(),
                     ImageWidthStrategy::DefiniteColumn(f32::from(column_width)),
@@ -2510,6 +2516,7 @@ impl Block {
         let column_width = px(available_width * zoom);
         let content = self.render_image_content(
             cx,
+            false,
             &runtime,
             column_width.into(),
             ImageWidthStrategy::DefiniteColumn(f32::from(column_width)),
@@ -2874,7 +2881,8 @@ impl Render for Block {
                 return cell_base
                     .child(self.render_image_content(
                         cx,
-                        runtime,
+                        false,
+                        &runtime,
                         Length::Definite(relative(1.0)),
                         table_cell_image_width_strategy(),
                         px(d.image_cell_max_height),
@@ -2994,7 +3002,8 @@ impl Render for Block {
                 self.image_runtime().map(|runtime| {
                     self.render_image_content(
                         cx,
-                        runtime,
+                        true,
+                        &runtime,
                         max_width.into(),
                         ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                         px(d.image_root_max_height),
@@ -3156,7 +3165,8 @@ impl Render for Block {
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 cx,
-                                runtime,
+                                true,
+                                &runtime,
                                 max_width.into(),
                                 ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                                 px(d.image_root_max_height),
@@ -3257,7 +3267,8 @@ impl Render for Block {
                             if let Some(runtime) = self.image_runtime() {
                                 div().flex_grow(1.0).child(self.render_image_content(
                                     cx,
-                                    runtime,
+                                    true,
+                                    &runtime,
                                     max_width.into(),
                                     ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                                     px(d.image_root_max_height),
@@ -3325,7 +3336,8 @@ impl Render for Block {
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 cx,
-                                runtime,
+                                true,
+                                &runtime,
                                 max_width.into(),
                                 ImageWidthStrategy::DefiniteColumn(f32::from(max_width)),
                                 px(d.image_root_max_height),
