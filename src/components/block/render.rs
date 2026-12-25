@@ -957,6 +957,7 @@ impl Block {
                 image.max_w(max_width).max_h(max_height)
             }
         };
+        let image = if self.media_expanded { image.flex_shrink_0() } else { image };
         let image = image
             .object_fit(ObjectFit::Contain)
             .with_fallback(move || {
@@ -2908,7 +2909,12 @@ impl Render for Block {
         let rendered_paragraph_image =
             if showing_rendered_image && self.kind() == BlockKind::Paragraph {
                 let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-                let max_width = px(document_image_width_budget(self, viewport_width, d));
+                let budget = if self.media_expanded {
+                    viewport_width
+                } else {
+                    document_image_width_budget(self, viewport_width, d)
+                };
+                let max_width = px(budget);
                 self.image_runtime().map(|runtime| {
                     self.render_image_content(
                         cx,
@@ -3065,8 +3071,12 @@ impl Render for Block {
                         .child(SharedString::new(bulleted_list_marker(self.render_depth))),
                     if showing_rendered_image {
                         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-                        let max_width =
-                            px(document_image_width_budget(self, viewport_width, d));
+                        let budget = if self.media_expanded {
+                            viewport_width
+                        } else {
+                            document_image_width_budget(self, viewport_width, d)
+                        };
+                        let max_width = px(budget);
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 cx,
@@ -3162,8 +3172,12 @@ impl Render for Block {
                         if showing_rendered_image {
                             let viewport_width =
                                 f32::from(window.viewport_size().width.max(px(1.0)));
-                            let max_width =
-                                px(document_image_width_budget(self, viewport_width, d));
+                            let budget = if self.media_expanded {
+                                viewport_width
+                            } else {
+                                document_image_width_budget(self, viewport_width, d)
+                            };
+                            let max_width = px(budget);
                             if let Some(runtime) = self.image_runtime() {
                                 div().flex_grow(1.0).child(self.render_image_content(
                                     cx,
@@ -3226,8 +3240,12 @@ impl Render for Block {
                         ))),
                     if showing_rendered_image {
                         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
-                        let max_width =
-                            px(document_image_width_budget(self, viewport_width, d));
+                        let budget = if self.media_expanded {
+                            viewport_width
+                        } else {
+                            document_image_width_budget(self, viewport_width, d)
+                        };
+                        let max_width = px(budget);
                         if let Some(runtime) = self.image_runtime() {
                             div().flex_grow(1.0).child(self.render_image_content(
                                 cx,
