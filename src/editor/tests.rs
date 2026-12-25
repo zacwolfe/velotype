@@ -799,6 +799,106 @@ async fn media_overlay_image_buttons_expand_and_toggle_source(cx: &mut TestAppCo
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Regression test for the standalone-only media overlay: the `+` / `</>`
+/// overlay row must mount only for standalone media blocks (paragraph,
+/// bulleted list, task list, numbered list). Images nested inside an HTML
+/// block or a table cell still paint their image probe, but no overlay entry
+/// (`media-overlay-*` / `media-expand-*` / `media-source-*`) is recorded for
+/// those blocks' record ids.
+#[gpui::test]
+async fn media_overlay_absent_for_html_and_table_cell_images(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-media-overlay-nested-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("nested.png");
+    // 3000x1200 (2.5:1): wide enough that the fitted image is observable.
+    write_test_png(&image_path, 3000, 1200);
+    let src = image_path.to_string_lossy().into_owned();
+    let markdown = format!(
+        "![standalone]( {src} )\n\n<img src=\"{src}\" alt=\"html\">\n\n| Preview |\n| --- |\n| ![cell]( {src} ) |\n"
+    );
+    // The probe keys image bounds by the resolved local path string, exactly
+    // what the markdown `src` resolves to.
+    let probe_key = src.clone();
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+
+    // Locate the three root blocks by kind: the standalone paragraph image,
+    // the HTML block whose only content is the `<img>` tag, and the table
+    // whose only cell content is a standalone image.
+    let (standalone_id, html_id, table_id) = editor.read_with(cx, |editor, cx| {
+        let mut standalone_id = None;
+        let mut html_id = None;
+        let mut table_id = None;
+        for block in editor.document.root_blocks() {
+            let record_id = block.read(cx).record.id;
+            match block.read(cx).kind() {
+                BlockKind::Paragraph if block.read(cx).image_runtime().is_some() => {
+                    standalone_id = Some(record_id);
+                }
+                BlockKind::HtmlBlock => html_id = Some(record_id),
+                BlockKind::Table => table_id = Some(record_id),
+                _ => {}
+            }
+        }
+        (
+            standalone_id.expect("standalone paragraph image root"),
+            html_id.expect("html block root"),
+            table_id.expect("table root"),
+        )
+    });
+
+    // 1. The standalone paragraph image still mounts the overlay row: all
+    //    three probe entries exist for its record id.
+    let standalone_overlay = format!("media-overlay-{standalone_id}");
+    let standalone_expand = format!("media-expand-{standalone_id}");
+    let standalone_source = format!("media-source-{standalone_id}");
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&standalone_overlay).is_some(),
+        "standalone paragraph image must mount the overlay row"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&standalone_expand).is_some(),
+        "standalone paragraph image must mount the expand button"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&standalone_source).is_some(),
+        "standalone paragraph image must mount the source button"
+    );
+
+    // 2. The nested images still paint their image element: the shared probe
+    //    key (the resolved PNG path) is recorded.
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&probe_key).is_some(),
+        "nested images must still paint their image probe"
+    );
+
+    // 3. No overlay entry exists for the HTML block's or the table's record
+    //    ids: nested images mount no media overlay.
+    for (label, record_id) in [("html block", html_id), ("table cell", table_id)] {
+        for prefix in ["media-overlay", "media-expand", "media-source"] {
+            let key = format!("{prefix}-{record_id}");
+            assert!(
+                crate::components::Block::painted_media_bounds_for_test(&key).is_none(),
+                "{label} image must not mount a {prefix} overlay entry"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Pointer-driven counterpart of `media_overlay_image_buttons_expand_and_toggle_source`:
 /// the overlay `+` / `</>` buttons must respond to real simulated pointer
 /// input at their painted centers — the same coordinates the painted-bounds
