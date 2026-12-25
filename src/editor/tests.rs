@@ -1092,6 +1092,226 @@ async fn media_overlay_image_click_toggles_state(cx: &mut TestAppContext) {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Pointer-driven regression test for expanded list-item images: a wide PNG
+/// mounted as a top-level bulleted (and then numbered) list item must, once
+/// expanded through a real pointer click on the overlay `+` button, paint
+/// inside the viewport — `left >= -0.5` and `right <= viewport_width + 0.5`
+/// — with a width strictly greater than the collapsed width and never wider
+/// than the viewport. A previous attempt painted 334..2254 in a 1920px
+/// viewport, i.e. the expanded host was never pulled to the viewport's left
+/// edge for list items. Clicking `+` again must restore the collapsed painted
+/// bounds (including the collapsed left edge) within 0.5px, and the overlay
+/// row must stay painted above the image throughout.
+#[gpui::test]
+async fn media_overlay_list_image_expanded_within_viewport(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-media-overlay-list-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("wide.png");
+    // 3000x1200 (2.5:1): the natural width is far beyond any centered column
+    // and the aspect is wide enough that the 420px root max-height ceiling
+    // does not cap the fitted width, so expansion (full-viewport budget) and
+    // the column clamp are both observable in the painted bounds.
+    write_test_png(&image_path, 3000, 1200);
+    // The probe keys image bounds by the resolved local path string, exactly
+    // what the markdown `src` resolves to.
+    let probe_key = image_path.to_string_lossy().into_owned();
+
+    // Mounts `markdown` in its own window, drives frames until the painted
+    // bounds are stable, clicks the `+` button at its painted centre, asserts
+    // the expanded image paints inside the viewport, verifies the click was
+    // consumed, then clicks `+` again and asserts the collapsed painted bounds
+    // (including the collapsed left edge) are restored within 0.5px.
+    fn drive_list_image_expansion(
+        cx: &mut TestAppContext,
+        probe_key: &str,
+        markdown: String,
+        label: &str,
+    ) {
+        init_editor_test_app(cx);
+        crate::components::Block::clear_painted_media_bounds_for_test();
+        let (editor, cx) =
+            cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+        // Drive frames until the painted bounds stop changing (stable).
+        let mut previous: Option<gpui::Bounds<gpui::Pixels>> = None;
+        for _ in 0..8 {
+            redraw(cx);
+            let bounds = crate::components::Block::painted_media_bounds_for_test(probe_key);
+            if let Some(bounds) = bounds {
+                if let Some(previous) = previous {
+                    if (f32::from(previous.origin.x) - f32::from(bounds.origin.x)).abs()
+                        <= 0.5
+                        && (f32::from(previous.size.width)
+                            - f32::from(bounds.size.width))
+                            .abs()
+                            <= 0.5
+                    {
+                        break;
+                    }
+                }
+                previous = Some(bounds);
+            }
+        }
+        let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+        let record_id = editor.read_with(cx, |editor, cx| {
+            editor.document.root_blocks()[0].read(cx).record.id
+        });
+        let overlay_key = format!("media-overlay-{record_id}");
+        let expand_key = format!("media-expand-{record_id}");
+        let source_key = format!("media-source-{record_id}");
+
+        let image_bounds = crate::components::Block::painted_media_bounds_for_test(probe_key)
+            .expect("image probe must record painted bounds after mounting");
+        let overlay_bounds = crate::components::Block::painted_media_bounds_for_test(&overlay_key)
+            .expect("overlay row probe must record painted bounds after mounting");
+        let expand_bounds = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+            .expect("expand button probe must record painted bounds after mounting");
+        let source_bounds = crate::components::Block::painted_media_bounds_for_test(&source_key)
+            .expect("source button probe must record painted bounds after mounting");
+        let collapsed_width = f32::from(image_bounds.size.width);
+        let collapsed_left = f32::from(image_bounds.origin.x);
+
+        // The overlay row paints above the image element, both buttons sit
+        // inside the row's horizontal bounds, and nothing overflows the
+        // viewport.
+        let image_top = f32::from(image_bounds.origin.y);
+        let overlay_bottom =
+            f32::from(overlay_bounds.origin.y) + f32::from(overlay_bounds.size.height);
+        assert!(
+            overlay_bottom <= image_top + 0.5,
+            "{label}: overlay row bottom {overlay_bottom} must paint above the image top {image_top}"
+        );
+        let row_left = f32::from(overlay_bounds.origin.x);
+        let row_right = row_left + f32::from(overlay_bounds.size.width);
+        let expand_left = f32::from(expand_bounds.origin.x);
+        let expand_right = expand_left + f32::from(expand_bounds.size.width);
+        let source_left = f32::from(source_bounds.origin.x);
+        let source_right = source_left + f32::from(source_bounds.size.width);
+        assert!(
+            expand_left >= row_left - 0.5 && expand_right <= row_right + 0.5,
+            "{label}: expand button {expand_left}..{expand_right} must sit inside the row {row_left}..{row_right}"
+        );
+        assert!(
+            source_left >= row_left - 0.5 && source_right <= row_right + 0.5,
+            "{label}: source button {source_left}..{source_right} must sit inside the row {row_left}..{row_right}"
+        );
+        assert!(
+            row_right <= viewport_width + 0.5,
+            "{label}: overlay row right {row_right} must not overflow the viewport {viewport_width}"
+        );
+
+        // Expand by clicking the `+` button's painted centre (re-read its
+        // bounds first).
+        let expand = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+            .expect("expand button probe must record painted bounds before clicking");
+        cx.simulate_mouse_move(expand.center(), None, Modifiers::none());
+        cx.simulate_click(expand.center(), Modifiers::none());
+        for _ in 0..4 {
+            redraw(cx);
+        }
+        let expanded_state = editor.read_with(cx, |editor, cx| {
+            let block = editor.document.root_blocks()[0].clone();
+            block.read(cx).media_expanded
+        });
+        assert!(
+            expanded_state,
+            "{label}: clicking the expand button must set media_expanded via the production handler"
+        );
+        let expanded_bounds = crate::components::Block::painted_media_bounds_for_test(probe_key)
+            .expect("image probe must record painted bounds after expanding");
+        let expanded_width = f32::from(expanded_bounds.size.width);
+        let expanded_left = f32::from(expanded_bounds.origin.x);
+        let expanded_right = expanded_left + expanded_width;
+        assert!(
+            expanded_width > collapsed_width,
+            "{label}: expanded painted width {expanded_width} must exceed the collapsed width {collapsed_width}"
+        );
+        assert!(
+            expanded_width <= viewport_width + 0.5,
+            "{label}: expanded painted width {expanded_width} must never exceed the viewport width {viewport_width}"
+        );
+        assert!(
+            expanded_left >= -0.5,
+            "{label}: expanded image left {expanded_left} must not paint left of the viewport"
+        );
+        assert!(
+            expanded_right <= viewport_width + 0.5,
+            "{label}: expanded image right {expanded_right} must not paint past the viewport width {viewport_width}"
+        );
+        assert!(
+            crate::components::Block::painted_media_bounds_for_test(&overlay_key).is_some(),
+            "{label}: the overlay row must stay painted while expanded"
+        );
+
+        // The click was consumed: the media element's own click-to-expand
+        // gesture did not fire (the same observable checks
+        // `media_overlay_image_click_toggles_state` uses for
+        // `RequestExpandImage`).
+        let expanded_image = editor.read_with(cx, |editor, _cx| editor.expanded_image.is_some());
+        assert!(
+            !expanded_image,
+            "{label}: overlay button clicks must be consumed by the buttons: no fullscreen image expansion may be requested"
+        );
+        let image_edit_expanded = editor.read_with(cx, |editor, cx| {
+            let block = editor.document.root_blocks()[0].clone();
+            block.read(cx).image_edit_expanded()
+        });
+        assert!(
+            !image_edit_expanded,
+            "{label}: overlay button clicks must not enter the raw source-reveal edit expansion"
+        );
+
+        // Collapse again: re-read the `+` button bounds, click, and assert the
+        // painted bounds return to the collapsed values within 0.5px with no
+        // residual negative offset.
+        let expand_again = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+            .expect("expand button probe must record painted bounds after expanding");
+        cx.simulate_mouse_move(expand_again.center(), None, Modifiers::none());
+        cx.simulate_click(expand_again.center(), Modifiers::none());
+        for _ in 0..4 {
+            redraw(cx);
+        }
+        let collapsed_state = editor.read_with(cx, |editor, cx| {
+            let block = editor.document.root_blocks()[0].clone();
+            block.read(cx).media_expanded
+        });
+        assert!(
+            !collapsed_state,
+            "{label}: clicking the expand button again must clear media_expanded"
+        );
+        let restored_bounds = crate::components::Block::painted_media_bounds_for_test(probe_key)
+            .expect("image probe must record painted bounds after collapsing");
+        let restored_width = f32::from(restored_bounds.size.width);
+        let restored_left = f32::from(restored_bounds.origin.x);
+        assert!(
+            (restored_width - collapsed_width).abs() <= 0.5,
+            "{label}: collapsed painted width {restored_width} must return to the original {collapsed_width}"
+        );
+        assert!(
+            (restored_left - collapsed_left).abs() <= 0.5,
+            "{label}: collapsed painted left {restored_left} must return to the original {collapsed_left} with no residual negative offset"
+        );
+    }
+
+    // 1. Top-level bulleted list item: full pointer-driven expand/collapse
+    //    cycle with the viewport-edge assertions.
+    let bulleted_markdown = format!("- ![]({})\n", image_path.display());
+    drive_list_image_expansion(cx, &probe_key, bulleted_markdown, "bulleted list item");
+
+    // 2. Repeat the pointer-driven expansion for a numbered list item in its
+    //    own window, asserting the same viewport-edge bounds after clicking
+    //    `+`.
+    let numbered_markdown = format!("1. ![]({})\n", image_path.display());
+    drive_list_image_expansion(cx, &probe_key, numbered_markdown, "numbered list item");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Height-cap regression test for the media overlay: a 4:3 image whose
 /// collapsed painted height sits at the 420px root height ceiling must, once
 /// expanded through a real pointer click on the overlay `+` button, paint
