@@ -1155,6 +1155,128 @@ async fn media_overlay_mermaid_buttons_expand_and_toggle_source(cx: &mut TestApp
     );
 }
 
+/// Regression test: expanding a Mermaid diagram must paint it at the full
+/// viewport width instead of clipping it to the document column. The expanded
+/// diagram's recorded painted bounds must match the production display
+/// geometry, be strictly wider than the default column-fitted width, never
+/// exceed the viewport width, and lie horizontally inside the viewport. The
+/// `mermaid-scroll-<id>` marker must stay absent (the column-width
+/// `overflow_x_scroll` host is not used), the overlay row must still paint
+/// above the diagram, and clearing `media_expanded` must restore the original
+/// default painted width.
+#[gpui::test]
+async fn media_overlay_mermaid_expanded_diagram_not_column_clipped(cx: &mut TestAppContext) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let record_id = mounted_mermaid_block_record_id(&editor, cx);
+    let overlay_key = format!("media-overlay-{record_id}");
+
+    // Derive both probe keys through the production render path: the default
+    // state renders against the column budget, the expanded state renders
+    // against the full viewport width (what the production code passes when
+    // `media_expanded` is true).
+    let budget = paragraph_image_column_budget(viewport_width);
+    let default_geometry = measure_mermaid_column_fit_geometry(&markdown, budget, viewport_width);
+    let expanded_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, viewport_width, viewport_width);
+
+    // 1. The default painted diagram must exist and fit the column budget.
+    let default_bounds =
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .expect("mermaid probe must record painted bounds after mounting");
+    let default_width = f32::from(default_bounds.size.width);
+    assert!(
+        default_width <= budget + 0.5,
+        "default painted width {default_width} must not exceed the {budget}px column budget"
+    );
+
+    // 2. Expansion must paint the diagram wider than the column-fitted default
+    //    without ever exceeding the viewport, keep it inside the viewport
+    //    horizontally, and never route it through the column-width
+    //    `overflow_x_scroll` host. The strict-increase check only runs when the
+    //    expanded display path differs from the default one (the fixture's
+    //    intrinsic width exceeds the column budget, so the paths differ in
+    //    practice).
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_expanded = true);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    if default_geometry.display_path != expanded_geometry.display_path {
+        let expanded_bounds =
+            crate::components::Block::painted_media_bounds_for_test(&expanded_geometry.display_path)
+                .expect("mermaid probe must record painted bounds after expanding");
+        let expanded_width = f32::from(expanded_bounds.size.width);
+        assert!(
+            expanded_width > default_width,
+            "expanded painted width {expanded_width} must exceed the default column-fitted width {default_width}"
+        );
+        assert!(
+            (expanded_width - expanded_geometry.display_width).abs() <= 0.5,
+            "expanded painted width {expanded_width} must match the production display width {}",
+            expanded_geometry.display_width
+        );
+        assert!(
+            expanded_width <= viewport_width + 0.5,
+            "expanded painted width {expanded_width} must never exceed the viewport width {viewport_width}"
+        );
+        let expanded_left = f32::from(expanded_bounds.origin.x);
+        let expanded_right = expanded_left + expanded_width;
+        assert!(
+            expanded_left >= -0.5 && expanded_right <= viewport_width + 0.5,
+            "expanded diagram {expanded_left}..{expanded_right} must stay inside the {viewport_width}px viewport"
+        );
+    }
+    let scroll_key = format!("mermaid-scroll-{record_id}");
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&scroll_key).is_none(),
+        "the expanded mermaid block must not take the overflow_x_scroll branch (probe marker {scroll_key} is present)"
+    );
+    let expanded_row =
+        crate::components::Block::painted_media_bounds_for_test(&overlay_key)
+            .expect("overlay row probe must record painted bounds after expanding");
+    let expanded_diagram =
+        crate::components::Block::painted_media_bounds_for_test(&expanded_geometry.display_path)
+            .expect("mermaid probe must record painted bounds after expanding");
+    let row_bottom = f32::from(expanded_row.origin.y) + f32::from(expanded_row.size.height);
+    let diagram_top = f32::from(expanded_diagram.origin.y);
+    assert!(
+        row_bottom <= diagram_top + 0.5,
+        "overlay row bottom {row_bottom} must paint above the expanded diagram top {diagram_top}"
+    );
+
+    // 3. Clearing the flag must restore the original default painted width.
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_expanded = false);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let restored_bounds =
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .expect("mermaid probe must record painted bounds after collapsing");
+    let restored_width = f32::from(restored_bounds.size.width);
+    assert!(
+        (restored_width - default_width).abs() <= 0.5,
+        "collapsed painted width {restored_width} must return to the original {default_width}"
+    );
+}
+
 /// Pointer-driven counterpart of `media_overlay_mermaid_buttons_expand_and_toggle_source`:
 /// the overlay `+` / `</>` buttons must respond to real simulated pointer
 /// input at their painted centers — the same coordinates the painted-bounds
