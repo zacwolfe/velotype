@@ -769,6 +769,32 @@ impl Block {
         cx.notify();
     }
 
+    /// Toggles the media block's full-size expansion and consumes the click.
+    #[allow(dead_code)]
+    fn on_media_expand_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_expanded = !self.media_expanded;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Toggles the media block's raw-source mode and consumes the click.
+    #[allow(dead_code)]
+    fn on_media_source_toggle_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_source_mode = !self.media_source_mode;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// Renders a resolved image with loading, fallback, and optional caption.
     fn render_image_content(
         &self,

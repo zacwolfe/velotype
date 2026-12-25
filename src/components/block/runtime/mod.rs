@@ -283,6 +283,14 @@ pub struct Block {
     /// instead of the diagram. Toggled by double-clicking while the opt-in
     /// `reveal_diagram_source_on_double_click` setting is enabled; not persisted.
     pub(crate) diagram_source_revealed: bool,
+    /// Whether this media block paints raw markdown source instead of the
+    /// rendered image/diagram. Transient UI state, not persisted.
+    #[allow(dead_code)]
+    pub(crate) media_source_mode: bool,
+    /// Whether this media block is expanded to full size. Transient UI state,
+    /// not persisted.
+    #[allow(dead_code)]
+    pub(crate) media_expanded: bool,
     image_base_dir: Option<PathBuf>,
     /// Memoized [`resolve_image_source`] results, see
     /// [`Self::resolve_image_source_cached`].
@@ -424,6 +432,8 @@ impl Block {
             image_expand_requested: false,
             html_details_open: false,
             diagram_source_revealed: false,
+            media_source_mode: false,
+            media_expanded: false,
             image_base_dir: None,
             resolved_image_cache: RefCell::new(HashMap::new()),
             image_reference_definitions: Arc::default(),
