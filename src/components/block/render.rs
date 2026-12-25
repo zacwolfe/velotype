@@ -957,11 +957,20 @@ impl Block {
         let fitted = match width_strategy {
             ImageWidthStrategy::DefiniteColumn(column_width) => image_natural_size(&source)
                 .map(|(natural_width, natural_height)| {
+                    // Expanded mode drops the height ceiling entirely: the
+                    // image fits against the width budget only, preserving the
+                    // natural aspect ratio without upscaling. Collapsed mode
+                    // keeps the passed max-height ceiling.
+                    let height_ceiling = if self.media_expanded {
+                        f32::MAX
+                    } else {
+                        f32::from(max_height)
+                    };
                     fit_image_to_column(
                         natural_width,
                         natural_height,
                         column_width,
-                        f32::from(max_height),
+                        height_ceiling,
                     )
                 })
                 .filter(|(width, height)| *width > 0.0 && *height > 0.0),
@@ -990,7 +999,11 @@ impl Block {
                 image.max_w(max_width).max_h(max_height)
             }
             (None, ImageWidthStrategy::DefiniteColumn(_)) => {
-                image.max_w(max_width).max_h(max_height)
+                if self.media_expanded {
+                    image.max_w(max_width)
+                } else {
+                    image.max_w(max_width).max_h(max_height)
+                }
             }
         };
         let image = if self.media_expanded { image.flex_shrink_0() } else { image };
