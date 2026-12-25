@@ -308,21 +308,21 @@ fn list_item_marker_width(block: &Block, d: &ThemeDimensions) -> f32 {
     }
 }
 
-/// Horizontal distance between the viewport centre and the centre of a
-/// list-item image's content wrapper: half the difference between the
-/// wrapper's left and right insets from the centred column edge. The left
-/// inset accumulates the block shell's depth padding, the quote-guide inset,
-/// the callout's left padding and border, and the marker column plus gap;
-/// the right inset is the shell's right padding plus the callout's right
-/// padding. Returns 0 for non-list kinds, whose wrapper is symmetric, so an
-/// expanded image can be re-centred on the viewport with this offset.
-fn expanded_list_image_center_offset(block: &Block, d: &ThemeDimensions) -> f32 {
-    let marker_width = match block.kind() {
-        BlockKind::BulletedListItem
-        | BlockKind::TaskListItem { .. }
-        | BlockKind::NumberedListItem => list_item_marker_width(block, d),
-        _ => return 0.0,
-    };
+/// Viewport-relative left inset of a block's expanded media host, in pixels:
+/// the distance from the viewport's left edge to the media host's left edge.
+/// Composed from the centred-column offset (which already accounts for the
+/// scroll container's editor padding), the block shell's depth padding, the
+/// quote-guide inset, the callout's left padding and border, and — for the
+/// three list kinds — the marker column plus gap. Non-list kinds add nothing
+/// beyond the shell/quote/callout insets. Used to place the expanded media
+/// host so its left edge sits at the viewport's left edge.
+fn expanded_media_left_inset(
+    block: &Block,
+    viewport_width: f32,
+    d: &ThemeDimensions,
+) -> f32 {
+    let column_offset =
+        (viewport_width - Editor::centered_column_width(viewport_width, d)) / 2.0;
     let depth_padding = d.block_padding_x + d.nested_block_indent * block.render_depth as f32;
     let quote_inset = d.quote_padding_left * visible_quote_guides(block) as f32;
     let callout_left_inset = if block.callout_depth > 0 {
@@ -330,15 +330,13 @@ fn expanded_list_image_center_offset(block: &Block, d: &ThemeDimensions) -> f32 
     } else {
         0.0
     };
-    let callout_right_inset = if block.callout_depth > 0 {
-        d.callout_padding_x
-    } else {
-        0.0
+    let marker_inset = match block.kind() {
+        BlockKind::BulletedListItem
+        | BlockKind::TaskListItem { .. }
+        | BlockKind::NumberedListItem => list_item_marker_width(block, d) + d.list_marker_gap,
+        _ => 0.0,
     };
-    let left_inset =
-        depth_padding + quote_inset + callout_left_inset + marker_width + d.list_marker_gap;
-    let right_inset = d.block_padding_x + callout_right_inset;
-    ((left_inset - right_inset) / 2.0).max(0.0)
+    column_offset + depth_padding + quote_inset + callout_left_inset + marker_inset
 }
 
 /// Budgets a list-item image after its marker column and gap.
@@ -1127,20 +1125,33 @@ impl Block {
             })
         };
 
-        // While expanded, a list-item image is re-centred on the viewport: its
-        // content wrapper sits right of the viewport centre by half the
-        // asymmetric marker/padding inset, so shift the media container left
-        // by that offset. Collapsed media and non-list blocks keep offset 0
-        // and the exact pre-existing layout.
-        let container = if self.media_expanded {
-            let offset = expanded_list_image_center_offset(self, d);
-            if offset > 0.0 {
-                container.ml(px(-offset))
-            } else {
-                container
+        // While expanded, place the media host explicitly viewport-relative:
+        // the threaded `DefiniteColumn` width budget IS the viewport width in
+        // expanded mode, so wrap the (probe-bearing) container in a
+        // full-viewport-wide, non-shrinking host whose left edge is pulled to
+        // the viewport's left edge by the full left inset. The inner `bounded`
+        // row then has non-negative free space and centres the image normally.
+        // Collapsed media (and `ParentRelative` strategies) keep the exact
+        // pre-existing layout with no wrapper, width override or margin.
+        let expanded_viewport_width: Option<f32> = if self.media_expanded {
+            match width_strategy {
+                ImageWidthStrategy::DefiniteColumn(w) => Some(w),
+                ImageWidthStrategy::ParentRelative => None,
             }
         } else {
-            container
+            None
+        };
+        let container = match expanded_viewport_width {
+            Some(viewport_width) => {
+                let left_inset = expanded_media_left_inset(self, viewport_width, d);
+                div()
+                    .w(px(viewport_width))
+                    .flex_shrink_0()
+                    .ml(px(-left_inset))
+                    .child(container)
+                    .into_any_element()
+            }
+            None => container.into_any_element(),
         };
 
         if show_overlay {
