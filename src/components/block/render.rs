@@ -1233,12 +1233,19 @@ impl Block {
                 let image_path = rendered.path.clone();
                 #[cfg(test)]
                 let probe_key = image_path.to_string_lossy().into_owned();
+                let media_expanded = self.media_expanded;
                 let image = move || {
-                    img(image_path.clone())
+                    let image = img(image_path.clone())
                         .w(px(display_width))
-                        .h(px(display_height))
+                        .h(px(display_height));
+                    if media_expanded {
+                        image.flex_shrink_0()
+                    } else {
+                        image
+                    }
                 };
-                let content = if display_width <= budget + 0.5 {
+                let fits_column = display_width <= available_width + 0.5;
+                let content = if fits_column {
                     #[cfg(test)]
                     let diagram = {
                         let probe_key = probe_key.clone();
