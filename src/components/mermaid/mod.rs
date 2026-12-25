@@ -493,7 +493,7 @@ pub(crate) fn mermaid_display_scale(
     let height_sanity_scale =
         (viewport_width * MERMAID_MAX_VIEWPORT_WIDTH_RATIO / intrinsic_height).max(1.0);
 
-    (complexity_scale
+    complexity_scale
         .max(column_fit_scale)
         .min(viewport_limit_scale)
         .min(height_sanity_scale)
@@ -502,7 +502,7 @@ pub(crate) fn mermaid_display_scale(
         // document column, and the same scale applies to width and height so
         // the intrinsic aspect ratio is preserved.
         .min(1.0)
-        .min(available_width / intrinsic_width))
+        .min(available_width / intrinsic_width)
 }
 
 /// Removes up to three leading spaces from a Markdown fence line.

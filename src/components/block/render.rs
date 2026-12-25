@@ -854,7 +854,7 @@ impl Block {
         // which would otherwise wrap it in a `Stateful` that has no listener
         // API). The row's children are the two buttons in source order.
         // Neither probe alters layout or element ordering.
-        let mut row = div()
+        let row = div()
             .w_full()
             .flex()
             .flex_row()
