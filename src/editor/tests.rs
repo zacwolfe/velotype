@@ -799,6 +799,169 @@ async fn media_overlay_image_buttons_expand_and_toggle_source(cx: &mut TestAppCo
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Mermaid counterpart of `media_overlay_image_buttons_expand_and_toggle_source`:
+/// the media overlay row and its expand/source buttons paint above the diagram
+/// inside the column budget, expansion widens the painted diagram (never past
+/// the viewport) and collapsing restores it, and source mode drops the diagram
+/// probe while keeping the overlay row painted. The diagram probe key is the
+/// rendered display SVG path, derived through the production render path via
+/// `measure_mermaid_column_fit_geometry` for both the default (column budget)
+/// and expanded (full viewport width) states.
+#[gpui::test]
+async fn media_overlay_mermaid_buttons_expand_and_toggle_source(cx: &mut TestAppContext) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let record_id = mounted_mermaid_block_record_id(&editor, cx);
+    let overlay_key = format!("media-overlay-{record_id}");
+    let expand_key = format!("media-expand-{record_id}");
+    let source_key = format!("media-source-{record_id}");
+
+    // Derive both probe keys through the production render path: the default
+    // state renders against the column budget, the expanded state renders
+    // against the full viewport width (what the production code passes when
+    // `media_expanded` is true).
+    let budget = paragraph_image_column_budget(viewport_width);
+    let default_geometry = measure_mermaid_column_fit_geometry(&markdown, budget, viewport_width);
+    let expanded_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, viewport_width, viewport_width);
+
+    let diagram_bounds =
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .expect("mermaid probe must record painted bounds after mounting");
+    let row = crate::components::Block::painted_media_bounds_for_test(&overlay_key)
+        .expect("overlay row probe must record painted bounds after mounting");
+    let expand = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after mounting");
+    let source = crate::components::Block::painted_media_bounds_for_test(&source_key)
+        .expect("source button probe must record painted bounds after mounting");
+
+    // 1. The row paints above the diagram, and both buttons sit inside the row
+    //    with no overflow past the block's column bounds.
+    let row_bottom = f32::from(row.origin.y) + f32::from(row.size.height);
+    let diagram_top = f32::from(diagram_bounds.origin.y);
+    assert!(
+        row_bottom <= diagram_top + 0.5,
+        "overlay row bottom {row_bottom} must paint above the diagram top {diagram_top}"
+    );
+    let row_left = f32::from(row.origin.x);
+    let row_right = row_left + f32::from(row.size.width);
+    let tolerance = 0.5f32;
+    for (label, button) in [("expand", expand), ("source", source)] {
+        let button_left = f32::from(button.origin.x);
+        let button_right = button_left + f32::from(button.size.width);
+        assert!(
+            button_left >= row_left - tolerance && button_right <= row_right + tolerance,
+            "{label} button {button_left}..{button_right} must sit within the row {row_left}..{row_right}"
+        );
+    }
+    // The two buttons are side by side inside the row: the expand button's
+    // right edge does not pass the source button's left edge (gap only adds
+    // separation), and the row does not overflow the column budget.
+    let expand_right = f32::from(expand.origin.x) + f32::from(expand.size.width);
+    let source_left = f32::from(source.origin.x);
+    assert!(
+        expand_right <= source_left + tolerance,
+        "expand button right edge {expand_right} must not overlap the source button left edge {source_left}"
+    );
+    assert!(
+        row_right <= row_left + budget + tolerance,
+        "overlay row must not overflow the {budget}px column budget"
+    );
+
+    // 2. Expansion widens the painted diagram beyond the unexpanded width but
+    //    never past the viewport width; clearing the flag restores the original
+    //    painted width. The expanded branch legitimately takes the scroll
+    //    container, so this test never asserts on the `mermaid-scroll-<id>`
+    //    marker; the strict-increase check only runs when the expanded display
+    //    path differs from the default one (the fixture's intrinsic width
+    //    exceeds the column budget, so the paths differ in practice).
+    let unexpanded_width = f32::from(diagram_bounds.size.width);
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_expanded = true);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    if default_geometry.display_path != expanded_geometry.display_path {
+        let expanded_bounds =
+            crate::components::Block::painted_media_bounds_for_test(&expanded_geometry.display_path)
+                .expect("mermaid probe must record painted bounds after expanding");
+        let expanded_width = f32::from(expanded_bounds.size.width);
+        assert!(
+            expanded_width > unexpanded_width,
+            "expanded painted width {expanded_width} must exceed the unexpanded width {unexpanded_width}"
+        );
+        assert!(
+            expanded_width <= viewport_width + 0.5,
+            "expanded painted width {expanded_width} must never exceed the viewport width {viewport_width}"
+        );
+    }
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_expanded = false);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let restored_bounds =
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .expect("mermaid probe must record painted bounds after collapsing");
+    let restored_width = f32::from(restored_bounds.size.width);
+    assert!(
+        (restored_width - unexpanded_width).abs() <= 0.5,
+        "collapsed painted width {restored_width} must return to the original {unexpanded_width}"
+    );
+
+    // 3. Source mode drops the painted diagram while the overlay row stays
+    //    painted so the user can toggle back; clearing it restores the diagram.
+    //    The probe registry is thread-local and only overwritten on paint, so
+    //    clear it first: a stale diagram record from the previous frame would
+    //    otherwise survive the source-mode frames.
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_source_mode = true);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .is_none(),
+        "source mode must not record painted diagram bounds"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&overlay_key).is_some(),
+        "source mode must keep the overlay row painted so the user can toggle back"
+    );
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_source_mode = false);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .is_some(),
+        "leaving source mode must record the diagram probe again"
+    );
+}
+
 #[gpui::test]
 async fn image_block_fits_document_column_when_window_narrows(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!(
