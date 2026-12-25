@@ -1155,6 +1155,190 @@ async fn media_overlay_mermaid_buttons_expand_and_toggle_source(cx: &mut TestApp
     );
 }
 
+/// Pointer-driven counterpart of `media_overlay_mermaid_buttons_expand_and_toggle_source`:
+/// the overlay `+` / `</>` buttons must respond to real simulated pointer
+/// input at their painted centers — the same coordinates the painted-bounds
+/// probes record — flipping `media_expanded` / `media_source_mode` through the
+/// production mouse handlers rather than by writing the flags directly. It
+/// also asserts the button clicks are consumed by the buttons: the diagram's
+/// own click-to-expand gesture (which would surface as
+/// `Editor::expanded_diagram` via `BlockEvent::RequestExpandDiagram`) never
+/// fires from overlay clicks. The expanded branch legitimately takes the
+/// scroll container, so this test never asserts on the `mermaid-scroll-<id>`
+/// marker.
+#[gpui::test]
+async fn media_overlay_mermaid_click_toggles_state(cx: &mut TestAppContext) {
+    let markdown = wide_mermaid_column_fit_markdown();
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown.clone(), None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let record_id = mounted_mermaid_block_record_id(&editor, cx);
+    let overlay_key = format!("media-overlay-{record_id}");
+    let expand_key = format!("media-expand-{record_id}");
+    let source_key = format!("media-source-{record_id}");
+
+    // Derive both probe keys through the production render path: the default
+    // state renders against the column budget, the expanded state renders
+    // against the full viewport width.
+    let budget = paragraph_image_column_budget(viewport_width);
+    let default_geometry = measure_mermaid_column_fit_geometry(&markdown, budget, viewport_width);
+    let expanded_geometry =
+        measure_mermaid_column_fit_geometry(&markdown, viewport_width, viewport_width);
+
+    let diagram_bounds =
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .expect("mermaid probe must record painted bounds after mounting");
+    crate::components::Block::painted_media_bounds_for_test(&overlay_key)
+        .expect("overlay row probe must record painted bounds after mounting");
+    let unexpanded_width = f32::from(diagram_bounds.size.width);
+
+    // 1. Expansion by click: move the pointer to the `+` button center and
+    //    click it. The click must toggle `media_expanded` through the button's
+    //    own mouse handler and widen the painted diagram beyond the unexpanded
+    //    width, never past the viewport width.
+    let expand = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after mounting");
+    {
+        cx.simulate_mouse_move(expand.center(), None, Modifiers::none());
+        cx.simulate_click(expand.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let expanded_state = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_expanded
+    });
+    assert!(
+        expanded_state,
+        "clicking the expand button must set media_expanded via the production handler"
+    );
+    if default_geometry.display_path != expanded_geometry.display_path {
+        let expanded_bounds =
+            crate::components::Block::painted_media_bounds_for_test(&expanded_geometry.display_path)
+                .expect("mermaid probe must record painted bounds after expanding");
+        let expanded_width = f32::from(expanded_bounds.size.width);
+        assert!(
+            expanded_width > unexpanded_width,
+            "expanded painted width {expanded_width} must exceed the unexpanded width {unexpanded_width}"
+        );
+        assert!(
+            expanded_width <= viewport_width + 0.5,
+            "expanded painted width {expanded_width} must never exceed the viewport width {viewport_width}"
+        );
+    }
+
+    // Clicking the same point again collapses the diagram: re-read the button
+    // bounds first (the row may be laid out identically, but do not assume it).
+    let expand_again = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after expanding");
+    {
+        cx.simulate_mouse_move(expand_again.center(), None, Modifiers::none());
+        cx.simulate_click(expand_again.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let collapsed_state = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_expanded
+    });
+    assert!(
+        !collapsed_state,
+        "clicking the expand button again must clear media_expanded"
+    );
+    let restored_bounds =
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .expect("mermaid probe must record painted bounds after collapsing");
+    let restored_width = f32::from(restored_bounds.size.width);
+    assert!(
+        (restored_width - unexpanded_width).abs() <= 0.5,
+        "collapsed painted width {restored_width} must return to the original {unexpanded_width}"
+    );
+
+    // 2. Source toggle by click: the `</>` button flips `media_source_mode`,
+    //    which drops the painted diagram probe while the overlay row stays
+    //    painted so the user can toggle back. The probe registry is thread-local
+    //    and only overwritten on paint, so clear it first: a stale diagram
+    //    record from the previous frame would otherwise survive the source-mode
+    //    frames.
+    let source = crate::components::Block::painted_media_bounds_for_test(&source_key)
+        .expect("source button probe must record painted bounds after mounting");
+    {
+        cx.simulate_mouse_move(source.center(), None, Modifiers::none());
+        cx.simulate_click(source.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let source_state = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_source_mode
+    });
+    assert!(
+        source_state,
+        "clicking the source button must set media_source_mode via the production handler"
+    );
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .is_none(),
+        "source mode must not record painted diagram bounds"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&overlay_key).is_some(),
+        "source mode must keep the overlay row painted so the user can toggle back"
+    );
+
+    // Clicking `</>` again leaves source mode and the diagram probe is recorded
+    // once more.
+    let source_again = crate::components::Block::painted_media_bounds_for_test(&source_key)
+        .expect("source button probe must record painted bounds in source mode");
+    {
+        cx.simulate_mouse_move(source_again.center(), None, Modifiers::none());
+        cx.simulate_click(source_again.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let source_off = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_source_mode
+    });
+    assert!(
+        !source_off,
+        "clicking the source button again must clear media_source_mode"
+    );
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&default_geometry.display_path)
+            .is_some(),
+        "leaving source mode must record the diagram probe again"
+    );
+
+    // 3. Click consumption: the overlay button clicks must not reach the
+    //    diagram's own mouse handler. If they did, the block would emit
+    //    `BlockEvent::RequestExpandDiagram`, which the editor records as
+    //    `Editor::expanded_diagram`; neither may happen.
+    let expanded_diagram = editor.read_with(cx, |editor, _cx| editor.expanded_diagram.is_some());
+    assert!(
+        !expanded_diagram,
+        "overlay button clicks must be consumed by the buttons: no diagram expand request may be emitted"
+    );
+}
+
 #[gpui::test]
 async fn image_block_fits_document_column_when_window_narrows(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!(
