@@ -1244,7 +1244,7 @@ impl Block {
                         image
                     }
                 };
-                let fits_column = display_width <= available_width + 0.5;
+                let fits_column = media_expanded || display_width <= available_width + 0.5;
                 let content = if fits_column {
                     #[cfg(test)]
                     let diagram = {
