@@ -795,6 +795,63 @@ impl Block {
         cx.notify();
     }
 
+    /// Shared overlay button row for media blocks (images and Mermaid
+    /// diagrams): a compact, right-aligned `+` / `</>` control row that both
+    /// media renderers consume so the controls cannot drift apart. The row is
+    /// `flex_shrink_0` and each button likewise, so the row never pushes the
+    /// media content out of the column.
+    #[allow(dead_code)] // The media renderers consume this row in the follow-up subtasks.
+    fn media_overlay_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeManager>().current_arc();
+        let c = &theme.colors;
+        let t = &theme.typography;
+        div()
+            .id(ElementId::Name(
+                format!("media-overlay-{}", self.record.id).into(),
+            ))
+            .w_full()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id(ElementId::Name(
+                        format!("media-expand-{}", self.record.id).into(),
+                    ))
+                    .cursor_pointer()
+                    .text_size(px(t.code_size))
+                    .text_color(c.dialog_muted)
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::on_media_expand_mouse_down),
+                    )
+                    .child("+"),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(
+                        format!("media-source-{}", self.record.id).into(),
+                    ))
+                    .cursor_pointer()
+                    .text_size(px(t.code_size))
+                    .text_color(c.dialog_muted)
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::on_media_source_toggle_mouse_down),
+                    )
+                    .child("</>"),
+            )
+    }
+
     /// Renders a resolved image with loading, fallback, and optional caption.
     fn render_image_content(
         &self,
