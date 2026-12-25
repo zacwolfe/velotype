@@ -1140,7 +1140,12 @@ impl Block {
     }
 
     /// Renders Mermaid as SVG, scrolling wide output and showing source on error.
-    fn render_mermaid_content(&self, theme: &Theme, window: &Window) -> AnyElement {
+    fn render_mermaid_content(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let c = &theme.colors;
         let d = &theme.dimensions;
         let t = &theme.typography;
@@ -1149,6 +1154,27 @@ impl Block {
             .raw_fallback
             .as_deref()
             .unwrap_or_else(|| self.display_text());
+
+        if self.media_source_mode {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(self.media_overlay_row(cx))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded_sm()
+                        .bg(c.source_mode_block_bg)
+                        .px(px(d.block_padding_x))
+                        .py(px(d.block_padding_y))
+                        .text_size(px(t.text_size))
+                        .line_height(rems(t.text_line_height))
+                        .text_color(c.text_default)
+                        .child(SharedString::from(raw.to_string())),
+                )
+                .into_any_element();
+        }
 
         let Some(source) = parse_mermaid_fence_source(raw) else {
             return div()
@@ -1162,9 +1188,10 @@ impl Block {
 
         let viewport_width = f32::from(window.viewport_size().width.max(px(1.0)));
         let available_width = document_image_width_budget(self, viewport_width, d);
+        let budget = if self.media_expanded { viewport_width } else { available_width };
 
         let palette = MermaidPalette::from_theme(theme);
-        match render_mermaid_svg_for_display(&source, available_width, viewport_width, &palette) {
+        match render_mermaid_svg_for_display(&source, budget, viewport_width, &palette) {
             Ok(rendered) => {
                 let display_width = rendered.display_width.max(1.0);
                 let display_height = rendered.display_height.max(1.0);
@@ -1176,7 +1203,7 @@ impl Block {
                         .w(px(display_width))
                         .h(px(display_height))
                 };
-                let content = if display_width <= available_width + 0.5 {
+                let content = if display_width <= budget + 0.5 {
                     #[cfg(test)]
                     let diagram = {
                         let probe_key = probe_key.clone();
@@ -1233,8 +1260,15 @@ impl Block {
 
                 div()
                     .w_full()
-                    .py(px(d.block_padding_y.max(6.0)))
-                    .child(content)
+                    .flex()
+                    .flex_col()
+                    .child(self.media_overlay_row(cx))
+                    .child(
+                        div()
+                            .w_full()
+                            .py(px(d.block_padding_y.max(6.0)))
+                            .child(content),
+                    )
                     .into_any_element()
             }
             Err(err) => div()
@@ -4183,7 +4217,7 @@ impl Render for Block {
                 let child = if self.reveals_raw_source_when_focused(focused, cx) {
                     BlockTextElement::new(cx.entity(), is_placeholder).into_any_element()
                 } else {
-                    self.render_mermaid_content(&theme, window)
+                    self.render_mermaid_content(&theme, window, cx)
                 };
                 focused_base.w_full().child(child).into_any_element()
             }
