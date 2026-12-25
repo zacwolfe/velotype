@@ -799,6 +799,199 @@ async fn media_overlay_image_buttons_expand_and_toggle_source(cx: &mut TestAppCo
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Pointer-driven counterpart of `media_overlay_image_buttons_expand_and_toggle_source`:
+/// the overlay `+` / `</>` buttons must respond to real simulated pointer
+/// input at their painted centers — the same coordinates the painted-bounds
+/// probes record — flipping `media_expanded` / `media_source_mode` through the
+/// production mouse handlers rather than by writing the flags directly. It
+/// also asserts the button clicks are consumed by the buttons: the media
+/// element's own click-to-expand gesture (which would surface as
+/// `Editor::expanded_image`) and the raw source-reveal edit expansion never
+/// fire from overlay clicks.
+#[gpui::test]
+async fn media_overlay_image_click_toggles_state(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-media-overlay-click-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("wide.png");
+    // 3000x500 (6:1): the natural width is far beyond the centered column and
+    // the aspect is wide enough that the 420px root max-height ceiling does
+    // not cap the fitted width, so expansion (full-viewport budget) and the
+    // column clamp are both observable in the painted bounds.
+    write_test_png(&image_path, 3000, 500);
+    let markdown = image_column_fit_markdown(&image_path);
+    // The probe keys image bounds by the resolved local path string, exactly
+    // what the markdown `src` resolves to.
+    let probe_key = image_path.to_string_lossy().into_owned();
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let record_id = editor.read_with(cx, |editor, cx| {
+        editor.document.root_blocks()[0].read(cx).record.id
+    });
+    let overlay_key = format!("media-overlay-{record_id}");
+    let expand_key = format!("media-expand-{record_id}");
+    let source_key = format!("media-source-{record_id}");
+
+    let image_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after mounting");
+    crate::components::Block::painted_media_bounds_for_test(&overlay_key)
+        .expect("overlay row probe must record painted bounds after mounting");
+    let unexpanded_width = f32::from(image_bounds.size.width);
+
+    // 1. Expansion by click: move the pointer to the `+` button center and
+    //    click it. The click must toggle `media_expanded` through the button's
+    //    own mouse handler and widen the painted image beyond the unexpanded
+    //    width, never past the viewport width.
+    let expand = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after mounting");
+    {
+        cx.simulate_mouse_move(expand.center(), None, Modifiers::none());
+        cx.simulate_click(expand.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let expanded_state = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_expanded
+    });
+    assert!(
+        expanded_state,
+        "clicking the expand button must set media_expanded via the production handler"
+    );
+    let expanded_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after expanding");
+    let expanded_width = f32::from(expanded_bounds.size.width);
+    assert!(
+        expanded_width > unexpanded_width,
+        "expanded painted width {expanded_width} must exceed the unexpanded width {unexpanded_width}"
+    );
+    assert!(
+        expanded_width <= viewport_width + 0.5,
+        "expanded painted width {expanded_width} must never exceed the viewport width {viewport_width}"
+    );
+
+    // Clicking the same point again collapses the image: re-read the button
+    // bounds first (the row may be laid out identically, but do not assume it).
+    let expand_again = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after expanding");
+    {
+        cx.simulate_mouse_move(expand_again.center(), None, Modifiers::none());
+        cx.simulate_click(expand_again.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let collapsed_state = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_expanded
+    });
+    assert!(
+        !collapsed_state,
+        "clicking the expand button again must clear media_expanded"
+    );
+    let restored_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after collapsing");
+    let restored_width = f32::from(restored_bounds.size.width);
+    assert!(
+        (restored_width - unexpanded_width).abs() <= 0.5,
+        "collapsed painted width {restored_width} must return to the original {unexpanded_width}"
+    );
+
+    // 2. Source toggle by click: the `</>` button flips `media_source_mode`,
+    //    which drops the painted image probe while the overlay row stays
+    //    painted so the user can toggle back.
+    let source = crate::components::Block::painted_media_bounds_for_test(&source_key)
+        .expect("source button probe must record painted bounds after mounting");
+    {
+        cx.simulate_mouse_move(source.center(), None, Modifiers::none());
+        cx.simulate_click(source.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let source_state = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_source_mode
+    });
+    assert!(
+        source_state,
+        "clicking the source button must set media_source_mode via the production handler"
+    );
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&probe_key).is_none(),
+        "source mode must not record painted image bounds"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&overlay_key).is_some(),
+        "source mode must keep the overlay row painted so the user can toggle back"
+    );
+
+    // Clicking `</>` again leaves source mode and the image probe is recorded
+    // once more.
+    let source_again = crate::components::Block::painted_media_bounds_for_test(&source_key)
+        .expect("source button probe must record painted bounds in source mode");
+    {
+        cx.simulate_mouse_move(source_again.center(), None, Modifiers::none());
+        cx.simulate_click(source_again.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let source_off = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).media_source_mode
+    });
+    assert!(
+        !source_off,
+        "clicking the source button again must clear media_source_mode"
+    );
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&probe_key).is_some(),
+        "leaving source mode must record the image probe again"
+    );
+
+    // 3. Click consumption: the overlay button clicks must not reach the media
+    //    element's own mouse handler. If they did, the block would emit
+    //    `BlockEvent::RequestExpandImage` (surfacing as `Editor::expanded_image`)
+    //    and/or enter the raw source-reveal edit expansion; neither may happen.
+    let expanded_image = editor.read_with(cx, |editor, _cx| editor.expanded_image.is_some());
+    assert!(
+        !expanded_image,
+        "overlay button clicks must be consumed by the buttons: no fullscreen image expansion may be requested"
+    );
+    let image_edit_expanded = editor.read_with(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.read(cx).image_edit_expanded()
+    });
+    assert!(
+        !image_edit_expanded,
+        "overlay button clicks must not enter the raw source-reveal edit expansion"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Mermaid counterpart of `media_overlay_image_buttons_expand_and_toggle_source`:
 /// the media overlay row and its expand/source buttons paint above the diagram
 /// inside the column budget, expansion widens the painted diagram (never past
