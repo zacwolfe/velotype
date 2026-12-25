@@ -639,6 +639,167 @@ async fn image_block_fits_document_column_at_default_width(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn media_overlay_image_buttons_expand_and_toggle_source(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-media-overlay-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("wide.png");
+    // 3000x500 (6:1): the natural width is far beyond the centered column and
+    // the aspect is wide enough that the 420px root max-height ceiling does
+    // not cap the fitted width, so expansion (full-viewport budget) and the
+    // column clamp are both observable in the painted bounds.
+    write_test_png(&image_path, 3000, 500);
+    let markdown = image_column_fit_markdown(&image_path);
+    // The probe keys image bounds by the resolved local path string, exactly
+    // what the markdown `src` resolves to.
+    let probe_key = image_path.to_string_lossy().into_owned();
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let record_id = editor.read_with(cx, |editor, cx| {
+        editor.document.root_blocks()[0].read(cx).record.id
+    });
+    let overlay_key = format!("media-overlay-{record_id}");
+    let expand_key = format!("media-expand-{record_id}");
+    let source_key = format!("media-source-{record_id}");
+
+    let image_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after mounting");
+    let row = crate::components::Block::painted_media_bounds_for_test(&overlay_key)
+        .expect("overlay row probe must record painted bounds after mounting");
+    let expand = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after mounting");
+    let source = crate::components::Block::painted_media_bounds_for_test(&source_key)
+        .expect("source button probe must record painted bounds after mounting");
+
+    // 1. The row paints above the media, and both buttons sit inside the row
+    //    with no overflow past the block's column bounds.
+    let row_bottom = f32::from(row.origin.y) + f32::from(row.size.height);
+    let image_top = f32::from(image_bounds.origin.y);
+    assert!(
+        row_bottom <= image_top + 0.5,
+        "overlay row bottom {row_bottom} must paint above the image top {image_top}"
+    );
+    let row_left = f32::from(row.origin.x);
+    let row_right = row_left + f32::from(row.size.width);
+    let tolerance = 0.5f32;
+    for (label, button) in [("expand", expand), ("source", source)] {
+        let button_left = f32::from(button.origin.x);
+        let button_right = button_left + f32::from(button.size.width);
+        assert!(
+            button_left >= row_left - tolerance && button_right <= row_right + tolerance,
+            "{label} button {button_left}..{button_right} must sit within the row {row_left}..{row_right}"
+        );
+    }
+    // The two buttons are side by side inside the row: the expand button's
+    // right edge does not pass the source button's left edge (gap only adds
+    // separation), and neither button overflows the column budget.
+    let expand_right = f32::from(expand.origin.x) + f32::from(expand.size.width);
+    let source_left = f32::from(source.origin.x);
+    assert!(
+        expand_right <= source_left + tolerance,
+        "expand button right edge {expand_right} must not overlap the source button left edge {source_left}"
+    );
+    let budget = paragraph_image_column_budget(viewport_width);
+    assert!(
+        row_right <= row_left + budget + tolerance,
+        "overlay row must not overflow the {budget}px column budget"
+    );
+
+    // 2. Expansion widens the painted image beyond the unexpanded width but
+    //    never past the viewport width nor the image's natural width; clearing
+    //    the flag restores the original painted width.
+    let unexpanded_width = f32::from(image_bounds.size.width);
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_expanded = true);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let expanded_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after expanding");
+    let expanded_width = f32::from(expanded_bounds.size.width);
+    assert!(
+        expanded_width > unexpanded_width,
+        "expanded painted width {expanded_width} must exceed the unexpanded width {unexpanded_width}"
+    );
+    assert!(
+        expanded_width <= viewport_width + 0.5,
+        "expanded painted width {expanded_width} must never exceed the viewport width {viewport_width}"
+    );
+    assert!(
+        expanded_width <= 3000.0 + 0.5,
+        "expanded painted width {expanded_width} must never exceed the image's natural width 3000"
+    );
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_expanded = false);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let restored_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after collapsing");
+    let restored_width = f32::from(restored_bounds.size.width);
+    assert!(
+        (restored_width - unexpanded_width).abs() <= 0.5,
+        "collapsed painted width {restored_width} must return to the original {unexpanded_width}"
+    );
+
+    // 3. Source mode drops the painted image while the overlay row stays
+    //    painted so the user can toggle back; clearing it restores the image.
+    //    The probe registry is thread-local and only overwritten on paint, so
+    //    clear it first: a stale image record from the previous frame would
+    //    otherwise survive the source-mode frames.
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_source_mode = true);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&probe_key).is_none(),
+        "source mode must not record painted image bounds"
+    );
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&overlay_key).is_some(),
+        "source mode must keep the overlay row painted so the user can toggle back"
+    );
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    editor.update(cx, |editor, cx| {
+        let block = editor.document.root_blocks()[0].clone();
+        block.update(cx, |block, _| block.media_source_mode = false);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    assert!(
+        crate::components::Block::painted_media_bounds_for_test(&probe_key).is_some(),
+        "leaving source mode must record the image probe again"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 async fn image_block_fits_document_column_when_window_narrows(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!(
         "velotype-image-fit-narrow-{}-{:?}",

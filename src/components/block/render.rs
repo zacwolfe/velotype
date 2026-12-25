@@ -804,21 +804,44 @@ impl Block {
         let theme = cx.global::<ThemeManager>().current_arc();
         let c = &theme.colors;
         let t = &theme.typography;
-        div()
-            .id(ElementId::Name(
-                format!("media-overlay-{}", self.record.id).into(),
-            ))
+        let record_id = self.record.id;
+        #[cfg(test)]
+        let overlay_key = format!("media-overlay-{record_id}");
+        #[cfg(test)]
+        let expand_key = format!("media-expand-{record_id}");
+        #[cfg(test)]
+        let source_key = format!("media-source-{record_id}");
+        // Test-only painted-bounds probes: the row's own bounds come from a
+        // wrapper whose only child is the row, and each button's bounds come
+        // from a listener on the row's own `Div` (attached before `.id()`,
+        // which would otherwise wrap it in a `Stateful` that has no listener
+        // API). The row's children are the two buttons in source order.
+        // Neither probe alters layout or element ordering.
+        let mut row = div()
             .w_full()
             .flex()
             .flex_row()
             .justify_end()
             .items_center()
             .gap(px(4.0))
-            .flex_shrink_0()
+            .flex_shrink_0();
+        #[cfg(test)]
+        {
+            row = row.on_children_prepainted(move |child_bounds, _, _| {
+                if let Some(bounds) = child_bounds.first().copied() {
+                    painted_media_bounds::record(expand_key.clone(), bounds);
+                }
+                if let Some(bounds) = child_bounds.get(1).copied() {
+                    painted_media_bounds::record(source_key.clone(), bounds);
+                }
+            });
+        }
+        let row = row
+            .id(ElementId::Name(format!("media-overlay-{record_id}").into()))
             .child(
                 div()
                     .id(ElementId::Name(
-                        format!("media-expand-{}", self.record.id).into(),
+                        format!("media-expand-{record_id}").into(),
                     ))
                     .cursor_pointer()
                     .text_size(px(t.code_size))
@@ -835,7 +858,7 @@ impl Block {
             .child(
                 div()
                     .id(ElementId::Name(
-                        format!("media-source-{}", self.record.id).into(),
+                        format!("media-source-{record_id}").into(),
                     ))
                     .cursor_pointer()
                     .text_size(px(t.code_size))
@@ -848,7 +871,19 @@ impl Block {
                         cx.listener(Self::on_media_source_toggle_mouse_down),
                     )
                     .child("</>"),
-            )
+            );
+        #[cfg(test)]
+        let row = div()
+            .on_children_prepainted(move |child_bounds, _, _| {
+                if let Some(bounds) = child_bounds.first().copied() {
+                    painted_media_bounds::record(overlay_key.clone(), bounds);
+                }
+            })
+            .child(row)
+            .into_any_element();
+        #[cfg(not(test))]
+        let row: AnyElement = row.into_any_element();
+        row
     }
 
     /// Renders a resolved image with loading, fallback, and optional caption.
