@@ -1092,6 +1092,132 @@ async fn media_overlay_image_click_toggles_state(cx: &mut TestAppContext) {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Height-cap regression test for the media overlay: a 4:3 image whose
+/// collapsed painted height sits at the 420px root height ceiling must, once
+/// expanded through a real pointer click on the overlay `+` button, paint
+/// taller than that ceiling (the height cap is dropped while expanded) while
+/// still fitting inside the viewport horizontally, preserving the natural
+/// aspect ratio and never upscaling past the natural 1600x1200 size. Clicking
+/// `+` again restores the collapsed painted width and height.
+#[gpui::test]
+async fn media_overlay_image_expanded_fits_viewport_without_height_cap(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "velotype-media-overlay-height-cap-{}-{:?}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+    ));
+    fs::create_dir_all(&dir).expect("create fixture dir");
+    let image_path = dir.join("four_by_three.png");
+    // 1600x1200 (4:3): the natural height is tall enough that the collapsed
+    // fit is height-capped at the 420px root ceiling, and the expanded fit
+    // (width budget = full viewport width, no height ceiling) must paint
+    // taller than that ceiling while staying inside the viewport.
+    write_test_png(&image_path, 1600, 1200);
+    let markdown = image_column_fit_markdown(&image_path);
+    // The probe keys image bounds by the resolved local path string, exactly
+    // what the markdown `src` resolves to.
+    let probe_key = image_path.to_string_lossy().into_owned();
+
+    init_editor_test_app(cx);
+    crate::components::Block::clear_painted_media_bounds_for_test();
+    let (editor, cx) =
+        cx.add_window_view(|_window, cx| Editor::from_markdown(cx, markdown, None));
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let viewport_width = cx.update(|window, _cx| f32::from(window.viewport_size().width));
+    let record_id = editor.read_with(cx, |editor, cx| {
+        editor.document.root_blocks()[0].read(cx).record.id
+    });
+    let expand_key = format!("media-expand-{record_id}");
+
+    let image_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after mounting");
+    let collapsed_width = f32::from(image_bounds.size.width);
+    let collapsed_height = f32::from(image_bounds.size.height);
+
+    // 1. Collapsed state: the painted image is height-capped at the 420px
+    //    root ceiling (the 4:3 natural height exceeds what the column budget
+    //    alone would allow, so the ceiling binds).
+    const ROOT_HEIGHT_CAP: f32 = 420.0;
+    assert!(
+        collapsed_height <= ROOT_HEIGHT_CAP + 0.5,
+        "collapsed painted height {collapsed_height} must stay at or below the {ROOT_HEIGHT_CAP}px root height cap (painted {collapsed_width}x{collapsed_height})"
+    );
+
+    // 2. Expansion by click: move the pointer to the `+` button center and
+    //    click it, then assert the painted image grows past both the collapsed
+    //    size and the collapsed height cap while fitting the viewport.
+    let expand = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after mounting");
+    {
+        cx.simulate_mouse_move(expand.center(), None, Modifiers::none());
+        cx.simulate_click(expand.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let expanded_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after expanding");
+    let expanded_width = f32::from(expanded_bounds.size.width);
+    let expanded_height = f32::from(expanded_bounds.size.height);
+    assert!(
+        expanded_width > collapsed_width,
+        "expanded painted width {expanded_width} must exceed the collapsed width {collapsed_width}"
+    );
+    assert!(
+        expanded_width <= viewport_width + 0.5,
+        "expanded painted width {expanded_width} must never exceed the viewport width {viewport_width}"
+    );
+    assert!(
+        expanded_height > collapsed_height && expanded_height > ROOT_HEIGHT_CAP + 0.5,
+        "expanded painted height {expanded_height} must exceed both the collapsed height {collapsed_height} and the {ROOT_HEIGHT_CAP}px height cap, proving the cap no longer applies while expanded"
+    );
+    // The natural 4:3 ratio is preserved and the image is never upscaled past
+    // its natural 1600x1200 size.
+    assert_painted_ratio_preserved(expanded_bounds, 1600.0, 1200.0);
+    assert!(
+        expanded_width <= 1600.0 + 0.5 && expanded_height <= 1200.0 + 0.5,
+        "expanded painted {expanded_width}x{expanded_height} must never exceed the natural 1600x1200 size (no upscaling)"
+    );
+    // Both painted horizontal edges lie inside the viewport.
+    let expanded_left = f32::from(expanded_bounds.origin.x);
+    let expanded_right = expanded_left + expanded_width;
+    assert!(
+        expanded_left >= -0.5 && expanded_right <= viewport_width + 0.5,
+        "expanded image edges {expanded_left}..{expanded_right} must lie inside the viewport (width {viewport_width})"
+    );
+
+    // 3. Clicking the same `+` button centre again collapses the image: re-read
+    //    the button bounds first (the row may be laid out differently while
+    //    expanded, but do not assume it).
+    let expand_again = crate::components::Block::painted_media_bounds_for_test(&expand_key)
+        .expect("expand button probe must record painted bounds after expanding");
+    {
+        cx.simulate_mouse_move(expand_again.center(), None, Modifiers::none());
+        cx.simulate_click(expand_again.center(), Modifiers::none());
+    }
+    for _ in 0..4 {
+        redraw(cx);
+    }
+    let restored_bounds = crate::components::Block::painted_media_bounds_for_test(&probe_key)
+        .expect("image probe must record painted bounds after collapsing");
+    let restored_width = f32::from(restored_bounds.size.width);
+    let restored_height = f32::from(restored_bounds.size.height);
+    assert!(
+        (restored_width - collapsed_width).abs() <= 0.5,
+        "collapsed painted width {restored_width} must return to the original {collapsed_width}"
+    );
+    assert!(
+        (restored_height - collapsed_height).abs() <= 0.5,
+        "collapsed painted height {restored_height} must return to the original {collapsed_height}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Mermaid counterpart of `media_overlay_image_buttons_expand_and_toggle_source`:
 /// the media overlay row and its expand/source buttons paint above the diagram
 /// inside the column budget, expansion widens the painted diagram (never past
